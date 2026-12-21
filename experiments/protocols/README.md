@@ -1,0 +1,16 @@
+# Protocol trials
+
+Independent Cargo workspace with a separate lockfile. Uses the repository's pinned Nix shell. From the repository root run
+
+```sh
+nix develop path:.
+cd experiments/protocols
+cargo test --locked -j 2
+cargo fmt --all -- --check
+cargo clippy --profile test --tests --locked --no-deps -- -D warnings
+cargo audit
+```
+
+The first build downloads dependencies. Tests use synthetic data, in-memory scripts and a loopback-only HTTP server for stalled JMAP discovery. Set NO_PROXY=127.0.0.1 when using a proxy. Add --offline after fetching for isolated reruns. The Pimalaya watcher characterization describes behavior of a pinned version. A passing characterization can represent a reason to reject that behavior.
+
+See [evaluation and limitations](../../.agents/research/protocol-trials.md). The main application build excludes this workspace.

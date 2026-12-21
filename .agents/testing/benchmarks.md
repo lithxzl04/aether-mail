@@ -1,0 +1,3 @@
+# Measurement plan • no results
+
+On PROJECT §3 hardware record revision, Nix closure, compositor, GPU backend, power mode and dataset seed. Use progressively larger synthetic mailboxes with realistic threads, Unicode, large bodies and attachment metadata. Separate first launch after boot from warm restarts. Record time to interactive cached inbox, process and combined proportional memory idle and active, background CPU over fixed intervals, initial and incremental sync time and bytes, search and rendering p50/p95, DB/WAL/blob growth and backlog drain. Repeat under concurrent sync, disconnected and GUI-closed conditions. Publish sample counts, variance and raw sanitized summaries before setting budgets.

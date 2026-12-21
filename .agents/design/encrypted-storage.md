@@ -1,0 +1,43 @@
+# Encrypted storage • implemented subset and future policies
+
+[ADR-0002](../decisions/ADR-0002-encryption.md) settles application-level encryption. [E2–6](../research/encrypted-storage.md) supports trying SQLCipher. [ADR-0003](../decisions/ADR-0003-storage.md) records the implemented subset below. Remaining policies are proposals.
+
+## Storage boundary
+
+Use one service-owned encrypted database per local profile with account-scoped relations. A single unlock enables unified inbox, atomic intent updates and in-database FTS. Compromise of that key exposes every account in the profile. Separate account databases reduce that exposure but complicate unified queries, locks and backup consistency. Field encryption alone leaves ordinary search indexes and operational metadata exposed. Keep durable queues, credentials references, body cache, drafts and calendar alongside encrypted search data. Avoid plaintext side indexes, thumbnail caches and provider URLs in settings.
+
+On open, distinguish new profile creation from opening an existing profile. Never recreate an inaccessible store. Verify the codec, supply the key before schema access, require a successful schema read and validate profile identity and schema version. Apply the same checks to each connection. Use WAL, FULL synchronous writes, foreign keys and bounded reads. Do not log SQL parameters. Key failure, corruption and wrong format may look similar. Preserve files and offer retry or verified restore.
+
+Store attachments as bounded encrypted DB chunks keyed by account, blob ID and ordinal. Stage incomplete chunks with an expected remote version. Commit each batch separately. Publish only after verifying length and integrity, with final metadata and reference in one transaction. Discard or resume stale partials only after checking version. Pin unsent content and draft attachments against eviction. Stream exports only on explicit request and explain the plaintext boundary. Block editor integrations requiring unmanaged plaintext files until recovery and cleanup are designed.
+
+## Key lifecycle and lock state
+
+Prefer a random per-profile database key protected by an established, reviewed key management library. Store only a versioned wrapped key and nonsecret parameters outside the database. Propose a user passphrase for normal unlock and an independently protected offline recovery copy of the same key. Never derive it from provider credentials. Confirm recovery through a test unlock before relying on it. Loss of both methods means loss of local-only drafts and pending actions. Secret Service may provide optional convenience unlock after separate approval. Fail closed if unavailable. No new cryptographic construction.
+
+|State or event|Proposed service behavior|
+|---|---|
+|Boot or restart|Start locked. No automatic credential retrieval, network sync, plaintext spool or send.|
+|Manual unlock|Open and verify storage, then reconcile unfinished work and uncertain submissions before normal scheduling.|
+|Last GUI closes|Continue background sync while independently unlocked. Retain an accessible explicit lock command.|
+|Manual lock, session lock or suspend|Stop admitting work, cancel fetches, commit or roll back bounded writes, preserve uncertain sends, close readers and writer, clear sensitive UI and notification content, release secrets.|
+|Unlock signal lost or unreliable|Do not promise automatic locking. Test dwl integration and require explicit policy for headless operation.|
+
+Lock is complete only after all holders release access. Use the pre-send durable uncertainty marker if interruption prevents final acknowledgment. Never equate closing a window with locking the vault. Check display lock signals and suspend ordering on target hardware. Document memory, swap and malicious same-user limitations.
+
+## Backup, rotation and recovery
+
+Prefer a separately encrypted snapshot over copying a live DB file. Quiesce mutations and use an explicit destination key. Include schema version and required settings, verify counts, integrity, FTS, pending operations and draft attachments with a fresh connection. Flush files and directory before publishing. Keep the previous verified generation until the new one is confirmed. Reject partial snapshots. Restore to a separate location. Disable sending on restore until remote effects have been reconciled, since even a previously queued item may have been sent after backup.
+
+Changing a passphrase can rewrap the key. If a key is compromised, rotate the data key via a verified replacement and retire old credentials. Old backups and copied wrappers remain risks. Require free space for two generations and test interruption before and after publication. Never remove the last recoverable generation automatically.
+
+## Remaining policy decisions
+
+Recommend explicit passphrase unlock, offline recovery and pause on session lock. Automatic session locking, recovery handoff UX, plaintext exports and unattended access remain undecided.
+
+## Implemented contract • 2026-12-22
+
+[Profile implementation](../../crates/storage/src/profile.rs). Pass a fresh profile path below a trusted private parent on local Linux storage. Store::create requires a nonblank passphrase of at most 4096 bytes and returns the recovery secret. The caller owns passphrase hygiene and secure offline handoff. No recovery code is displayed or exported automatically. Verify recovery on synthetic profiles before entrusting data. Never put profiles inside Nix source inputs.
+
+profile.db contains messages, FTS, checkpoints and intents. key.db contains the profile secret inside another encrypted database. Creation is exclusive. Unlock requires existing files, owner-private permissions, a directory lock, SQLCipher 4, key verification and supported profile application ID and schema. The service must drop Store to lock. Application lifecycle handling is still required. The guard assumes a trusted parent and does not defend against a malicious same-UID process.
+
+Store::recover opens the existing data with the code before writing a new wrapper. It reopens the encrypted staging database and checks the secret before renaming and syncing the directory. This is not data-key rotation. A crash can leave encrypted staging files or incomplete initial profiles. Never automatically delete them or retry creation over existing files. No recovery UI, keychain integration, backup manager, attachment store or session listener exists yet.

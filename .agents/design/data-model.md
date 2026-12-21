@@ -1,0 +1,29 @@
+# Preliminary relational model • proposal
+
+[Evidence](../research/synchronization.md). Prefix every primary, unique and foreign key below with account_id. Enable foreign keys on every connection. Surrogate local IDs survive temporary lack of a remote ID.
+
+|Relation|Identity and constraints|
+|---|---|
+|account|id, provider, secret reference, status, generation|
+|scope|scope_id, kind, remote folder or query definition, epoch, committed cursor, pending page, scan generation|
+|message|local_id, provider ID when stable, envelope, date, raw blob reference, body availability, remote version|
+|membership|scope_id, epoch, remote key unique, local_id, flags, modseq, last seen scan. IMAP key is UID. Labels allow many memberships|
+|thread_edge|child, parent candidate, evidence. Index Message-ID without uniqueness|
+|draft_revision|draft_id, revision, base, body, attachment refs. Immutable until retention permits pruning|
+|intent|operation UUID, target, base version, payload revision, dependency, state, next attempt, lease, safe error class|
+|submission|operation, recipient, attempt, immutable MIME reference, envelope, phase, outcome|
+|blob|opaque ID, size, integrity digest, temporary or complete, references|
+|event|calendar, href or provider key, ETag, raw resource, UID, recurrence overrides, local base|
+|change|monotonic local revision, affected keys, tombstones|
+
+Index membership by message, inbox by received time and stable tie-breaker, queue by state and due time. Map FTS rowids to account-filtered messages and recheck account before snippets. Persist content and search updates transactionally or expose explicit incomplete indexing. Keep pending operations outside rebuild generations. Write and sync files before committing references, sweep unreferenced complete files after recovery. Test migrations on copies with integrity checks and rollback plan.
+
+[ADR-0002](../decisions/ADR-0002-encryption.md) requires application-managed encryption across the database, sidecars, full-text index and referenced files. The logical schema above makes no encryption guarantees. Validate the chosen storage engine and key lifecycle before persisting private data.
+
+See [encrypted storage proposal](encrypted-storage.md) for a proposed chunk representation, lock behavior and backup boundary.
+
+## Schema v1 • 2026-12-22
+
+[Actual schema](../../crates/storage/src/schema.sql) takes precedence over the proposed relation list for current behavior. Scope stores unsigned identifiers and revision as eight-byte big-endian BLOBs, committed cursor and optional full-scan continuation. Messages have scoped remote IDs and a staging marker. FTS5 uses message as external content and transactional insert/delete triggers. Only published rows appear in scoped search. No normalized membership, draft or attachment tables yet.
+
+Intent IDs are 16 caller-provided bytes unique per account. Resolve marks a row done for deduplication. Completed payloads remain encrypted and retained pending a retention design. Version zero or unknown versions of existing profiles are refused. There is no older supported production schema.

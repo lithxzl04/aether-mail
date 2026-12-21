@@ -1,0 +1,17 @@
+[package]
+name = "aetherd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aether-core = { path = "../core" }
+aether-storage = { path = "../storage" }
+getrandom = "0.4"
+rustix = { version = "1.1", features = ["net", "process"] }
+tokio = { version = "1.55", default-features = false, features = ["rt", "sync", "time"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.55", default-features = false, features = ["io-util", "net"] }

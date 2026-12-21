@@ -1,0 +1,11 @@
+# Aether engineering memory
+
+Start with [operations](../AGENTS.md), [status](status.md), [handoff](handoff.md) and [decisions](decisions/README.md). Review [context](context.md), [requirements](requirements.md), [research report](research/index.md), [architecture and questions](architecture.md), [testing](testing/strategy.md), [roadmap](roadmap.md), [backlog](backlog.md) and [workflow](workflow.md) as needed.
+
+Design proposals cover [storage](design/data-model.md), [sync](design/sync-engine.md), [adapters](design/provider-interface.md), [authentication](design/authentication.md), [IPC](design/ipc.md), [threats](design/security.md) and [interaction](design/ux.md). The [lock and cancellation proposal](design/lock-and-cancellation.md) answers daemon review W1–3.
+
+Use stable IDs and dated entries. Record source URL or repo path, version or commit where available, observed evidence, confidence, interpretation, impact and next verification. Shared heading metadata applies to each entry. Separate verified facts, upstream claims, assumptions, hypotheses, proposals and user-approved ADRs. Index [findings](findings/index.md) and [checks](logs/index.md). Correct prior claims visibly. Keep private material and transcripts out.
+
+[E2–7 storage evidence](research/encrypted-storage.md) · [Encrypted storage contract](design/encrypted-storage.md)
+
+[L3 Unix peer checks](research/linux-integration.md) · [T8 daemon tests](logs/index.md) · [ADR-0004](decisions/ADR-0004-synthetic-daemon.md)

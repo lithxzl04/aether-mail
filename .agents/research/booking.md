@@ -1,0 +1,7 @@
+# Booking • 2026-12-22
+
+B1 High [S10,138](references.md). Cal.com repository redirects to Cal.diy. README advertises self-hosting without a license key and recommends personal non-production use. LICENSE states MIT. Evaluate isolated personal deployments only pending dependency, update, provider consent and concurrency review. Free licensing does not cover infrastructure. No verified race guarantee from this README.
+
+B2 High [S118 §8.17.10](references.md). PostgreSQL exclusion constraints reject overlapping ranges per resource. Proposed optional independent service computes local working windows, subtracts merged busy intervals and buffers, offers durations with explicit zones and rechecks at confirmation. Enforce half-open UTC buffered ranges across links per owner including active holds, unique request IDs and transactional outbox. Expire holds under lock. Keep uncertain remote writes reserved pending reconciliation. Publish opaque slots only, minimize scopes, rate limit and protect cancellation capabilities.
+
+Test simultaneous overlapping durations, retries and stale provider data. External clients can write between free/busy checks and calendar creation. Strict prevention across independent writers requires exclusive authority or provider atomic reservation. Fail closed on stale data, surface external conflicts and decide guarantee before deployment. Desktop-only hosting fails while laptop sleeps. No service selected.

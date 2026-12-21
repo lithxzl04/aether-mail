@@ -1,0 +1,41 @@
+# Fault injection oracles • planned
+
+|Inject|Observe after restart or reconciliation|
+|---|---|
+|Duplicate delivery, reordered pages, stale worker|one membership per identity, no cursor regression or cross-account collision|
+|Expired token, revoked consent, 429|single refresh, actionable pause or persisted backoff, other account progresses|
+|UIDVALIDITY swap, history 404, calendar 410, invalid delta|scoped rebuild retains edits, no stale UID mutation|
+|Disconnect during page, kill before and after commit|data and cursor both advance or neither|
+|Concurrent flag, label, move and offline delete, partial copy|preserve independent changes, expose conflicts, no broad purge|
+|Partial recipient reject, lost final SMTP reply, kill before receipt commit|accepted and unknown recipients excluded from automatic retries|
+|Interrupted attachment, malformed nested MIME|no partial publication, bounded failure, no script or remote fetch|
+|Editor error and simultaneous draft update|both revisions recoverable|
+|DST gap, fold, moved exception, stale invitation|correct occurrence identity, no duplicate RSVP|
+|Simultaneous buffered bookings and duplicate request|one overlapping hold succeeds, stable receipt on replay, external conflict visible|
+
+## Implemented synthetic coverage
+
+[Recovery tests](../../crates/core/tests/recovery.rs) compare the request snapshot with the current scope and revision, including reset to a previously seen cursor. The fixture drops an unpublished candidate and retries, then rejects replay after publication. The fixture itself supplies atomic replacement, set deduplication and separate pending intent. Those properties need fresh tests against real storage. [Core unit test](../../crates/core/src/lib.rs) covers revision overflow.
+
+## Scripted protocol responses • 2026-12-22
+
+Run `nix develop path:. -c cargo test --locked -p aether-core --test protocols`. [Fixtures](../../crates/core/tests/protocols.rs) exercise [P1 and P4](../research/protocols.md) through real checkpoint transitions.
+
+- IMAP uses a complete UID inventory, including repeated observations and a disconnect before tagged OK. Retain the old view until success. UIDVALIDITY change immediately invalidates the cursor and blocks a pending delete even if its UID reappears. A complete scan detects deletion below the highest UID.
+- JMAP uses Email/changes oldState, newState, created, destroyed and hasMoreChanges. Resume at the intermediate state, reject duplicate pages and mismatched oldState. A cannotCalculateChanges response retains local intent and the visible inventory until replacement. Reject stale rebuilds and late errors.
+
+Fixtures model decoded IDs and one pending delete. The tests supply inventory handling and simulate interruption in memory. They do not verify wire parsing, transport, flag merges, Email/get hydration, provider library support or database atomicity. Reuse the scenarios for future adapter contracts.
+
+## T7 • Real storage, synthetic data
+
+[Profile tests](../../crates/storage/tests/profile.rs) cover invalid passphrases, missing wrapper recovery, exclusive lock, ciphertext canaries, scope isolation, replay, interrupted staging, index rebuild, invalid delta rollback, queue conflicts, unknown versions and symlinks. [Abrupt exit](../../crates/storage/src/lib.rs) exits a child process inside an open transaction and verifies committed state and pending work on reopen. This covers process loss only. Still test disk exhaustion, sudden power loss, interrupted wrapper replacement, malicious edits, retention and realistic large rebuilds.
+
+## T8 • Local daemon
+
+[Process test](../../crates/daemon/tests/daemon.rs) exercises private directory and socket modes, duplicate service exclusion, wrong version, oversized and truncated frames, failed unlock, background retry after client exit, encrypted search isolation, graceful lock, forced process termination and locked restart on the stale endpoint. [Backoff test](../../crates/daemon/src/session.rs) checks both jitter bounds and saturation. T10 adds unlock cause replies (wrong passphrase, busy), drop-releases-profile and accept-error classification. Use the [manual lifecycle](../../README.md) for the built binary. No live account, hostile same-UID program, different UID, compositor lock or actual network reconnection was tested.
+
+## T12 • Lock and cancellation
+
+[Session tests](../../crates/daemon/src/session.rs) cover a loopback peer that never answers (locked in time, socket closed) and a provider that blocks the network thread (reported stuck, store already closed). [Vault tests](../../crates/daemon/src/main.rs) cover a lock during unlock, a refused unlock while the old session is stuck, recovery afterwards, and the `locking` status. The [process test](../../crates/daemon/tests/daemon.rs) locks behind 16 stalled control clients.
+
+Not covered: a lock during a long storage transaction, cancelling a mutation (the daemon does not dispatch any yet), DNS or TLS stalls, and live providers. `page_and_publish_commit_time` in the storage tests is an ignored measurement, not a check.

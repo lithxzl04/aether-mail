@@ -1,0 +1,15 @@
+# Proposed IPC trial
+
+[L1](../research/linux-integration.md). Compare a private Unix stream socket in XDG_RUNTIME_DIR with session D-Bus. Socket allows bounded paged results and attachment streams without assuming a bus but requires framing, peer checks, activation and version handling. D-Bus offers discovery, signals and service activation with bus dependency and policy complexity. Use desktop bus integrations independently.
+
+Trial socket with owner-only directory and endpoint, peer UID checks both ways, bounded frames, deadlines, version negotiation, request UUIDs and account-scoped authorization. Reject mismatches before writes. Resume from revision or requery on event gap. Backpressure slow readers without delaying commits. Avoid direct GUI DB access because it couples migrations and bypasses policy. Same UID malware remains a risk.
+
+## Implemented synthetic control protocol v1
+
+[Daemon and controller](../../crates/daemon/src/main.rs) use XDG_RUNTIME_DIR/aether-synthetic/control.sock. The runtime root and private subdirectory must be owned by the current effective user with no group or other permissions. Both ends verify peer UID. The socket is 0600. A directory lock prevents a second service replacing the active endpoint. Only stale socket nodes are removed. This cannot distinguish malicious programs running as the same UID.
+
+One request per stream. Four header bytes encode version 1, command (1 status, 2 unlock, 3 lock, 4 stop) and a big-endian u16 body length. Only unlock takes a nonempty UTF-8 passphrase of at most 4096 bytes. Input deadline is two seconds for the whole frame. Invalid frames are closed. Replies are newline-terminated status text without mail or secrets. Failed unlocks reply with a fixed cause (wrong passphrase or damaged, in use, unsafe permissions, no SQLCipher, unsupported version, not found), and the controller prints it. Transient accept errors are skipped. Dropping a session locks it. Status can also be `locking` (the store may still be open) or `stuck` (the store is closed but old network work is still running). The controller caps replies at 256 bytes and uses a 15-second read timeout. Recheck status after ambiguous disconnects. No protocol for durable mutations, event streams or general queries yet.
+
+init runs locally and creates a fresh aether-synthetic-v1 profile under XDG_DATA_HOME or ~/.local/share. It never overwrites a profile. This fixture intentionally drops the recovery code. init and unlock accept one piped line, never a password argument. No screen-lock listener. Lock closes storage and releases the profile lock, then cancels network tasks, and replies `locked` only once both are done.
+
+lock.sock sits beside control.sock with the same mode and peer checks. Connecting is the whole request, and the daemon never reads from it, so stalled control clients cannot delay a lock. `aetherd lock` uses it. Command 3 on control.sock still works. If network work outlives the two-second deadline the reply is `error stuck`, and unlock is refused until it exits. A lock that arrives during an unlock makes that unlock fail. A killed process can leave a socket, handled at next startup.

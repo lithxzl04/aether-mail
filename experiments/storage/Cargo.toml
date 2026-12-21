@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "aether-storage-trial"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["cipher"]
+cipher = ["rusqlite/sqlcipher"]
+
+[dev-dependencies]
+rusqlite = { version = "=0.44.0", default-features = false }
+tempfile = "3"

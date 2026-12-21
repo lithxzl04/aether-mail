@@ -1,0 +1,478 @@
+//! Local-only daemon and control client for Aether's synthetic fixture profile.
+#![forbid(unsafe_code)]
+mod session;
+
+use aether_storage::{Error, Store};
+use rustix::{io::Errno, net::sockopt::socket_peercred, process::geteuid};
+use session::{Closed, Draining, Provider, Session, synthetic};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, IsTerminal, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const MAX_PASS: usize = 4096;
+const VERSION: u8 = 1;
+const STATUS: u8 = 1;
+const UNLOCK: u8 = 2;
+const LOCK: u8 = 3;
+const STOP: u8 = 4;
+const LOCK_SOCKET: &str = "lock.sock";
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid control request")
+}
+
+fn profile() -> io::Result<PathBuf> {
+    let base = env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("missing data directory"))?;
+    Ok(base.join("aether-synthetic-v1"))
+}
+
+fn private(dir: &Path) -> io::Result<()> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("unsafe runtime directory"));
+    }
+    Ok(())
+}
+
+fn endpoint() -> io::Result<PathBuf> {
+    let root = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("missing XDG_RUNTIME_DIR"))?;
+    private(&root)?;
+    let dir = root.join("aether-synthetic");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)?;
+    private(&dir)?;
+    Ok(dir.join("control.sock"))
+}
+
+fn check_peer(socket: &UnixStream) -> io::Result<()> {
+    if socket_peercred(socket)?.uid != geteuid() {
+        return Err(io::Error::other("unexpected peer"));
+    }
+    socket.set_write_timeout(Some(Duration::from_secs(2)))
+}
+
+fn read_until(socket: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(invalid)?;
+        socket.set_read_timeout(Some(left))?;
+        let n = socket.read(buf)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn request(socket: &mut UnixStream) -> io::Result<(u8, Zeroizing<String>)> {
+    check_peer(socket)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut header = [0; 4];
+    read_until(socket, &mut header, deadline)?;
+    let [version, cmd, hi, lo] = header;
+    let len = u16::from_be_bytes([hi, lo]) as usize;
+    if version != VERSION
+        || !matches!(cmd, STATUS | UNLOCK | LOCK | STOP)
+        || len > MAX_PASS
+        || (cmd == UNLOCK) != (len > 0)
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Zeroizing::new(vec![0u8; len]);
+    read_until(socket, &mut bytes, deadline)?;
+    let pass = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    Ok((cmd, Zeroizing::new(pass.to_owned())))
+}
+
+/// Per-connection or resource-pressure failures. Others mean the listener is unusable.
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(
+            Errno::CONNABORTED
+                | Errno::INTR
+                | Errno::AGAIN
+                | Errno::MFILE
+                | Errno::NFILE
+                | Errno::NOBUFS
+                | Errno::NOMEM
+                | Errno::PROTO
+        )
+    )
+}
+
+/// Fixed replies only: storage errors carry no secrets, paths or payloads.
+fn unlock_error(error: &Error) -> &'static str {
+    match error {
+        Error::Unreadable => "error wrong passphrase or damaged profile",
+        Error::Busy => "error profile in use by another process",
+        Error::UnsafeProfile => "error unsafe profile permissions",
+        Error::NoCipher => "error sqlcipher unavailable",
+        Error::UnsupportedSchema => "error unsupported profile version",
+        Error::InvalidInput => "error invalid passphrase",
+        Error::Io(io::ErrorKind::NotFound) => "error profile not found, run init",
+        _ => "error unlock failed",
+    }
+}
+
+enum State {
+    Locked,
+    Unlocked(Session),
+    /// The store may still be open.
+    Closing,
+    Draining(Draining),
+}
+
+/// Orders lock and unlock. `transition` may be held for a KDF or a lock deadline,
+/// `state` only for a moment, so status never waits for either.
+struct Vault {
+    epoch: AtomicU64,
+    transition: Mutex<()>,
+    state: Mutex<State>,
+}
+
+fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Vault {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            transition: Mutex::new(()),
+            state: Mutex::new(State::Locked),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn status(&self) -> String {
+        let handle = match &*hold(&self.state) {
+            State::Unlocked(session) => session.status(),
+            State::Draining(old) if !old.is_finished() => return "stuck".into(),
+            State::Closing => return "locking".into(),
+            _ => return "locked".into(),
+        };
+        handle.get()
+    }
+
+    /// `epoch` is read when the request arrives. Any later lock request wins.
+    fn unlock<P: Provider>(
+        &self,
+        epoch: u64,
+        path: PathBuf,
+        pass: Zeroizing<String>,
+        providers: Vec<P>,
+    ) -> &'static str {
+        let _transition = hold(&self.transition);
+        match &*hold(&self.state) {
+            State::Unlocked(_) => return "error already unlocked",
+            State::Draining(old) if !old.is_finished() => {
+                return "error previous session still closing";
+            }
+            _ => {}
+        }
+        let session = match Session::unlock(path, pass, providers) {
+            Ok(session) => session,
+            Err(error) => return unlock_error(&error),
+        };
+        // A lock that arrives after this check waits for `transition`, then closes it.
+        if self.epoch() != epoch {
+            self.close(session);
+            return "error locked during unlock";
+        }
+        *hold(&self.state) = State::Unlocked(session);
+        "unlocked"
+    }
+
+    fn lock(&self) -> &'static str {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let _transition = hold(&self.transition);
+        let previous = std::mem::replace(&mut *hold(&self.state), State::Closing);
+        match previous {
+            State::Unlocked(session) => self.close(session),
+            State::Draining(old) if !old.is_finished() => {
+                *hold(&self.state) = State::Draining(old);
+                "error stuck"
+            }
+            _ => {
+                *hold(&self.state) = State::Locked;
+                "locked"
+            }
+        }
+    }
+
+    /// Requires `transition`.
+    fn close(&self, session: Session) -> &'static str {
+        *hold(&self.state) = State::Closing;
+        let (state, reply) = match session.lock() {
+            Ok(Closed::Locked) => (State::Locked, "locked"),
+            Ok(Closed::Stuck(old)) => (State::Draining(old), "error stuck"),
+            Err(_) => (State::Locked, "error worker failed"),
+        };
+        *hold(&self.state) = state;
+        reply
+    }
+}
+
+/// Callers must hold the directory lock, which makes any existing socket stale.
+fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Ok(meta) = path.symlink_metadata() {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::other("unexpected socket path"));
+        }
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return Ok(stream),
+            // Avoid spinning while descriptors or memory are exhausted.
+            Err(error) if transient(&error) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Connecting is the request. Never read here, so that no client can delay a lock.
+fn serve_lock(listener: &UnixListener, vault: &Vault) {
+    while let Ok(mut stream) = accept(listener) {
+        if check_peer(&stream).is_ok() {
+            let _ = writeln!(stream, "{}", vault.lock());
+        }
+    }
+    // Without a lock path the daemon must not stay unlocked.
+    vault.lock();
+    std::process::exit(1);
+}
+
+fn serve(path: &Path) -> io::Result<()> {
+    let profile = profile()?;
+    let guard = File::open(path.parent().ok_or_else(invalid)?)?;
+    guard
+        .try_lock()
+        .map_err(|_| io::Error::other("daemon already running or directory unavailable"))?;
+    let lock_path = path.with_file_name(LOCK_SOCKET);
+    let vault = Arc::new(Vault::new());
+    let lock_listener = bind(&lock_path)?;
+    let lock_vault = vault.clone();
+    thread::Builder::new()
+        .name("lock".into())
+        .spawn(move || serve_lock(&lock_listener, &lock_vault))?;
+    let listener = bind(path)?;
+    loop {
+        let mut stream = accept(&listener)?;
+        let Ok((cmd, pass)) = request(&mut stream) else {
+            continue;
+        };
+        let response = match cmd {
+            STATUS => vault.status(),
+            UNLOCK => vault
+                .unlock(vault.epoch(), profile.clone(), pass, synthetic())
+                .into(),
+            LOCK | STOP => vault.lock().into(),
+            _ => unreachable!(),
+        };
+        let _ = writeln!(stream, "{response}");
+        if cmd == STOP {
+            break;
+        }
+    }
+    fs::remove_file(lock_path)?;
+    fs::remove_file(path)
+}
+
+fn password() -> io::Result<Zeroizing<String>> {
+    if io::stdin().is_terminal() {
+        return Err(io::Error::other(
+            "pipe a synthetic passphrase through stdin",
+        ));
+    }
+    let mut buf = Zeroizing::new(vec![0u8; MAX_PASS + 2]);
+    let mut n = 0;
+    while n < buf.len() {
+        let count = io::stdin().read(&mut buf[n..])?;
+        if count == 0 {
+            break;
+        }
+        n += count;
+    }
+    let text = std::str::from_utf8(&buf[..n]).map_err(|_| invalid())?;
+    let pass = text.strip_suffix('\n').unwrap_or(text);
+    if pass.trim().is_empty() || pass.len() > MAX_PASS || pass.contains(['\n', '\r']) {
+        return Err(invalid());
+    }
+    Ok(Zeroizing::new(pass.to_owned()))
+}
+
+fn main() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let action = args.next();
+    if args.next().is_some() {
+        return Err(invalid());
+    }
+    let cmd = match action.as_deref().and_then(|s| s.to_str()) {
+        Some("serve") => return serve(&endpoint()?),
+        Some("init") => {
+            let path = profile()?;
+            let pass = password()?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().ok_or_else(invalid)?)?;
+            // Disposable fixture data only. Never print recovery material.
+            Store::create(&path, &pass)
+                .map_err(|_| io::Error::other("cannot create synthetic profile"))?;
+            return Ok(());
+        }
+        Some("status") => STATUS,
+        Some("unlock") => UNLOCK,
+        Some("lock") => LOCK,
+        Some("stop") => STOP,
+        _ => {
+            return Err(io::Error::other(
+                "usage: aetherd init|serve|status|unlock|lock|stop",
+            ));
+        }
+    };
+    let pass = if cmd == UNLOCK {
+        password()?
+    } else {
+        Zeroizing::new(String::new())
+    };
+    let mut path = endpoint()?;
+    if cmd == LOCK {
+        path.set_file_name(LOCK_SOCKET);
+    }
+    let mut socket = UnixStream::connect(path)?;
+    check_peer(&socket)?;
+    if cmd != LOCK {
+        let [hi, lo] = (pass.len() as u16).to_be_bytes();
+        socket.write_all(&[VERSION, cmd, hi, lo])?;
+        socket.write_all(pass.as_bytes())?;
+    }
+    drop(pass);
+    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut result = String::new();
+    socket.take(256).read_to_string(&mut result)?;
+    if !result.ends_with('\n') {
+        return Err(io::Error::other("command failed, check status"));
+    }
+    if let Some(reason) = result.strip_prefix("error ") {
+        return Err(io::Error::other(reason.trim_end().to_owned()));
+    }
+    print!("{result}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use session::{
+        LOCK_DEADLINE,
+        tests::{Blocking, profile},
+    };
+
+    #[test]
+    fn later_lock_cancels_an_unlock_in_progress() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        let requested = vault.epoch();
+        assert_eq!(vault.lock(), "locked");
+        let reply = vault.unlock(requested, dir.clone(), pass.clone(), synthetic());
+        assert_eq!(reply, "error locked during unlock");
+        assert_eq!(vault.status(), "locked");
+        assert!(Store::unlock(&dir, &pass).is_ok());
+    }
+
+    #[test]
+    fn concurrent_lock_never_replies_while_a_store_is_open() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        thread::scope(|scope| {
+            let (vault, dir, key) = (&vault, dir.clone(), pass.clone());
+            let requested = vault.epoch();
+            scope.spawn(move || vault.unlock(requested, dir, key, synthetic()));
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(vault.lock(), "locked");
+            assert_eq!(vault.status(), "locked");
+        });
+        // Whichever side won the race, the lock came last.
+        assert_eq!(vault.status(), "locked");
+        assert!(Store::unlock(&dir, &pass).is_ok());
+    }
+
+    #[test]
+    fn stuck_session_blocks_unlock_until_it_exits() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        let providers = vec![Blocking(LOCK_DEADLINE + Duration::from_secs(2))];
+        let reply = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), providers);
+        assert_eq!(reply, "unlocked");
+        thread::sleep(Duration::from_millis(50));
+        thread::scope(|scope| {
+            let lock = scope.spawn(|| vault.lock());
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(vault.status(), "locking");
+            assert_eq!(lock.join().unwrap(), "error stuck");
+        });
+        assert_eq!(vault.status(), "stuck");
+        let retry = || vault.unlock(vault.epoch(), dir.clone(), pass.clone(), synthetic());
+        assert_eq!(retry(), "error previous session still closing");
+        let until = Instant::now() + Duration::from_secs(10);
+        while vault.status() == "stuck" {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(vault.lock(), "locked");
+        assert_eq!(retry(), "unlocked");
+    }
+
+    #[test]
+    fn only_resource_and_connection_errors_are_transient() {
+        for errno in [Errno::CONNABORTED, Errno::MFILE, Errno::NFILE, Errno::NOMEM] {
+            assert!(transient(&io::Error::from_raw_os_error(
+                errno.raw_os_error()
+            )));
+        }
+        for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
+            assert!(!transient(&io::Error::from_raw_os_error(
+                errno.raw_os_error()
+            )));
+        }
+        assert!(!transient(&io::Error::other("no errno")));
+    }
+}

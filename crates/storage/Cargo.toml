@@ -1,0 +1,14 @@
+[package]
+name = "aether-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aether-core = { path = "../core" }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["sqlcipher", "codec", "modern_sqlite"] }
+zeroize = "1.9"
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

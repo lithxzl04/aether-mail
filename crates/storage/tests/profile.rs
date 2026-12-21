@@ -1,0 +1,254 @@
+use aether_core::{CheckpointError, Scope};
+use aether_storage::{Change, Error, Operation, OperationState, Page, Store};
+use std::fs;
+
+const PASS: &str = "synthetic profile passphrase";
+const A: Scope = Scope {
+    account: u64::MAX,
+    id: 7,
+};
+const B: Scope = Scope { account: 2, id: 7 };
+const PUT: Change = Change::Put {
+    id: "7",
+    body: "aetherprivatecanary",
+};
+
+fn op(n: u8) -> Operation {
+    Operation {
+        id: [n; 16],
+        payload: b"synthetic delete intent".to_vec(),
+    }
+}
+
+#[test]
+fn offline_recovery_and_exclusive_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    assert!(Store::create(&dir, "").is_err());
+    assert!(!dir.exists());
+    let code = Store::create(&dir, PASS).unwrap();
+    assert!(Store::create(&dir, PASS).is_err());
+    assert!(matches!(
+        Store::unlock(&dir, "wrong"),
+        Err(Error::Unreadable)
+    ));
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert!(matches!(Store::unlock(&dir, PASS), Err(Error::Busy)));
+    let base = db.checkpoint(A).unwrap();
+    let next = db
+        .apply(&base, Page::Complete("s1".into()), &[PUT])
+        .unwrap();
+    db.enqueue(&next, &op(1)).unwrap();
+    for file in fs::read_dir(&dir).unwrap() {
+        let data = fs::read(file.unwrap().path()).unwrap();
+        for needle in [
+            PASS,
+            code.expose(),
+            "aetherprivatecanary",
+            "synthetic delete intent",
+        ] {
+            assert!(!data.windows(needle.len()).any(|s| s == needle.as_bytes()));
+        }
+    }
+    drop(db);
+    let before = fs::read(dir.join("key.db")).unwrap();
+    assert!(matches!(
+        Store::recover(&dir, &"0".repeat(64), "new"),
+        Err(Error::Unreadable)
+    ));
+    assert_eq!(fs::read(dir.join("key.db")).unwrap(), before);
+    fs::rename(dir.join("key.db"), root.path().join("lost")).unwrap();
+    assert!(Store::unlock(&dir, PASS).is_err());
+    assert!(!dir.join("key.db").exists());
+    drop(Store::recover(&dir, code.expose(), "new").unwrap());
+    assert!(Store::unlock(&dir, PASS).is_err());
+    let db = Store::unlock(&dir, "new").unwrap();
+    assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
+    assert_eq!(db.checkpoint(A).unwrap().cursor(), Some("s1"));
+    assert_eq!(db.outstanding(A).unwrap().unwrap().0.payload, op(1).payload);
+}
+
+#[test]
+fn scoped_replay_rollback_and_reset() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let a = db.checkpoint(A).unwrap();
+    let b = db.checkpoint(B).unwrap();
+    let saved = db
+        .apply(&a, Page::Complete("one".into()), &[PUT, PUT])
+        .unwrap();
+    let other = db
+        .apply(
+            &b,
+            Page::Complete("one".into()),
+            &[Change::Put {
+                id: "7",
+                body: "unrelated",
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.apply(&a, Page::Reset, &[]),
+        Err(Error::Checkpoint(CheckpointError::StaleResponse))
+    ));
+    let failed = db.apply(
+        &saved,
+        Page::Delta("two".into()),
+        &[Change::Delete { id: "7" }, Change::Delete { id: "" }],
+    );
+    assert!(matches!(failed, Err(Error::InvalidInput)));
+    assert!(db.checkpoint(A).unwrap() == saved);
+    assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
+    db.rebuild_search().unwrap();
+    assert!(db.search(B, "aetherprivatecanary").unwrap().is_empty());
+    db.enqueue(&saved, &op(1)).unwrap();
+    db.enqueue(&other, &op(1)).unwrap();
+    let reset = db.apply(&saved, Page::Reset, &[]).unwrap();
+    assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
+    assert!(
+        db.apply(&reset, Page::Delta("partial".into()), &[])
+            .is_err()
+    );
+    let mid = db
+        .apply(
+            &reset,
+            Page::More("next".into()),
+            &[Change::Put {
+                id: "9",
+                body: "staged",
+            }],
+        )
+        .unwrap();
+    drop(db);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert_eq!(db.continuation(A).unwrap().as_deref(), Some("next"));
+    assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
+    assert!(db.search(A, "staged").unwrap().is_empty());
+    db.apply(
+        &mid,
+        Page::Complete("one".into()),
+        &[Change::Put {
+            id: "8",
+            body: "replacement",
+        }],
+    )
+    .unwrap();
+    assert!(db.search(A, "aetherprivatecanary").unwrap().is_empty());
+    assert_eq!(db.search(A, "staged").unwrap(), ["9"]);
+    assert!(db.continuation(A).unwrap().is_none());
+    assert!(db.claim(A).unwrap().is_none());
+    assert_eq!(
+        db.outstanding(A).unwrap().unwrap().1,
+        OperationState::Blocked
+    );
+    assert_eq!(db.claim(B).unwrap().unwrap().id, op(1).id);
+    assert_eq!(db.search(B, "unrelated").unwrap(), ["7"]);
+}
+
+#[test]
+fn restart_never_reissues_uncertain_work() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let base = db.checkpoint(A).unwrap();
+    let saved = db.apply(&base, Page::Complete("one".into()), &[]).unwrap();
+    db.enqueue(&saved, &op(1)).unwrap();
+    db.enqueue(&saved, &op(1)).unwrap();
+    db.enqueue(&saved, &op(2)).unwrap();
+    assert_eq!(
+        db.enqueue(
+            &saved,
+            &Operation {
+                id: op(1).id,
+                payload: vec![1]
+            }
+        ),
+        Err(Error::Conflict)
+    );
+    assert_eq!(db.claim(A).unwrap().unwrap().id, op(1).id);
+    drop(db);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert!(db.claim(A).unwrap().is_none());
+    assert_eq!(
+        db.outstanding(A).unwrap().unwrap().1,
+        OperationState::Uncertain
+    );
+    db.resolve(A, op(1).id).unwrap();
+    db.enqueue(&saved, &op(1)).unwrap();
+    assert_eq!(db.claim(A).unwrap().unwrap().id, op(2).id);
+    db.resolve(A, op(2).id).unwrap();
+    assert!(db.outstanding(A).unwrap().is_none());
+}
+
+#[test]
+fn refuse_unknown_versions_and_symlinked_profiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("profile");
+    let key = Store::create(&path, PASS).unwrap();
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(matches!(
+        Store::unlock(&alias, PASS),
+        Err(Error::UnsafeProfile)
+    ));
+
+    let file = path.join("profile.db");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.key(Some("main"), key.expose(), false).unwrap();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    drop(db);
+    let before = fs::read(&file).unwrap();
+    assert!(matches!(
+        Store::unlock(&path, PASS),
+        Err(Error::UnsupportedSchema)
+    ));
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+/// Measurement, not a pass criterion: a pending lock waits for the current transaction.
+#[test]
+#[ignore = "measurement, run with --release --ignored --nocapture"]
+fn page_and_publish_commit_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    let _code = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    for (id, count) in [(1, 50), (2, 125), (3, 500)] {
+        let scope = Scope { account: 1, id };
+        let mut pages = Vec::new();
+        for page in 0..20 {
+            let items: Vec<_> = (0..count)
+                .map(|item| {
+                    let words = (0..1400)
+                        .map(|w| format!("w{:x} ", (w * 7919 + item * 31 + page * 977) % 50_000));
+                    let mut body: String = words.collect();
+                    body.truncate(8192);
+                    (format!("{page}-{item}"), body)
+                })
+                .collect();
+            let changes: Vec<_> = items
+                .iter()
+                .map(|(id, body)| Change::Put { id, body })
+                .collect();
+            let base = db.checkpoint(scope).unwrap();
+            let start = std::time::Instant::now();
+            db.apply(&base, Page::More(page.to_string()), &changes)
+                .unwrap();
+            pages.push(start.elapsed());
+        }
+        let base = db.checkpoint(scope).unwrap();
+        let start = std::time::Instant::now();
+        db.apply(&base, Page::Complete("done".into()), &[]).unwrap();
+        let publish = start.elapsed();
+        pages.sort();
+        println!(
+            "{count} x 8 KiB: median {:?} max {:?}, publish {} messages {publish:?}",
+            (pages[9] + pages[10]) / 2,
+            pages[19],
+            count * 20
+        );
+    }
+}
