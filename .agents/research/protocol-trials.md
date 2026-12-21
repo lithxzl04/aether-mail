@@ -58,3 +58,76 @@ The JMAP loopback discovery server sent HTTP 200 and only one of 32 advertised b
 |jmap_|11292 (11120–11364)|
 
 These measure the harness and different workloads, including Tokio and loopback HTTP in some cases. Do not rank library efficiency from these figures. Repeat with equal mailbox sizes, TLS and realistic concurrent connections before setting budgets.
+
+## D9 • IMAP reconnect checkpoint boundary
+
+2026-12-22. Standards review for the next synthetic imap-next trial. D7 verifies fragmented VANISHED parsing. The missing check is whether a disconnect after the server advertises a newer HIGHESTMODSEQ can cause the client to skip the remaining changes on reconnect.
+
+In the RFC example, HIGHESTMODSEQ precedes VANISHED and flag updates. The tagged SELECT completion follows them. Supplying a known UID set also allows the server to restrict those reports to the supplied messages. Successful selection alone therefore does not establish coverage of newly arrived messages outside that set. A selected mailbox can also report NOMODSEQ despite server support for CONDSTORE. [RFC 7162 §3.2.5](https://www.rfc-editor.org/rfc/rfc7162.html#section-3.2.5) and [§3.1.2.2](https://www.rfc-editor.org/rfc/rfc7162.html#section-3.1.2.2).
+
+Proposed acceptance cases for the mock server, starting from epoch 42 and committed mod-sequence 9:
+
+| Server script | Observable pass condition |
+|---|---|
+| Announce 12, report one expunge, then disconnect before the tagged SELECT result. | Reopen from 9. Replay the expunge plus a flag change and verify both survive restart before accepting 12. |
+| Accept a SELECT restricted to known UIDs and add a message outside that set. | Discover and persist the new UID before declaring the inventory current. |
+| Return epoch 43 with a UID also present in epoch 42. | Rebuild under 43. An offline edit for the old UID remains identifiable and never targets its namesake. |
+| Return NOMODSEQ for epoch 42. | Reconcile by UID and flags. Subsequent requests on this selection omit CHANGEDSINCE. |
+
+Include a replay spanning two [ADR-0005](../decisions/ADR-0005-lock-and-cancellation.md) pages. Interrupt after the first page and inspect the durable checkpoint. Publishing the mailbox-wide value of 12 there would skip the second page. High confidence in wire semantics. Adapter behavior and bounded recovery remain unmeasured.
+
+### D9 follow-up • 2026-12-22
+
+[In-memory wire tests](../../experiments/protocols/tests/reconnect.rs) passed 2/2 with imap-next 0.3.4, imap-codec 2.0.0-alpha.10 and imap-types 2.0.0-alpha.8. The client emitted SELECT with epoch 42 and cursor 9. It exposed 12 and VANISHED (EARLIER) before requesting more bytes. Dropping that client and explicitly starting another from 9 produced the same prefix, then FETCH and matching tagged OK. A separate response exposed epoch 43 and NOMODSEQ as typed codes.
+
+High confidence for these parser events. The harness supplies the old cursor and assumes ENABLE succeeded. Still open are durable checkpoint selection after interruption, UID reconciliation, fallback commands and page limits. The full offline suite build was interrupted during dependency compilation. The focused run used nix develop . and cargo test --offline with a temporary manifest pointing at this test, seeded from the protocol lockfile with only its imap-next dependency line. To rerun in the full workspace use cargo test --locked --test reconnect from experiments/protocols.
+
+## D10 • Bounding UID fallback
+
+2026-12-22. [Parser probes](../../experiments/protocols/tests/reconnect.rs) passed 4/4 including D9 with the same isolated manifest and cargo test --locked --offline. At a 64-byte response limit, imap-next 0.3.4 accepted 126 individual FETCH replies followed by tagged OK. One SEARCH reply containing just ten sparse UIDs exceeded that limit and raised ResponseTooLong. High confidence for these synthetic inputs. The harness feeds one FETCH at a time and measures neither peak memory nor server behavior.
+
+**Proposed fallback.** Count decoded changes and bytes independently of parser limits. Stage up to 125 changes or 1 MiB per page with backpressure. On parser error discard incomplete coverage even if a tagged OK follows. Keep the last published inventory until all ranges succeed. [W9](../findings/daemon-review.md) still blocks efficient publication.
+
+For new arrivals, capture UIDNEXT at selection and scan from the previous covered upper bound plus one through UIDNEXT minus one. Check the bounds before constructing a range. With UIDNEXT 101 and coverage through 100, issue no request. IMAP treats 101:100 as 100:101 and 101:* can include UID 100. Reconcile older UIDs separately for flag changes and expunges. [RFC 9051 sequence ranges](https://www.rfc-editor.org/rfc/rfc9051.html#section-9)
+
+For full recovery, fixed windows of 125 UID numbers would require 10,080 commands to reach UID 1,260,000 in the synthetic example with just 126 messages. Trial wider numeric ranges with streamed FETCH responses and bounded staging. Servers advertising PARTIAL can limit matches per UID FETCH, but the pinned typed FetchModifier only exposes ChangedSince and Vanished. [RFC 9394](https://www.rfc-editor.org/rfc/rfc9394.html) and [imap-types 2.0.0-alpha.8](https://docs.rs/imap-types/2.0.0-alpha.8/src/imap_types/command.rs.html#1875-1878)
+
+Next mock check: interleave unsolicited flag changes and expunges during a sparse scan, interrupt on page two, and compare the restarted inventory with the server after it becomes idle. The parser probes alone establish no snapshot guarantee.
+
+## D11 • Concurrent changes during UID fallback
+
+2026-12-22. Standards review, high confidence in the cited wire rules. RFC 9051 permits EXPUNGE during UID FETCH and UID SEARCH. Its number identifies a message sequence position, and later positions immediately shift. FETCH responses caused by UID commands include the UID, but the number preceding FETCH is still a sequence position. A sparse UID scan alone does not establish a complete sequence-to-UID map, so applying an EXPUNGE position directly as a UID could remove the wrong message. [RFC 9051 §6.4.9](https://www.rfc-editor.org/rfc/rfc9051.html#section-6.4.9) and [§7.5.1](https://www.rfc-editor.org/rfc/rfc9051.html#section-7.5.1).
+
+Example: the selected mailbox contains UIDs 10, 40 and 90. After fetching UID 10, the server sends `* 2 EXPUNGE`, removing UID 40, followed by `* 2 FETCH (UID 90 FLAGS (\\Seen))`. Sequence 2 now refers to UID 90. If the client had not established the whole ordered mapping, it cannot safely infer the expunged UID from the first response.
+
+Proposed recovery rule: treat an unmappable EXPUNGE during an inventory scan as invalidating that scan's coverage. Retain the prior published view and pending intent, reconnect or reselect as needed, and repeat reconciliation with bounded retry and a visible retryable status if the mailbox continues changing. An implementation that instead maintains a complete, correctly updated sequence map needs a separate bounded-memory design. Interleaved unsolicited flag FETCH responses must also be integrated in arrival order when attributable, or trigger reconciliation. A successful tagged response is not a snapshot guarantee across multiple commands. These are design proposals, not tested adapter behavior.
+
+Mock acceptance should exercise the example above, an interruption after the first staged page, and a reconnect after the mailbox becomes idle. Verify eventual agreement with the synthetic server, no deletion of UID 90, and preservation of pending operations. Also test repeated concurrent changes and retry exhaustion. W9 remains a separate prerequisite for publishing a completed large inventory.
+
+## D12 • Interrupted inventory and parser measurements
+
+2026-12-22, base 8f33418 with the [reconnect experiment](../../experiments/protocols/tests/reconnect.rs). The synthetic model stages 125 decoded UID and seen-flag pairs per page in a private map. Dropping the input after row 126 kept the published 127-row inventory intact. Three independent scans encountering an EXPUNGE after page one also left it intact. A clean retry with a late flag update matched the expected 126 rows, including UID 30 marked seen and UID 20 absent. The model abandons a connection at the first ambiguous event. It does not implement retry scheduling, persistent storage, pending actions or the byte cap. Its private map grows with the inventory.
+
+Separate stream measurement with imap-next 0.3.4, unoptimized test profile, debug info disabled, i5-4300U. Each row generates and parses one FETCH response, UID stride 10,000, empty flags, 64-byte response limit. Each process checks the final tagged completion. The stream discards decoded rows. No mailbox map, TLS, disk or UI. Three rounds in ascending size, fresh process per size, GNU time 1.10 peak RSS in KiB. Concurrent builds affected elapsed time.
+
+|Rows|Elapsed seconds in run order|Peak RSS in run order|
+|---:|---|---|
+|0|0.000155, 0.000144, 0.000164|4596, 4448, 4364|
+|10,000|0.636, 0.759, 0.723|4716, 4628, 4520|
+|100,000|7.768, 8.480, 14.276|4528, 4640, 4652|
+
+Median throughput was about 11,800 rows/s at 100,000 rows. Peak RSS showed no growth trend across these sizes. This result covers the one-response-at-a-time input pattern only. Test large socket reads, backpressure and a slow storage consumer before setting budgets.
+
+Focused run used the D9 temporary manifest with cargo test --locked --offline and cargo clippy --tests --profile test --no-deps --offline --locked -- -D warnings. Five tests passed and the measurement ran separately. To repeat, build the reconnect test with cargo test --locked --test reconnect --no-run in experiments/protocols. Set AETHER_TRIAL_ROWS to each size and run GNU time -f %M on the printed binary with --ignored --exact stream_sparse_fetches --nocapture. Full workspace feature unification can change the baseline.
+
+Full isolated protocol workspace verification also passed in nix develop . with cargo test --manifest-path experiments/protocols/Cargo.toml --locked --offline -j 2 (five reconnect and eight existing cases, one manual measurement skipped) and cargo fmt --manifest-path experiments/protocols/Cargo.toml --all -- --check.
+
+## D13 • SMTP recipient accounting and lock timing
+
+2026-12-22. Source review of [Lettre 0.11.26](https://static.crates.io/crates/lettre/lettre-0.11.26.crate), SHA-256 35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e matched the [registry index](https://index.crates.io/le/tt/lettre). The docs.rs source lookup failed. High confidence in this release's source, no SMTP runtime trial.
+
+- In src/transport/smtp/async_transport.rs lines 73–82 and 463–478, send_raw delegates to the connection and partial acceptance defaults off. In client/async_connection.rs lines 198–236, default behavior aborts on the first rejected RCPT before sending DATA. Earlier positive RCPT replies alone do not mean the message was submitted.
+- With allow_partial_recipients enabled, the loop counts accepted recipients and keeps the last rejection. If any recipient succeeds it proceeds to DATA and returns the final response. A caller cannot reconstruct the rejected subset from that success. The tracing branch can emit recipient addresses and reply text. Reject this mode for Aether's recipient ledger.
+- The public message_iter method at lines 392–410 writes the terminator and reads the reply in one call. A trial using explicit MAIL, RCPT and DATA commands can persist the exact accepted subset after a 354 response and **before** calling message. Require the writer's durable acknowledgement before sending content. A lock or crash after that acknowledgement and before durable final status leaves those recipients uncertain. This conservative window includes some attempts where no bytes were sent. A single high-level send would require marking uncertainty even earlier.
+
+Proposed synthetic script: accept A, temporarily reject B (450), permanently reject C (550), then issue 354. Drop the final reply after receiving the terminator. On restart A must stay unknown, B alone can become eligible for bounded retry, and C needs correction. Repeat with a durable final 250 and with a crash between receiving 250 and committing it. Only the durable 250 case establishes server acceptance. A lock before the writer acknowledges must prevent entry into message, and a failed acknowledgement must be reconciled against durable state. Verify TLS, extension negotiation, command validation and error classification before considering a lower-level transport. [SMTP reply semantics](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.2.5) and [timeout after DATA](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.5.3.2.6).

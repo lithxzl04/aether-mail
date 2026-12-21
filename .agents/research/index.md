@@ -14,3 +14,11 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [E6 Rust linkage](encrypted-storage.md) confirms the SQLCipher build and demonstrates plaintext fallback in an unguarded SQLite control.
 
 [E7 Rust storage implementation](encrypted-storage.md) and [ADR-0003](../decisions/ADR-0003-storage.md) supersede the trial-only status.
+
+[D9 IMAP reconnect checkpoint boundary](protocol-trials.md#d9--imap-reconnect-checkpoint-boundary) records two passing parser probes and the remaining adapter recovery cases.
+
+[D10 Bounding UID fallback](protocol-trials.md#d10--bounding-uid-fallback) covers parser limits, reversed ranges and sparse mailbox recovery costs.
+
+[D11 Concurrent UID fallback changes](protocol-trials.md#d11--concurrent-changes-during-uid-fallback) records sequence-number ambiguity and proposed recovery checks.
+
+[D12 Interrupted inventory and parser measurements](protocol-trials.md#d12--interrupted-inventory-and-parser-measurements) covers synthetic retry and stream RSS. [D13 SMTP recipient accounting](protocol-trials.md#d13--smtp-recipient-accounting-and-lock-timing) records Lettre 0.11.26 source findings and the proposed lock boundary.
