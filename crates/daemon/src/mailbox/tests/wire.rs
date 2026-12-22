@@ -3,8 +3,8 @@
 use super::{Bench, run};
 use crate::{
     mailbox::{
-        Failure, Mailbox, Mutation, Position, Refusal, Stop, Written,
-        jmap::{Jmap, endpoint},
+        Failure, Item, LABEL, Mailbox, Mutation, Position, Refusal, Stop, Written,
+        jmap::{Jmap, endpoint, unix},
         round,
     },
     tls::{
@@ -211,6 +211,14 @@ pub(super) async fn serve_as(
     (port, server)
 }
 
+pub(super) fn names() -> Value {
+    reply(
+        "Mailbox/get",
+        json!({"state":"m","notFound":[],"list":[{"id":"inbox","name":"Inbox","role":"inbox"},
+        {"id":"archive","name":"Old mail","role":null}]}),
+    )
+}
+
 pub(super) fn mail(key: &str) -> Value {
     json!({"id":key,"subject":"synthetic","preview":key,"keywords":{},"mailboxIds":{"inbox":true}})
 }
@@ -231,6 +239,7 @@ fn interrupted_scan_resumes_by_anchor_and_commits_only_complete_deltas() {
         partial["methodResponses"][0][1]["hasMoreChanges"] = json!(true);
         let (mut jmap, server) = peer(vec![
             session(3),
+            names(),
             start,
             reply(
                 "Email/query",
@@ -282,18 +291,167 @@ fn interrupted_scan_resumes_by_anchor_and_commits_only_complete_deltas() {
         .await
         .unwrap();
         let calls = server.await.unwrap();
-        assert_eq!(calls[0][1]["ids"], json!([]));
-        for i in [3, 4] {
+        assert_eq!(calls[0][0], "Mailbox/get");
+        assert_eq!(calls[1][1]["ids"], json!([]));
+        for i in [4, 5] {
             assert_eq!(calls[i][1]["anchor"], "B");
             assert_eq!(calls[i][1]["anchorOffset"], 1);
         }
-        assert_eq!(calls[5][1]["sinceState"], "s:0");
-        assert_eq!(calls[5], calls[7]);
-        assert_eq!(calls[10][1]["sinceState"], "s1");
+        assert_eq!(calls[6][1]["sinceState"], "s:0");
+        assert_eq!(calls[6], calls[8]);
+        assert_eq!(calls[11][1]["sinceState"], "s1");
         assert_eq!(
-            calls[9][1]["properties"],
+            calls[10][1]["properties"],
             json!(["id", "keywords", "mailboxIds"])
         );
+    });
+}
+
+/// The sender, subject and time of a message that the server describes like this.
+async fn envelope(from: Value, subject: Value, received: Value) -> (String, String, i64) {
+    let mut message = mail("A");
+    message["from"] = from;
+    message["subject"] = subject;
+    message["receivedAt"] = received;
+    let script = vec![
+        session(3),
+        delta("old", "new", &["A"], &[], &[]),
+        get(json!([message])),
+    ];
+    let (mut jmap, server) = peer(script).await;
+    let mut page = jmap.page("a", Position::Since("old"), 3).await.unwrap();
+    let calls = server.await.unwrap();
+    let asked = json!([
+        "id",
+        "keywords",
+        "mailboxIds",
+        "subject",
+        "preview",
+        "from",
+        "receivedAt"
+    ]);
+    assert_eq!(calls[1][1]["properties"], asked);
+    let (_, Item::Put(_, found, _)) = page.changes.remove(0) else {
+        panic!("expected a message");
+    };
+    (found.sender, found.subject, found.received)
+}
+
+#[test]
+fn a_message_brings_its_sender_subject_and_time() {
+    run(async {
+        let time = json!("2026-12-22T09:00:00Z");
+        let from = json!([{"name":"Jürgen","email":"j@example.test"}, {"name":null,"email":"b@example.test"},
+            {"name":" ","email":"c@example.test"}]);
+        let found = envelope(from, json!("Größe"), time.clone()).await;
+        let sender = "Jürgen <j@example.test>, b@example.test, c@example.test";
+        assert_eq!(found, (sender.into(), "Größe".into(), 1_797_930_000));
+
+        // The message counts even without them.
+        let blank = (String::new(), String::new(), 0);
+        for from in [json!(null), json!("x"), json!([]), json!([{"name":"x"}, 7])] {
+            let found = envelope(from, json!(null), json!("yesterday")).await;
+            assert_eq!(found, blank);
+        }
+        // Neither may be longer than the daemon accepts, nor end inside a letter.
+        let long = "ü".repeat(LABEL);
+        let from = json!([{"email":format!("x{long}")}]);
+        let (sender, subject, _) = envelope(from, json!(long), time).await;
+        assert_eq!((sender.len(), subject.len()), (LABEL - 1, LABEL));
+    });
+}
+
+#[test]
+fn dates_are_read_exactly_or_not_at_all() {
+    for (date, seconds) in [
+        ("1970-01-01T00:00:00Z", 0),
+        ("1969-12-31T23:59:59Z", -1),
+        ("2000-02-29T23:59:59Z", 951_868_799),
+        ("2014-10-30T06:12:00.123Z", 1_414_649_520),
+        ("2027-01-01T00:00:00Z", 1_798_761_600),
+        ("2100-03-01T00:00:00Z", 4_107_542_400),
+        ("0001-01-01T00:00:00Z", -62_135_596_800),
+    ] {
+        assert_eq!(unix(date), Some(seconds), "{date}");
+    }
+    for date in [
+        "",
+        "Z",
+        "2014-10-30T06:12:00",
+        "2014-10-30T06:12:00+01:00",
+        "2014-10-30 06:12:00Z",
+        "2014-13-30T06:12:00Z",
+        "2014-00-30T06:12:00Z",
+        "2014-10-32T06:12:00Z",
+        "2014-10-30T24:12:00Z",
+        "2014-10-30T06:60:00Z",
+        "2014-10-30T06:12:61Z",
+        "2014-10-30T06:12Z",
+        "2014-10-30T06:12:00:00Z",
+        "+014-10-30T06:12:00Z",
+        "2014-1-30T06:12:00Z",
+    ] {
+        assert_eq!(unix(date), None, "{date}");
+    }
+}
+
+#[test]
+fn mailboxes_are_named_once_and_again_for_an_unknown_one() {
+    run(async {
+        let mut elsewhere = mail("B");
+        elsewhere["mailboxIds"] = json!({"new":true});
+        let too_many = reply("error", json!({"type":"requestTooLarge"}));
+        let careless = reply(
+            "Mailbox/get",
+            json!({"state":"m","list":[{"id":"bad id","name":"x"},{"id":"x"},
+            {"id":"new","name":"New","role":7}, "x"]}),
+        );
+        let (mut jmap, server) = peer(vec![
+            session(3),
+            names(),
+            delta("1", "2", &["A"], &[], &[]),
+            get(json!([mail("A")])),
+            delta("2", "3", &["B"], &[], &[]),
+            get(json!([elsewhere.clone()])),
+            too_many,
+            delta("3", "4", &["B"], &[], &[]),
+            get(json!([elsewhere])),
+            careless,
+            session(3),
+            json!(REFUSED),
+        ])
+        .await;
+        let mut shown = Vec::new();
+        for state in ["1", "2", "3", "4"] {
+            // The second call finds nothing new to ask for.
+            for _ in 0..2 {
+                let places = jmap.mailboxes("a").await.unwrap();
+                shown.extend(places.into_iter().map(|p| (p.remote, p.name, p.role)));
+                shown.push((state.into(), String::new(), None));
+            }
+            if state != "4" {
+                jmap.page("a", Position::Since(state), 3).await.unwrap();
+            }
+        }
+        shown.retain(|(remote, name, _)| !name.is_empty() || remote == "4");
+        let name = |id: &str, name: &str, role: Option<&str>| {
+            (id.to_owned(), name.to_owned(), role.map(str::to_owned))
+        };
+        let end = || name("4", "", None);
+        assert_eq!(
+            shown,
+            [
+                name("inbox", "Inbox", Some("inbox")),
+                name("archive", "Old mail", None),
+                name("new", "New", None),
+                end(),
+                end(),
+            ]
+        );
+        // Other failures end the round like those of any request.
+        let mut fresh = jmap.sender();
+        assert_eq!(fresh.mailboxes("a").await, Err(Failure::LoginRefused));
+        assert_eq!(server.await.unwrap().len(), 10);
     });
 }
 
@@ -324,6 +482,7 @@ fn lost_receipt_is_read_back_before_the_next_flag_write() {
             .unwrap();
         let (mut jmap, server) = peer(vec![
             session(3),
+            names(),
             json!("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"),
             session(3),
             get(json!([{"id":"A","mailboxIds":{"inbox":true},"keywords":{"$seen":true}}])),
@@ -344,14 +503,14 @@ fn lost_receipt_is_read_back_before_the_next_flag_write() {
         .await
         .unwrap();
         let calls = server.await.unwrap();
-        assert_eq!(calls[0][1]["update"], json!({"A":{"keywords/$seen":true}}));
-        assert_eq!(calls[1][0], "Email/get");
-        assert_eq!(calls[2][1]["update"], json!({"A":{"keywords/$seen":null}}));
+        assert_eq!(calls[1][1]["update"], json!({"A":{"keywords/$seen":true}}));
+        assert_eq!(calls[2][0], "Email/get");
+        assert_eq!(calls[3][1]["update"], json!({"A":{"keywords/$seen":null}}));
         assert_eq!(
-            calls[3][1]["update"],
+            calls[4][1]["update"],
             json!({"B":{"keywords/x~1y~0z":true}})
         );
-        assert_eq!(calls[4][1]["sinceState"], "s1");
+        assert_eq!(calls[5][1]["sinceState"], "s1");
     });
 }
 

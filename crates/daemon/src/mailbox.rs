@@ -25,6 +25,9 @@ const CALL_LIMIT: Duration = Duration::from_secs(300);
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
 const PAGE: usize = if cfg!(test) { 3 } else { 125 };
 const PAGE_BYTES: usize = 1 << 20;
+/// Longest sender and subject, each. They come on top of the page cap, because most of a page can
+/// be the texts that they were taken from.
+const LABEL: usize = 1024;
 /// Bounds on a server's pause (ADR-0011), so that every pause ends: for one whose length cannot be
 /// read, and for one far too long.
 const UNREADABLE_PAUSE: Duration = Duration::from_secs(15 * 60);
@@ -63,10 +66,15 @@ pub enum Coverage {
 }
 
 pub enum Item {
+    /// The adapter shortens the sender and the subject with [`label`].
     Put(String, Envelope, Marks),
     /// Only in a delta, for a message that existed at the cursor.
     Mark(Marks),
     Gone,
+}
+
+fn label(text: &str) -> String {
+    text[..text.floor_char_boundary(LABEL)].to_owned()
 }
 
 /// Changes by message ID. An ID carries the protocol epoch, such as `UIDVALIDITY/UID`.
@@ -449,19 +457,23 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
         .map(|(id, item)| {
             id.len()
                 + match item {
-                    Item::Put(
-                        body,
-                        Envelope {
-                            sender, subject, ..
-                        },
-                        marks,
-                    ) => body.len() + sender.len() + subject.len() + size(marks),
+                    Item::Put(body, _, marks) => body.len() + size(marks),
                     Item::Mark(marks) => size(marks),
                     Item::Gone => 0,
                 }
         })
         .sum();
-    if changes.len() > PAGE || bytes > PAGE_BYTES {
+    let long = |(_, item): &(String, Item)| match item {
+        Item::Put(
+            _,
+            Envelope {
+                sender, subject, ..
+            },
+            _,
+        ) => sender.len().max(subject.len()) > LABEL,
+        _ => false,
+    };
+    if changes.len() > PAGE || bytes > PAGE_BYTES || changes.iter().any(long) {
         return Err(Failure::Protocol.into());
     }
     let (page, next) = match coverage {

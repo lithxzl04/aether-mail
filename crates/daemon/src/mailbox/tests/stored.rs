@@ -2,7 +2,7 @@
 use super::{
     imap::{END, SELECT, hello, mail as message, selected, serve_text},
     run,
-    wire::{BASIC, accept, answer, delta, get, mail, receive, reply, serve_as, session},
+    wire::{BASIC, accept, answer, delta, get, mail, names, receive, reply, serve_as, session},
 };
 use crate::{
     session::{
@@ -73,6 +73,7 @@ fn one_session_holds_every_kind_of_account() {
             "Bearer synthetic password",
             vec![
                 session(3),
+                names(),
                 start,
                 reply("Email/query", json!({"ids":["A"],"position":0})),
                 get(json!([mail("A")])),

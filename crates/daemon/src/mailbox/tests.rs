@@ -748,7 +748,7 @@ fn unusable_pages_commit_nothing_and_never_loop() {
     let mark = || vec![("9".to_owned(), Item::Mark(Marks::default()))];
     let huge = "x".repeat(PAGE_BYTES);
     let subject = Envelope {
-        subject: huge.clone(),
+        subject: "x".repeat(LABEL + 1),
         ..Envelope::default()
     };
     let loud = Item::Put("x".into(), subject, Marks::default());

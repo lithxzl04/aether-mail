@@ -2,7 +2,7 @@
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
     Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, Position,
-    Refusal, Written,
+    Refusal, Written, label,
 };
 use crate::{
     outbox::since_1970,
@@ -447,7 +447,7 @@ fn marks(flags: BTreeSet<String>) -> Marks {
 // for message bodies is chosen, which can read their names.
 fn put(subject: String, flags: BTreeSet<String>) -> Item {
     let envelope = Envelope {
-        subject: subject.clone(),
+        subject: label(&subject),
         ..Envelope::default()
     };
     Item::Put(subject, envelope, marks(flags))

@@ -2,14 +2,19 @@
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
     Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES,
-    Place, Position, Refusal, Written,
+    Place, Position, Refusal, Written, label,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
 use aether_storage::Server;
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect, retry};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, mem, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_rustls::rustls::ClientConfig;
 use zeroize::Zeroizing;
 
@@ -20,6 +25,9 @@ const MAIL: &str = "urn:ietf:params:jmap:mail";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
 pub(super) const PAGES_PER_ROUND: usize = 256;
 const REDIRECTS: usize = 3;
+/// How long the names of the mailboxes hold, unless a message is in one without a name. Asking
+/// in every round would double the requests of an idle account.
+const NAMES: Duration = Duration::from_secs(10 * 60);
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -29,6 +37,9 @@ pub struct Jmap {
     session: Option<Session>,
     pages_left: usize,
     failure: Option<Failure>,
+    /// The mailboxes that have a name, and when the server was asked.
+    named: BTreeSet<String>,
+    asked: Option<Instant>,
 }
 
 /// Every request needs it.
@@ -105,6 +116,69 @@ fn marks(email: &Value) -> Result<Marks> {
         mailboxes,
         flags: names("keywords", keyword)?,
     })
+}
+
+/// The addresses of a From header, as `Name <address>`. An unreadable one is left out, because the
+/// message counts without it.
+fn sender(from: &Value) -> String {
+    let addresses = from.as_array().into_iter().flatten();
+    let addresses = addresses.filter_map(|from| {
+        let name = from["name"].as_str().map_or("", str::trim);
+        match (name, from["email"].as_str()?) {
+            ("", email) => Some(email.to_owned()),
+            (name, email) => Some(format!("{name} <{email}>")),
+        }
+    });
+    label(&addresses.collect::<Vec<_>>().join(", "))
+}
+
+/// Three numbers of exactly these widths.
+fn numbers(text: &str, by: char, widths: [usize; 3]) -> Option<[i64; 3]> {
+    let mut parts = text.split(by);
+    let mut found = [0; 3];
+    for (number, width) in found.iter_mut().zip(widths) {
+        let digits = |part: &&str| part.len() == width && part.bytes().all(|b| b.is_ascii_digit());
+        *number = parts.next().filter(digits)?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(found)
+}
+
+/// The seconds since 1970 of a UTCDate (RFC 8620 §1.4), such as `2014-10-30T06:12:00Z`.
+pub(super) fn unix(date: &str) -> Option<i64> {
+    let (day, time) = date.strip_suffix('Z')?.split_once('T')?;
+    // Fractions of a second do not matter.
+    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
+    let [year, month, day] = numbers(day, '-', [4, 2, 2])?;
+    let [hour, minute, second] = numbers(time, ':', [2, 2, 2])?;
+    let real = (1..=12).contains(&month) && (1..=31).contains(&day);
+    // 60 is a leap second.
+    if !real || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Years start in March here, so that a leap day is the last day of its year.
+    let (year, month) = match month {
+        1 | 2 => (year - 1, month + 9),
+        _ => (year, month - 3),
+    };
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    let days = year * 365 + leaps + (month * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The mailboxes of a `Mailbox/get` reply. One without a usable ID or name is left out.
+// shortcut: a mailbox inside another shows only its own name. Add the path from parentId when the
+// window shows folders.
+fn places(reply: &Value) -> Vec<Place> {
+    let list = reply["list"].as_array().into_iter().flatten();
+    let place = |mailbox: &Value| {
+        let remote = mailbox["id"].as_str().filter(|key| id(key))?;
+        Some(Place {
+            remote: remote.to_owned(),
+            name: label(mailbox["name"].as_str()?),
+            role: mailbox["role"].as_str().map(label),
+        })
+    };
+    list.filter_map(place).collect()
 }
 
 /// A header that must not be ambiguous.
@@ -187,6 +261,8 @@ impl Jmap {
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,
+            named: BTreeSet::new(),
+            asked: None,
         }
     }
 
@@ -198,6 +274,8 @@ impl Jmap {
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,
+            named: BTreeSet::new(),
+            asked: None,
         }
     }
 
@@ -404,7 +482,7 @@ impl Session {
         }
         let mut properties = vec!["id", "keywords", "mailboxIds"];
         if text {
-            properties.extend(["subject", "preview"]);
+            properties.extend(["subject", "preview", "from", "receivedAt"]);
         }
         let reply = self
             .read("Email/get", json!({"ids":wanted,"properties":properties}))
@@ -424,8 +502,9 @@ impl Session {
                     value => string(value)?,
                 };
                 let envelope = Envelope {
-                    subject: subject.to_owned(),
-                    ..Envelope::default()
+                    sender: sender(&email["from"]),
+                    subject: label(subject),
+                    received: email["receivedAt"].as_str().and_then(unix).unwrap_or(0),
                 };
                 let text = format!("{subject}\n{}", string(&email["preview"])?);
                 Item::Put(text, envelope, marks)
@@ -608,8 +687,21 @@ impl Mailbox for Jmap {
         Ok(vec![session.account.clone()])
     }
 
-    async fn mailboxes(&mut self, _: &str) -> Result<Vec<Place>> {
-        Ok(Vec::new())
+    async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>> {
+        if self.asked.is_some_and(|asked| asked.elapsed() < NAMES) {
+            return Ok(Vec::new());
+        }
+        let session = self.enter(folder).await?;
+        let args = json!({"ids":null,"properties":["id","name","role"]});
+        let places = match session.read("Mailbox/get", args).await {
+            Ok(reply) => places(&reply),
+            // Mail is worth more than names. A server may refuse to list very many mailboxes.
+            Err(Protocol) => Vec::new(),
+            Err(failure) => return Err(failure),
+        };
+        self.asked = Some(Instant::now());
+        self.named = places.iter().map(|place| place.remote.clone()).collect();
+        Ok(places)
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
@@ -631,8 +723,13 @@ impl Mailbox for Jmap {
                 continue;
             }
             let mut batch = page?;
-            for (key, _) in &mut batch.changes {
+            for (key, item) in &mut batch.changes {
                 *key = format!("{folder}/{key}");
+                if let Item::Put(_, _, marks) | Item::Mark(marks) = item
+                    && !marks.mailboxes.is_subset(&self.named)
+                {
+                    self.asked = None;
+                }
             }
             return Ok(batch);
         }
