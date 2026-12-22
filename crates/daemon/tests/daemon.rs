@@ -1,6 +1,7 @@
 use aether_core::Scope;
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
@@ -194,6 +195,92 @@ fn wait_status(root: &Path, expected: &str) {
         assert!(Instant::now() < until, "expected {expected}, got {status}");
         sleep(Duration::from_millis(30));
     }
+}
+
+fn hear(mut mail: &UnixStream) -> Option<Value> {
+    let mut length = [0; 4];
+    mail.read_exact(&mut length).ok()?;
+    let mut answer = vec![0; u32::from_be_bytes(length) as usize];
+    mail.read_exact(&mut answer).unwrap();
+    Some(serde_json::from_slice(&answer).unwrap())
+}
+
+fn ask(mut mail: &UnixStream, question: &Value) {
+    let question = question.to_string();
+    let length = u32::try_from(question.len()).unwrap();
+    mail.write_all(&length.to_be_bytes()).unwrap();
+    mail.write_all(question.as_bytes()).unwrap();
+}
+
+#[test]
+fn mail_is_read_until_the_next_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    create(root);
+    let (_service, _bus, _logind) = serve(root, &["--synthetic"]);
+    wait_status(root, "locked");
+    let path = root.join("aether/mail.sock");
+    let mode = path.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let connect = || {
+        let mail = UnixStream::connect(&path).unwrap();
+        mail.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        mail
+    };
+    let locked = Some(json!({"error":"locked"}));
+    assert_eq!(hear(&connect()), locked);
+    assert!(input(root, "unlock", PASS).status.success());
+
+    // The second account answers only on its third attempt. A window that asks after every
+    // change sees its mail without asking in vain.
+    let (mail, changes) = (connect(), connect());
+    let get = |question: Value| {
+        ask(&mail, &question);
+        hear(&mail).unwrap()
+    };
+    let order = loop {
+        let shown = get(json!({"ask":"mailboxes"}));
+        let mailboxes = shown["mailboxes"].as_array().unwrap();
+        let inboxes: Vec<_> = mailboxes.iter().filter(|b| b["role"] == "inbox").collect();
+        assert_eq!(inboxes.len(), mailboxes.len());
+        let ids: Vec<_> = inboxes.iter().map(|b| &b["id"]).collect();
+        let order = get(json!({"ask":"order","mailboxes":ids}));
+        if order["messages"].as_array().unwrap().len() == 2 {
+            break order;
+        }
+        ask(&changes, &json!({"ask":"change","since":order["revision"]}));
+        assert!(hear(&changes).unwrap()["revision"].is_u64());
+    };
+    let rows = get(json!({"ask":"rows","messages":order["messages"]}));
+    let rows = rows["rows"].as_array().unwrap();
+    let mut shown: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["account"].as_u64().unwrap(),
+                row["subject"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    shown.sort();
+    assert_eq!(shown, [(1, "synthetic alpha"), (2, "synthetic beta")]);
+    let text = get(json!({"ask":"text","message":rows[0]["id"]}));
+    assert_eq!(text["text"], rows[0]["subject"]);
+
+    // A lock ends both, also the one that waits.
+    ask(&changes, &json!({"ask":"change","since":order["revision"]}));
+    let lock = command(root, "lock").output().unwrap();
+    assert!(lock.status.success());
+    assert_eq!((hear(&mail), hear(&changes)), (None, None));
+    assert_eq!(hear(&connect()), locked);
+    // Nothing keeps the profile open.
+    assert!(Store::unlock(&root.join("aether/profile"), PASS).is_ok());
+    assert!(command(root, "stop").output().unwrap().status.success());
+    eventually("mail.sock is left behind", || {
+        (!path.exists()).then_some(())
+    });
 }
 
 #[test]

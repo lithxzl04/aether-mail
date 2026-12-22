@@ -4,14 +4,14 @@
 
 All steps of the [connection design](design/connections.md#order-of-work), the [IMAP comparison](design/uid-comparison.md#order-of-work) and [rejected IMAP answers](design/rejected-answers.md) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) and [D38](research/protocol-trials.md#d38--the-subject-header-against-dovecot) checked them on local Dovecot. Nothing is claimed.
 
-**Pushed:** everything up to d5cec02. Later commits are local. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to 82bd6f6. Later commits are local. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Its order of work starts with schema v8.
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Steps 1 to 3 of its [order of work](design/reading-mail.md#order-of-work) are done ([T43](logs/index.md)): schema v8, JMAP names and dates, and `mail.sock`. **Next is the window itself**, with the list and plain text for the invented accounts. They need more than one message each for that.
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
 
 Do not lock the user's screen or suspend the laptop without asking.
@@ -126,4 +126,4 @@ The UI comparison (backlog G) depends on none of these. What is pushed is listed
 
 Good to know:
 - The migration leaves `profile.v6.db` beside the profile, with old passwords in it, for [7 days](design/migration-copy.md). [Going back](design/encrypted-storage.md#migration-from-v6) sends nothing by itself.
-- [migrate-v7.sql](../crates/storage/src/migrate-v7.sql) must end with the same tables as schema.sql. A test compares them, using the old schema in `crates/storage/tests/schema-v6.sql`.
+- A new profile is schema.sql and mail.sql. [migrate-v7.sql](../crates/storage/src/migrate-v7.sql), then migrate-v8.sql and mail.sql, must end with the same tables. A test compares them, using the old schema in `crates/storage/tests/schema-v6.sql`.

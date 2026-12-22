@@ -5,11 +5,13 @@ mod accounts;
 mod desktop;
 mod mailbox;
 mod outbox;
+mod reading;
 mod session;
 mod smtp;
 mod tls;
 
 use aether_storage::{Account, Error, Store};
+use reading::Desk;
 use rustix::{
     io::Errno,
     net::sockopt::socket_peercred,
@@ -43,6 +45,7 @@ const UNLOCK: u8 = 2;
 const LOCK: u8 = 3;
 const STOP: u8 = 4;
 const LOCK_SOCKET: &str = "lock.sock";
+const MAIL_SOCKET: &str = "mail.sock";
 /// The folder of a profile whose recovery code was not confirmed yet, beside the real one. Only
 /// `init` and `confirm` use it, so nothing gets into a profile that nobody could recover.
 const UNCONFIRMED: &str = "profile.new";
@@ -229,6 +232,14 @@ impl Vault {
         handle.get()
     }
 
+    /// Where mail can be read, while it is unlocked.
+    fn desk(&self) -> Option<Arc<Desk>> {
+        match &*hold(&self.state) {
+            State::Unlocked(session) => session.desk(),
+            _ => None,
+        }
+    }
+
     /// `epoch` comes from [`Vault::admit`] when the request arrives. Any later lock wins.
     fn unlock(
         &self,
@@ -324,6 +335,22 @@ fn serve_lock(listener: &UnixListener, vault: &Vault) {
     std::process::exit(1);
 }
 
+/// Never waits for a client, so that none can keep others from reading.
+fn serve_mail(listener: &UnixListener, vault: &Vault) {
+    while let Ok(stream) = accept(listener) {
+        if check_peer(&stream).is_ok() {
+            // One that could not be served sees its connection end.
+            let _ = match vault.desk() {
+                Some(desk) => desk.admit(stream),
+                None => reading::refuse(&stream, "locked"),
+            };
+        }
+    }
+    // The window could show no mail, and nobody would know why.
+    vault.lock();
+    std::process::exit(1);
+}
+
 /// `sync` lets stored accounts contact their IMAP or JMAP server. It is off by default until
 /// real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts, for tests.
 fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
@@ -348,6 +375,12 @@ fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
     thread::Builder::new()
         .name("lock".into())
         .spawn(move || serve_lock(&lock_listener, &lock_vault))?;
+    let mail_path = path.with_file_name(MAIL_SOCKET);
+    let mail_listener = bind(&mail_path)?;
+    let mail_vault = vault.clone();
+    thread::Builder::new()
+        .name("mail".into())
+        .spawn(move || serve_mail(&mail_listener, &mail_vault))?;
     let (tried, first) = mpsc::sync_channel(1);
     let desktop_vault = vault.clone();
     thread::Builder::new()
@@ -382,6 +415,7 @@ fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
         }
     }
     fs::remove_file(lock_path)?;
+    fs::remove_file(mail_path)?;
     fs::remove_file(path)
 }
 

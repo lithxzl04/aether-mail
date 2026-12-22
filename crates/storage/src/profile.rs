@@ -1,4 +1,4 @@
-use crate::{Error, Result, Store};
+use crate::{Error, Reader, Result, Store};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -274,6 +274,16 @@ impl Store {
     }
 
     pub fn unlock(dir: &Path, passphrase: &str) -> Result<Self> {
+        Ok(Self::open(dir, passphrase)?.0)
+    }
+
+    pub fn unlock_for_reading(dir: &Path, passphrase: &str) -> Result<(Self, Reader)> {
+        let (store, key) = Self::open(dir, passphrase)?;
+        let reader = Reader::open(dir, key.expose())?;
+        Ok((store, reader))
+    }
+
+    fn open(dir: &Path, passphrase: &str) -> Result<(Self, RecoveryKey)> {
         let pass = passkey(passphrase)?;
         preflight()?;
         let guard = lock(dir)?;
@@ -282,11 +292,12 @@ impl Store {
             error => error,
         })?;
         let db = profile(dir, key.expose(), false)?;
-        Ok(Self {
+        let store = Self {
             db,
             dir: dir.into(),
             _lock: guard,
-        })
+        };
+        Ok((store, key))
     }
 
     /// Validate an offline code before replacing the passphrase wrapper.

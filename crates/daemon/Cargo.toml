@@ -22,7 +22,7 @@ tracing = { version = "0.1", default-features = false, features = ["max_level_of
 # See ADR-0007 for the TLS choices. Without the default features there is no builder,
 # native-tls, connection pool or lookup of the host name.
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
-rustix = { version = "1.1", features = ["net", "process"] }
+rustix = { version = "1.1", features = ["event", "net", "process"] }
 # TLS for IMAP and JMAP (ADR-0011), with the features lettre already enables.
 rustls-native-certs = "0.8"
 tokio = { version = "1.55", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }

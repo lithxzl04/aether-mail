@@ -594,3 +594,15 @@ Not found: servers that ignore the size limit on a header, and a server that sen
 In each run the inventory matched the second client after every step. Local search found the words of the odd subjects at the right message, and no message had a placeholder.
 
 **What this does not show.** Dovecot sent nothing that the library rejects. Stepping over answers was tested only with scripts, some of them written after the public reports in D37. No hosted provider was contacted.
+
+## D39 • Names and dates from Stalwart through mail.sock
+
+2026-12-23 • The `aetherd` program with one stored account at Stalwart 0.15.5, set up as in D33, in a network namespace with nothing but loopback. High confidence for this setup, none for other servers. A Python client imported four invented messages and made one mailbox. A temporary test in a copy of the tree then read everything through `mail.sock`. The scripts are not kept.
+
+- **Mailboxes:** all six came with their names, among them `Rechnungen & Öl`, and with the roles inbox, drafts, sent, trash and junk.
+- **Senders and subjects** arrived decoded, such as `Jürgen <j@example.test>` and `Größe`. A message with two senders shows both.
+- **Dates:** every message claimed to be from the year 2100. The order followed the time of the server.
+- **Two mailboxes:** a message in both shows in both.
+- **A message without sender, subject or date header** was stored with empty fields and synced like the others.
+
+Not covered: nested mailboxes, more than a handful of messages, renaming a mailbox while the daemon runs, and any hosted provider.

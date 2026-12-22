@@ -3,6 +3,7 @@
 use crate::{
     mailbox::{self, Job, Mailbox, imap::Imap, jmap::Jmap},
     outbox::{self, Outbox, Queue, Transport},
+    reading::Desk,
     smtp::Smtp,
 };
 use aether_storage::{Account, Error, Interrupter, Servers, Store};
@@ -53,6 +54,7 @@ fn write_events(
     mut rx: mpsc::Receiver<Event>,
     mut outbox: Queue,
     lock: &AtomicBool,
+    desk: &Desk,
 ) {
     let mut states: BTreeMap<u64, String> = BTreeMap::new();
     // A crash or an earlier lock can leave dead rows, so clean once after unlock.
@@ -84,7 +86,11 @@ fn write_events(
         match event {
             Event::State(account, state) => drop(states.insert(account, state)),
             Event::Store(job) => {
+                let before = store.writes();
                 job(&mut store);
+                if store.writes() != before {
+                    desk.notify();
+                }
                 dirty = true;
             }
             Event::Status(reply) => {
@@ -206,6 +212,7 @@ pub fn connect(
 
 /// Dropping a session locks it like [`Session::lock`], detaching stuck tasks.
 pub struct Session {
+    desk: Option<Arc<Desk>>,
     events: mpsc::Sender<Event>,
     lock_requested: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
@@ -237,12 +244,14 @@ impl Session {
         let writer = thread::Builder::new()
             .name("storage".into())
             .spawn(move || {
-                let result = Store::unlock(&path, &pass);
+                let result = Store::unlock_for_reading(&path, &pass);
                 drop(pass);
-                match result.and_then(|store| Ok((store.accounts()?, store))) {
-                    Ok((accounts, store)) => {
-                        if ready.send(Ok((store.interrupter(), accounts))).is_ok() {
-                            write_events(store, rx, queue, &flag);
+                match result.and_then(|(store, reader)| Ok((store.accounts()?, store, reader))) {
+                    Ok((accounts, store, reader)) => {
+                        let desk = Arc::new(Desk::new(reader));
+                        let opened = (store.interrupter(), accounts, desk.clone());
+                        if ready.send(Ok(opened)).is_ok() {
+                            write_events(store, rx, queue, &flag, &desk);
                         }
                     }
                     Err(error) => {
@@ -251,6 +260,7 @@ impl Session {
                 }
             })?;
         let mut session = Self {
+            desk: None,
             events,
             lock_requested,
             writer: Some(writer),
@@ -259,10 +269,11 @@ impl Session {
             cancel: None,
             network: None,
         };
-        let (interrupter, accounts) = opened
+        let (interrupter, accounts, desk) = opened
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
+        session.desk = Some(desk);
         let events = session.events.clone();
         let mut tasks = Tasks {
             outbox: Outbox { requests, events },
@@ -289,6 +300,11 @@ impl Session {
         Ok(session)
     }
 
+    /// Closed once the session is locked.
+    pub fn desk(&self) -> Option<Arc<Desk>> {
+        self.desk.clone()
+    }
+
     pub fn status(&self) -> StatusHandle {
         StatusHandle(self.events.clone())
     }
@@ -300,6 +316,12 @@ impl Session {
     /// The store always closes before this waits on the network. It closes at once, or after
     /// at most the grace period if sent content is waiting for its final reply (ADR-0006).
     fn close(&mut self) -> io::Result<Closed> {
+        // Takes milliseconds. The last connection to close can tidy up the write-ahead log, but
+        // only the store may write. The interrupts below mostly prevent that, and the next
+        // unlock then uses the log.
+        if let Some(desk) = self.desk.take() {
+            desk.close();
+        }
         self.lock_requested.store(true, Ordering::Release);
         // A full queue wakes the writer without this event.
         let _ = self.events.try_send(Event::Lock);
@@ -525,7 +547,7 @@ pub(crate) mod tests {
     #[test]
     fn submissions_overtake_queued_events_and_failures_show_in_status() {
         let (_tmp, dir, _) = profile();
-        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let (mut store, reader) = Store::unlock_for_reading(&dir, PASS).unwrap();
         let out = Outgoing {
             id: [1; 16],
             sender: "me@example.test",
@@ -541,7 +563,13 @@ pub(crate) mod tests {
         requests.send(Request::Claim(1, claim)).unwrap();
         let writer = thread::spawn(move || {
             let queue = Queue::new(submissions, Arc::default());
-            write_events(store, rx, queue, &AtomicBool::new(false));
+            write_events(
+                store,
+                rx,
+                queue,
+                &AtomicBool::new(false),
+                &Desk::new(reader),
+            );
         });
         let attempt = claimed.blocking_recv().unwrap().unwrap();
         assert!(!statuses.recv().unwrap().contains("outbox"));

@@ -5,6 +5,7 @@
 mod account;
 mod outbox;
 mod profile;
+mod read;
 mod sync;
 
 use rusqlite::Connection;
@@ -17,6 +18,7 @@ pub use outbox::{
     Resolution, Submission,
 };
 pub use profile::RecoveryKey;
+pub use read::{Listed, Reader, Row, Spot};
 pub use sync::{Change, Envelope, Marks, Operation, OperationState, Page, Place, Refusal};
 
 pub struct Store {
@@ -39,6 +41,11 @@ impl Interrupter {
 impl Store {
     pub fn interrupter(&self) -> Interrupter {
         Interrupter(self.db.get_interrupt_handle())
+    }
+
+    /// Grows with every row that this store writes, and never otherwise.
+    pub fn writes(&self) -> u64 {
+        self.db.total_changes()
     }
 }
 

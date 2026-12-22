@@ -150,7 +150,7 @@ fn joined(names: &BTreeSet<String>) -> Result<String> {
         .join(" "))
 }
 
-fn split(names: String) -> BTreeSet<String> {
+pub(crate) fn split(names: String) -> BTreeSet<String> {
     names.split_whitespace().map(str::to_owned).collect()
 }
 

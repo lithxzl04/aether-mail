@@ -1,0 +1,351 @@
+//! A second, read-only connection to an unlocked profile, so that a list never waits for the
+//! storage thread (ADR-0018). It sees what is committed, and only what the scopes have published.
+use crate::{Envelope, Error, Interrupter, Result, sync::split};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
+use std::{collections::BTreeSet, iter, path::Path};
+
+/// Most mailboxes in one order.
+const MERGED: usize = 100;
+
+/// Drop it before the store. The last one to close tidies up the write-ahead log, and this one
+/// may not write.
+pub struct Reader {
+    db: Connection,
+}
+
+/// A mailbox of some account.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: i64,
+    pub account: u64,
+    pub name: String,
+    /// See [`crate::Place::role`].
+    pub role: Option<String>,
+}
+
+/// Where a message stands in an order: when it was received, and its number. A number can be used
+/// again for another message, so it is only good for showing one.
+pub type Spot = (i64, i64);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Row {
+    pub id: i64,
+    pub account: u64,
+    pub envelope: Envelope,
+    pub flags: BTreeSet<String>,
+}
+
+impl Reader {
+    pub(crate) fn open(dir: &Path, key: &str) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            dir.join("profile.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.key(Some("main"), key, false)?;
+        db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;")?;
+        db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        Ok(Self { db })
+    }
+
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter(self.db.get_interrupt_handle())
+    }
+
+    /// The number and address of each stored account.
+    pub fn accounts(&self) -> Result<Vec<(u64, String)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id,address FROM account ORDER BY id")?;
+        let accounts = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+        Ok(accounts.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mailboxes(&self) -> Result<Vec<Listed>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id,account,name,role FROM mailbox ORDER BY account,id")?;
+        let mailboxes = stmt.query_map([], |r| {
+            Ok(Listed {
+                id: r.get(0)?,
+                account: u64::from_be_bytes(r.get(1)?),
+                name: r.get(2)?,
+                role: r.get(3)?,
+            })
+        })?;
+        Ok(mailboxes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The messages of some mailboxes, newest first and each once. Starts after `after`, and says
+    /// where to go on if there may be more than `limit`. Unknown mailboxes are empty.
+    pub fn order(
+        &mut self,
+        mailboxes: &[i64],
+        after: Option<Spot>,
+        limit: usize,
+    ) -> Result<(Vec<Spot>, Option<Spot>)> {
+        let bound = i64::try_from(limit).map_err(|_| Error::InvalidInput)?;
+        let mailboxes: BTreeSet<_> = mailboxes.iter().copied().collect();
+        if bound == 0 || mailboxes.len() > MERGED {
+            return Err(Error::InvalidInput);
+        }
+        let (time, id) = after.unwrap_or((i64::MAX, i64::MAX));
+        // Between two statements a scan could be published.
+        let tx = self.db.transaction()?;
+        let mut parts = Vec::new();
+        let mut values = Vec::new();
+        for mailbox in mailboxes {
+            let visible: Option<i64> = tx
+                .prepare(
+                    "SELECT visible FROM scope s JOIN mailbox b ON s.account=b.account
+                    AND s.id=b.scope WHERE b.id=?",
+                )?
+                .query_row([mailbox], |r| r.get(0))
+                .optional()?;
+            if let Some(visible) = visible {
+                parts.push(
+                    "SELECT received,message FROM placed WHERE mailbox=? AND born<=? AND seen>=?
+                    AND (received,message)<(?,?)",
+                );
+                values.extend([mailbox, visible, visible, time, id]);
+            }
+        }
+        if parts.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        // SQLite merges the parts, which are sorted already.
+        let sql = parts.join(" UNION ALL ") + " ORDER BY 1 DESC,2 DESC LIMIT ?";
+        let mut stmt = tx.prepare(&sql)?;
+        let spots = stmt.query_map(
+            params_from_iter(values.into_iter().chain(iter::once(bound))),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut spots: Vec<Spot> = spots.collect::<rusqlite::Result<_>>()?;
+        let next = spots.last().copied().filter(|_| spots.len() == limit);
+        // One that is in several of the mailboxes.
+        spots.dedup();
+        Ok((spots, next))
+    }
+
+    /// What a list shows. Leaves out messages that are gone.
+    pub fn rows(&self, messages: &[i64]) -> Result<Vec<Row>> {
+        let mut stmt = self.db.prepare(
+            "SELECT m.account,sender,subject,received,flags FROM message m
+            JOIN scope s ON s.account=m.account AND s.id=m.scope
+            WHERE local_id=? AND born<=visible AND seen>=visible",
+        )?;
+        let mut rows = Vec::with_capacity(messages.len());
+        for &id in messages {
+            let row = stmt.query_row([id], |r| {
+                Ok(Row {
+                    id,
+                    account: u64::from_be_bytes(r.get(0)?),
+                    envelope: Envelope {
+                        sender: r.get(1)?,
+                        subject: r.get(2)?,
+                        received: r.get(3)?,
+                    },
+                    flags: split(r.get(4)?),
+                })
+            });
+            rows.extend(row.optional()?);
+        }
+        Ok(rows)
+    }
+
+    /// The text of a message, or `None` if it is gone.
+    pub fn text(&self, message: i64) -> Result<Option<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT body FROM message_text t JOIN message m ON local_id=t.message
+            JOIN scope s ON s.account=m.account AND s.id=m.scope
+            WHERE local_id=? AND born<=visible AND seen>=visible",
+        )?;
+        Ok(stmt.query_row([message], |r| r.get(0)).optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Change, Marks, Page, Place, Store};
+    use aether_core::Scope;
+
+    const PASS: &str = "synthetic reader test";
+
+    fn open() -> (tempfile::TempDir, Store, Reader) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        Store::create(&dir, PASS).unwrap();
+        let (store, reader) = Store::unlock_for_reading(&dir, PASS).unwrap();
+        (tmp, store, reader)
+    }
+
+    /// Message `n` arrived at `times[n]` and is in the mailboxes.
+    fn fill(store: &mut Store, scope: Scope, times: &[i64], mailboxes: &[&str]) {
+        let marks = Marks {
+            flags: ["$seen".to_owned()].into(),
+            mailboxes: mailboxes.iter().map(|&name| name.to_owned()).collect(),
+        };
+        let messages: Vec<_> = times
+            .iter()
+            .enumerate()
+            .map(|(n, &received)| {
+                let envelope = Envelope {
+                    sender: format!("s{n}"),
+                    subject: format!("t{n}"),
+                    received,
+                };
+                (n.to_string(), envelope)
+            })
+            .collect();
+        let puts: Vec<_> = messages
+            .iter()
+            .map(|(id, envelope)| Change::Put {
+                id,
+                body: &envelope.subject,
+                envelope,
+                marks: &marks,
+            })
+            .collect();
+        let base = store.checkpoint(scope).unwrap();
+        let base = store.apply(&base, Page::Reset, &[]).unwrap();
+        store
+            .apply(&base, Page::Complete("s".into()), &puts)
+            .unwrap();
+    }
+
+    fn times(spots: &[Spot]) -> Vec<i64> {
+        spots.iter().map(|(time, _)| *time).collect()
+    }
+
+    #[test]
+    fn several_mailboxes_make_one_order_in_pages() {
+        let (_tmp, mut store, mut reader) = open();
+        let first = store.bind(1, "INBOX").unwrap();
+        let second = store.bind(2, "account").unwrap();
+        fill(&mut store, first, &[50, 10, 30, 30], &[]);
+        fill(&mut store, second, &[40, 30, 20], &["in", "work"]);
+        let place = |remote: &str, role: Option<&str>| Place {
+            remote: remote.into(),
+            name: format!("name of {remote}"),
+            role: role.map(str::to_owned),
+        };
+        let places = [place("in", Some("inbox")), place("empty", None)];
+        store.describe(second, &places).unwrap();
+
+        let listed = reader.mailboxes().unwrap();
+        let shown = listed
+            .iter()
+            .map(|b| (b.account, &*b.name, b.role.as_deref()));
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                (1, "", None),
+                (2, "name of in", Some("inbox")),
+                (2, "work", None),
+                (2, "name of empty", None),
+            ]
+        );
+        let all: Vec<_> = listed.iter().map(|b| b.id).collect();
+        let (whole, next) = reader.order(&all, None, 100).unwrap();
+        // Each once, though three of them are in two mailboxes.
+        assert_eq!(times(&whole), [50, 40, 30, 30, 30, 20, 10]);
+        assert_eq!(next, None);
+        for limit in 1..12 {
+            let (mut found, mut after) = (Vec::new(), None);
+            loop {
+                let (page, next) = reader.order(&all, after, limit).unwrap();
+                assert!(page.len() <= limit);
+                found.extend(page);
+                // A page can end between the two places of one message.
+                found.dedup();
+                match next {
+                    Some(_) => after = next,
+                    None => break,
+                }
+            }
+            assert_eq!(found, whole, "{limit}");
+        }
+        let (own, _) = reader.order(&[all[0], all[0], 99], None, 100).unwrap();
+        assert_eq!(times(&own), [50, 30, 30, 10]);
+        assert_eq!(reader.order(&[], None, 1), Ok((vec![], None)));
+        for (mailboxes, limit) in [(0..101, 1), (0..1, 0)] {
+            let mailboxes: Vec<_> = mailboxes.collect();
+            let refused = reader.order(&mailboxes, None, limit);
+            assert_eq!(refused, Err(Error::InvalidInput));
+        }
+
+        let ids: Vec<_> = whole.iter().map(|(_, id)| *id).collect();
+        let rows = reader.rows(&[ids[1], 999, ids[0]]).unwrap();
+        let shown = rows.iter().map(|row| {
+            let Envelope {
+                sender,
+                subject,
+                received,
+            } = &row.envelope;
+            (row.id, row.account, &**sender, &**subject, *received)
+        });
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [(ids[1], 2, "s0", "t0", 40), (ids[0], 1, "s0", "t0", 50)]
+        );
+        assert!(rows[0].flags.contains("$seen"));
+        assert_eq!(reader.text(ids[6]).unwrap().as_deref(), Some("t1"));
+        assert_eq!(reader.text(999).unwrap(), None);
+    }
+
+    #[test]
+    fn a_scan_shows_only_once_it_is_published() {
+        let (_tmp, mut store, mut reader) = open();
+        let scope = store.bind(1, "INBOX").unwrap();
+        fill(&mut store, scope, &[1, 2], &[]);
+        let mailbox = [reader.mailboxes().unwrap()[0].id];
+        let (before, _) = reader.order(&mailbox, None, 9).unwrap();
+        let base = store.checkpoint(scope).unwrap();
+        let base = store.apply(&base, Page::Reset, &[]).unwrap();
+        let envelope = Envelope {
+            received: 3,
+            ..Envelope::default()
+        };
+        let put = Change::Put {
+            id: "new",
+            body: "new",
+            envelope: &envelope,
+            marks: &Marks::default(),
+        };
+        let base = store.apply(&base, Page::More("a".into()), &[put]).unwrap();
+        assert_eq!(reader.order(&mailbox, None, 9).unwrap().0, before);
+        store.apply(&base, Page::Complete("b".into()), &[]).unwrap();
+        let (after, _) = reader.order(&mailbox, None, 9).unwrap();
+        assert_eq!(times(&after), [3]);
+        // Replaced, but not cleaned up yet.
+        assert_eq!(reader.rows(&[before[0].1]).unwrap(), []);
+        assert_eq!(reader.text(before[0].1).unwrap(), None);
+    }
+
+    #[test]
+    fn a_running_question_can_be_interrupted() {
+        let (_tmp, _store, reader) = open();
+        let interrupter = reader.interrupter();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            interrupter.interrupt();
+        });
+        let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+            SELECT count(*) FROM n";
+        let stopped = reader.db.query_row(endless, [], |r| r.get::<_, i64>(0));
+        let code = stopped.unwrap_err().sqlite_error_code();
+        assert_eq!(code, Some(rusqlite::ErrorCode::OperationInterrupted));
+        stop.join().unwrap();
+    }
+
+    #[test]
+    fn a_reader_cannot_write() {
+        let (_tmp, _store, reader) = open();
+        for sql in [
+            "DELETE FROM scope",
+            "PRAGMA query_only=OFF; DELETE FROM scope",
+        ] {
+            assert!(reader.db.execute_batch(sql).is_err());
+        }
+    }
+}

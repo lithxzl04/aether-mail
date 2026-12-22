@@ -1,6 +1,6 @@
 # How the window reads mail • approved • 2026-12-23
 
-Approved in [ADR-0018](../decisions/ADR-0018-reading-mail.md), with a different answer for section 3 than first proposed. Not built yet. It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
+Approved in [ADR-0018](../decisions/ADR-0018-reading-mail.md), with a different answer for section 3 than first proposed. Steps 1 to 3 of the [order of work](#order-of-work) are built ([T43](../logs/index.md)). It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
 
 ## Problem
 
@@ -37,7 +37,7 @@ IMAP needs a parser for names such as `=?utf-8?q?J=C3=BCrgen?=`. That is chosen 
 - **The window first gets the whole order, then only the rows in view.** So the scroll bar is right, any jump is fast, and the selected message stays selected when new mail arrives.
 - **Answers come from a second, read-only connection.** The storage thread is busy while it saves synced mail, for up to 0.83 s per page in an earlier trial ([T18](../logs/index.md)). Readers do not wait for that.
 - **A number is only for showing.** A later change will name the account, the folder and the server's ID, because a number can be used again for another message.
-- **Limits:** 4 connections, 1 MiB per answer, 2 seconds to accept one.
+- **Limits:** 4 connections, 100 mailboxes in one order, 200 rows, and 2 seconds to accept an answer. The exact questions are in [ipc.md](ipc.md#mailsock).
 
 ### 3. Who may read
 
@@ -72,13 +72,15 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 
 ## Order of work
 
-1. Schema v8 with the migration, the wider adapter contract, and the invented accounts.
-2. JMAP: names, dates and mailbox roles.
-3. `mail.sock`, the reading connection and locking.
+1. Schema v8 with the migration, the wider adapter contract, and the invented accounts. Done.
+2. JMAP: names, dates and mailbox roles. Done.
+3. `mail.sock`, the reading connection and locking. Done.
 4. The window.
 
 ## Known limits
 
 - The whole order grows with the mailbox. A million messages would be around 10 MB and a third of a second for each update, by calculation.
+- IMAP messages have no sender and no time yet, so they sort last.
+- A JMAP mailbox inside another shows only its own name. New names appear within 10 minutes.
 - Conversations are not part of this. They need more headers.
 - Search is not part of this either. The profile can already do it, for one folder at a time.

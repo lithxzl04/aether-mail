@@ -266,3 +266,21 @@ The fault for requests before the first attempt was not noticed at first, becaus
 **Real lock and suspend.** The user ran a prepared script with a throwaway profile on 2026-12-23, locked the screen, closed the lid and reported it done. The journal shows the lid at 02:42:13.289 and the suspend at 02:42:13.818. The times at which Aether locked were only on the user's screen and are not recorded.
 
 Not tested: a restart of the real logind.
+
+T43 • 2026-12-23 • [Reading mail for the window](../design/reading-mail.md), steps 1 to 3 of ADR-0018 at base 82bd6f6.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop, because the configured builder did not answer. It ran 141 tests, and its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 141 tests passed (8 core, 34 storage, 99 daemon, one storage measurement ignored).
+- `cargo audit --no-fetch` found no vulnerabilities in 174 packages, only the known chrono warning. No new package, only the feature `event` of rustix. Schema v8.
+- `aetherd` read names, dates and mailboxes from a real Stalwart server on this computer ([D39](../research/protocol-trials.md#d39--names-and-dates-from-stalwart-through-mailsock)).
+
+**Deliberate faults** in a scratch copy each failed a test, 18 in all:
+
+- Tables: each of the four triggers that keep `placed` right missing, a scan that ignores a new sender, a migration that keeps the old cursor or leaves changes pending.
+- Reading: mail shown before its scan is published, replaced mail shown, a message listed twice.
+- Adapters: too long subjects accepted, an unknown mailbox not asked for, mailboxes without names.
+- `mail.sock`: nobody told of a change, changes told without a pause, a waiting client that left never noticed, and a lock that leaves the connections or the reader open.
+
+**The write-ahead log mostly stays after a lock.** A first version of the end-to-end test expected it to be gone. It was left behind in 5 of 5 locks at b58f4b0 too, before there was a reader, and in 0 of 5 when the lock waited half a second before it interrupted the storage thread. The interrupts that make a lock fast also stop SQLite from tidying up. The log is encrypted like the profile, and the next unlock uses it.
+
+Not measured: how long the real code takes to save a page with the new tables. The numbers in the design come from the `sqlcipher` shell.

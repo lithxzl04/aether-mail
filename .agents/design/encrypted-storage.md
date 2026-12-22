@@ -42,9 +42,13 @@ profile.db contains messages, FTS, checkpoints, intents, outgoing mail, and acco
 
 Store::recover opens the existing data with the code before writing a new wrapper. It reopens the encrypted staging database and checks the secret before renaming and syncing the directory. This is not data-key rotation. A crash can leave encrypted staging files or incomplete initial profiles. Never automatically delete them or retry creation over existing files, except in `profile.new`, which holds nothing until it is confirmed. No keychain integration, backup manager, attachment store or session listener exists yet.
 
+## Migration from v7
+
+Opening a v7 profile turns it into v8 in one transaction ([SQL](../../crates/storage/src/migrate-v8.sql), [ADR-0018](../decisions/ADR-0018-reading-mail.md)). It deletes the synced mail, which is then fetched again. Changes that wait to be sent become blocked, as after any new scan. No copy is kept, because accounts and outgoing mail are not touched. An older `aetherd` refuses the profile afterwards.
+
 ## Migration from v6
 
-Opening a v6 profile, with the passphrase or the recovery code, turns it into v7 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)):
+Opening a v6 profile, with the passphrase or the recovery code, first turns it into v7 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)):
 
 1. Move the write-ahead log into `profile.db` and close it.
 2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, and run SQLite's integrity check on every page. Then name it `profile.v6.db`.
@@ -54,6 +58,6 @@ A failure or crash at any point leaves a usable v6 profile, and the next unlock 
 
 The copy is [deleted](migration-copy.md) at the first unlock after 7 days, or as soon as an account is removed or its password is changed.
 
-**Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.v6.db` over `profile.db`. The log can remain after a lock, and it belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
+**Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.v6.db` over `profile.db`. The log mostly remains after a lock, because the interrupts that make a lock fast also stop SQLite from tidying it up. It belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
 
 Everything since the migration is lost that way, including the record of sent mail. Mail that was waiting shows as `unknown`, because it may have been sent since. Aether does not send it until the user decides. There is no restore command.

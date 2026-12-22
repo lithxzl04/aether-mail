@@ -21,6 +21,7 @@ The code is [mailbox.rs](../../crates/daemon/src/mailbox.rs). In short:
 ```rust
 trait Mailbox: Send + 'static {
     async fn folders(&mut self) -> Result<Vec<String>, Failure>;
+    async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>, Failure>;
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize)
         -> Result<Batch, Failure>;
     async fn write(&mut self, folder: &str, change: &Mutation) -> Written;
@@ -29,9 +30,9 @@ trait Mailbox: Send + 'static {
 }
 ```
 
-A folder is the string the adapter needs to find it again. `content` is left out until message bodies on demand have a design.
+A folder is the string the adapter needs to find it again. `mailboxes` names what is inside it: only itself in IMAP, and the mailboxes of the account in JMAP ([ADR-0018](../decisions/ADR-0018-reading-mail.md)). An adapter may return none if nothing is new. `content` is left out until message bodies on demand have a design.
 
-An `Item` is a message with its text and marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, rule 2 was broken and the same page would fail forever, so the folder is scanned again.
+An `Item` is a message with its text, its envelope (sender, subject and time received) and its marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, rule 2 was broken and the same page would fail forever, so the folder is scanned again.
 
 `Part`, `Full` and `Delta` map one to one to the store's `More`, `Complete` and `Delta`. Resetting is the daemon's job.
 
@@ -44,7 +45,7 @@ Rules, each with the reason it exists:
 3. **A scan's cursor dates from its start.** The first delta after `Full` then reports what changed during the scan.
 4. **`more: false` means current as of the report,** not as of now. A split report can be older than its last page.
 5. **Reconnect after any error, `Expired`, dropped call or failed commit.** The old connection can hold the rest of a report for a position that no longer applies. The daemon calls `disconnect`, and the adapter then forgets the connection and everything read ahead on it.
-6. **Page cap:** 125 changes or 1 MiB (ADR-0005). The daemon checks it and refuses the page.
+6. **Page cap:** 125 changes or 1 MiB (ADR-0005). Sender and subject come on top, with at most 1 KiB each, so the adapter shortens them. The daemon checks both and refuses the page.
 7. **JMAP: page a scan by anchor, not by position.** A deletion elsewhere shifts positions and hides a message that no later change will mention. If the anchor itself is gone, the scan is `Expired`.
 8. **JMAP: `notFound` for an ID from this page is a deletion.** This replaces D15's rule to reject the page. RFC 8620 §5.2 allows an ID to be created in one page and destroyed in a later one, so rejecting would replay the same page forever. It holds only after the reply's account has been checked.
 9. **IDs carry the protocol epoch,** such as `UIDVALIDITY/UID`. An old intent can then never hit a new message.

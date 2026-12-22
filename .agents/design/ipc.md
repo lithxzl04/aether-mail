@@ -8,7 +8,7 @@ Trial socket with owner-only directory and endpoint, peer UID checks both ways, 
 
 [Daemon and controller](../../crates/daemon/src/main.rs) use XDG_RUNTIME_DIR/aether/control.sock. The runtime root and private subdirectory must be owned by the current effective user with no group or other permissions. Both ends verify peer UID. The socket is 0600. A directory lock prevents a second service replacing the active endpoint. Only stale socket nodes are removed. This cannot distinguish malicious programs running as the same UID.
 
-One request per stream. Four header bytes encode version 1, command (1 status, 2 unlock, 3 lock, 4 stop) and a big-endian u16 body length. Only unlock takes a nonempty UTF-8 passphrase of at most 4096 bytes. Input deadline is two seconds for the whole frame. Invalid frames are closed. Replies are newline-terminated status text without mail or secrets. Failed unlocks reply with a fixed cause (wrong passphrase or damaged, in use, unsafe permissions, no SQLCipher, unsupported version, not found, `key.db` missing), and the controller prints it. Transient accept errors are skipped. Dropping a session locks it. Status ends with the accounts whose mail is not sent, as in `outbox=3:login-refused,4:storage-error,5:untrusted-certificate`: a server refused the account's credentials, or a step of sending could not be stored, both until the next unlock, or the server's certificate was not trusted at the last attempt. An account that synced shows `synced@N` and may add `refused-N` (changes the server refused), `review-N` (changes that are uncertain or blocked) and `no-access-N` (folders that are gone). Otherwise it shows `backoff-N`, `protocol-error-N`, `untrusted-certificate`, `storage-error`, `paused` or `login-refused`. Status can also be `locking` (the store may still be open) or `stuck` (the store is closed but old network work is still running). The controller caps replies at 4096 bytes and uses a 15-second read timeout. Recheck status after ambiguous disconnects. No protocol for durable mutations, event streams or general queries yet.
+One request per stream. Four header bytes encode version 1, command (1 status, 2 unlock, 3 lock, 4 stop) and a big-endian u16 body length. Only unlock takes a nonempty UTF-8 passphrase of at most 4096 bytes. Input deadline is two seconds for the whole frame. Invalid frames are closed. Replies are newline-terminated status text without mail or secrets. Failed unlocks reply with a fixed cause (wrong passphrase or damaged, in use, unsafe permissions, no SQLCipher, unsupported version, not found, `key.db` missing), and the controller prints it. Transient accept errors are skipped. Dropping a session locks it. Status ends with the accounts whose mail is not sent, as in `outbox=3:login-refused,4:storage-error,5:untrusted-certificate`: a server refused the account's credentials, or a step of sending could not be stored, both until the next unlock, or the server's certificate was not trusted at the last attempt. An account that synced shows `synced@N` and may add `refused-N` (changes the server refused), `review-N` (changes that are uncertain or blocked) and `no-access-N` (folders that are gone). Otherwise it shows `backoff-N`, `protocol-error-N`, `untrusted-certificate`, `storage-error`, `paused` or `login-refused`. Status can also be `locking` (the store may still be open) or `stuck` (the store is closed but old network work is still running). The controller caps replies at 4096 bytes and uses a 15-second read timeout. Recheck status after ambiguous disconnects. No protocol for durable mutations yet. Mail is read through [mail.sock](#mailsock).
 
 `init`, `confirm` and `recover` run locally ([design](profile-recovery.md)). The profile is `aether/profile` under XDG_DATA_HOME or ~/.local/share.
 
@@ -38,3 +38,24 @@ lock.sock sits beside control.sock with the same mode and peer checks. Connectin
 A screen lock and sleep lock Aether too, through logind on the system bus ([design](session-lock.md)). While logind cannot be reached, `unlock` fails with "cannot reach logind, so a screen lock would be missed". The control socket appears after the first attempt to reach it, at most 5 seconds after the start.
 
 A killed process can leave a socket, handled at next startup.
+
+## mail.sock
+
+Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
+
+Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 64 KiB, begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
+
+|Question|Answer|
+|---|---|
+|`{"ask":"mailboxes"}`|`revision`, `accounts` with `id` and `address`, `mailboxes` with `id`, `account`, `name` and `role`|
+|`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null|
+|`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
+|`{"ask":"text","message":5}`|`text`, or null if it is gone|
+|`{"ask":"change","since":7}`|`revision`, as soon as it is not 7, at most twice a second|
+
+- `received` is in seconds since 1970, by the server's clock. 0 means unknown.
+- `change` blocks its connection, so a window uses a second one for it. The revision starts again with every unlock.
+- A number can be used again for another message. Ask again after every change, and never use it to change something.
+- Errors are `{"error":…}` with `locked` or `busy` (more than 4 connections) before the first question, and `invalid` or `storage` as an answer.
+
+A lock interrupts a running question, closes the second connection to the profile and ends every client's connection before it replies `locked`.
