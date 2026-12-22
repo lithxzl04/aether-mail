@@ -26,3 +26,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D14 SMTP loopback trials](protocol-trials.md#d14--smtp-loopback-trials) covers partial recipients, cancellation, lost replies, crash recovery and bounded retries.
 
 [T14 inventory replacement](../design/inventory-replacement.md) compares row reuse, publication and bounded FTS cleanup.
+
+[D15 JMAP batches and download limits](protocol-trials.md#d15--jmap-batches-and-download-limits) covers method errors, expired state, replay and unbounded buffering.
