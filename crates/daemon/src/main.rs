@@ -1,5 +1,5 @@
-//! Daemon and control client for Aether's synthetic fixture profile. It connects to an SMTP
-//! server when an account has queued mail, and to IMAP and JMAP servers only with `--sync`.
+//! Daemon and control client for Aether's profile. It connects to an SMTP server when an account
+//! has queued mail, and to IMAP and JMAP servers only with `--sync`.
 #![forbid(unsafe_code)]
 mod accounts;
 mod mailbox;
@@ -40,6 +40,9 @@ const UNLOCK: u8 = 2;
 const LOCK: u8 = 3;
 const STOP: u8 = 4;
 const LOCK_SOCKET: &str = "lock.sock";
+/// The folder of a profile whose recovery code was not confirmed yet, beside the real one. Only
+/// `init` and `confirm` use it, so nothing gets into a profile that nobody could recover.
+const UNCONFIRMED: &str = "profile.new";
 
 fn invalid() -> io::Error {
     io::Error::other("invalid control request")
@@ -52,7 +55,7 @@ fn profile() -> io::Result<PathBuf> {
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("missing data directory"))?;
-    Ok(base.join("aether-synthetic-v1"))
+    Ok(base.join("aether/profile"))
 }
 
 fn private(dir: &Path) -> io::Result<()> {
@@ -69,7 +72,7 @@ fn endpoint() -> io::Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("missing XDG_RUNTIME_DIR"))?;
     private(&root)?;
-    let dir = root.join("aether-synthetic");
+    let dir = root.join("aether");
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -146,9 +149,20 @@ fn unlock_error(error: &Error) -> &'static str {
         Error::NoCipher => "error sqlcipher unavailable",
         Error::UnsupportedSchema => "error unsupported profile version",
         Error::InvalidInput => "error invalid passphrase",
-        Error::Io(io::ErrorKind::NotFound) => "error profile not found, run init",
+        Error::NoKey => "error key.db is missing, set a new passphrase with aetherd recover",
+        Error::Io(io::ErrorKind::NotFound) => "error profile not found, run init and confirm",
         _ => "error unlock failed",
     }
+}
+
+/// Like `unlock_error`, for the commands that read a recovery code.
+fn code_error(error: Error) -> io::Error {
+    io::Error::other(match error {
+        Error::Unreadable | Error::InvalidInput => "wrong recovery code or damaged profile",
+        Error::Busy => "profile in use, run aetherd lock first",
+        Error::Io(io::ErrorKind::DirectoryNotEmpty) => "there already is a profile",
+        error => unlock_error(&error).trim_start_matches("error "),
+    })
 }
 
 enum State {
@@ -290,13 +304,16 @@ fn serve_lock(listener: &UnixListener, vault: &Vault) {
 }
 
 /// `sync` lets stored accounts contact their IMAP or JMAP server. It is off by default until
-/// real accounts are supported (ADR-0011).
-fn serve(path: &Path, sync: bool) -> io::Result<()> {
+/// real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts, for tests.
+fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
     let profile = profile()?;
     let connect = |accounts: Vec<_>, tasks: &mut Tasks| {
         // Reads the system's certificate authorities.
         let tls = sync.then(tls::trust).transpose();
         let tls = tls.map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        if synthetic {
+            tasks.synthetic();
+        }
         session::connect(accounts, tasks, tls)
     };
     let guard = File::open(path.parent().ok_or_else(invalid)?)?;
@@ -373,8 +390,9 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match args[..] {
         ["account", ref rest @ ..] => return accounts::run(&profile()?, rest),
-        ["serve"] => return serve(&endpoint()?, false),
-        ["serve", "--sync"] => return serve(&endpoint()?, true),
+        ["serve"] => return serve(&endpoint()?, false, false),
+        ["serve", "--sync"] => return serve(&endpoint()?, true, false),
+        ["serve", "--synthetic"] => return serve(&endpoint()?, false, true),
         [action] => action,
         _ => "",
     };
@@ -386,10 +404,36 @@ fn main() -> io::Result<()> {
                 .recursive(true)
                 .mode(0o700)
                 .create(path.parent().ok_or_else(invalid)?)?;
-            // Disposable fixture data only. Never print recovery material.
-            Store::create(&path, &pass)
-                .map_err(|_| io::Error::other("cannot create synthetic profile"))?;
-            return Ok(());
+            if path.symlink_metadata().is_ok() {
+                return Err(io::Error::other("there already is a profile"));
+            }
+            let new = path.with_file_name(UNCONFIRMED);
+            let code = Store::discard(&new).and_then(|()| Store::create(&new, &pass));
+            let code = code.map_err(|_| io::Error::other("cannot create a profile"))?;
+            eprintln!(
+                "This is the recovery code. It opens the profile if you forget the passphrase.\n\
+                Write it down or put it into a password manager. It is not shown again, but this\n\
+                terminal keeps it until you close it. The profile can be used after you pipe the\n\
+                code into aetherd confirm."
+            );
+            return writeln!(io::stdout(), "{}", *code.grouped());
+        }
+        "confirm" => {
+            let path = profile()?;
+            let [code] = secrets()?;
+            let new = path.with_file_name(UNCONFIRMED);
+            return Store::confirm(&new, &path, &code).map_err(|error| match error {
+                Error::Io(io::ErrorKind::NotFound) => {
+                    io::Error::other("no profile to confirm, run init")
+                }
+                error => code_error(error),
+            });
+        }
+        "recover" => {
+            let [code, pass] = secrets()?;
+            return Store::recover(&profile()?, &code, &pass)
+                .map(drop)
+                .map_err(code_error);
         }
         "status" => STATUS,
         "unlock" => UNLOCK,
@@ -397,7 +441,7 @@ fn main() -> io::Result<()> {
         "stop" => STOP,
         _ => {
             return Err(io::Error::other(
-                "usage: aetherd init|serve [--sync]|status|unlock|lock|stop|account",
+                "usage: aetherd init|confirm|recover|serve [--sync|--synthetic]|status|unlock|lock|stop|account",
             ));
         }
     };

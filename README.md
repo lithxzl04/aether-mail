@@ -25,15 +25,15 @@ The integration test runs the full lifecycle in temporary directories and needs 
 nix develop -c cargo test --locked -p aetherd
 ```
 
-For manual testing, run these commands in one terminal. The subshell isolates both XDG paths. Use only the disposable test phrase shown below. The synthetic initializer deliberately discards the recovery code.
+For manual testing, run these commands in one terminal. The subshell isolates both XDG paths. Use only the disposable test phrase shown below. `--synthetic` adds two invented accounts. `init` prints a recovery code, and `confirm` checks that you have it. Here it goes straight from one to the other, because the profile is thrown away.
 
 ```sh
 nix build
 (
   export XDG_RUNTIME_DIR="$(mktemp -d)"
   export XDG_DATA_HOME="$XDG_RUNTIME_DIR"
-  printf '%s\n' fixture | ./result/bin/aetherd init
-  ./result/bin/aetherd serve &
+  printf '%s\n' fixture | ./result/bin/aetherd init | ./result/bin/aetherd confirm
+  ./result/bin/aetherd serve --synthetic &
   server=$!
   sleep 1
   ./result/bin/aetherd status

@@ -127,14 +127,13 @@ fn one_session_holds_every_kind_of_account() {
                 connect(accounts, tasks, Some(trusting()))
             })
             .unwrap();
-            let expected = "3=synced@2 4=synced@1 5=paused \
+            // Nothing but the stored accounts, and SMTP accounts do not sync.
+            let expected = "unlocked 3=synced@2 4=synced@1 5=paused \
                 outbox=3:untrusted-certificate,6:untrusted-certificate";
             let until = Instant::now() + Duration::from_secs(20);
             loop {
                 let status = session.status().get();
-                if status.ends_with(expected) {
-                    // The fixture accounts are still there, and SMTP accounts do not sync.
-                    assert!(status.starts_with("unlocked 1=synced@1 2="), "{status}");
+                if status == expected {
                     break;
                 }
                 assert!(Instant::now() < until, "{status}");

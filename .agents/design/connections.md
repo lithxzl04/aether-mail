@@ -167,4 +167,4 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-- The items of backlog I that are left: a real profile that shows its recovery code ([proposed](profile-recovery.md)), and locking when the desktop session locks.
+- Locking when the desktop session locks (backlog I).

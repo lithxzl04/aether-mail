@@ -12,7 +12,7 @@ All application work requires explicit implementation approval. IDs refer to pre
 |F submission|D, SMTP review|Partial recipients and unknown outcomes never duplicate automatically. [ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved. Steps 1 (storage, T19), 2 (daemon, T21), 3 (SMTP, T23) and 4 ([loopback JMAP](design/submission.md#step-4--loopback-jmap-submission), T29) are done for synthetic accounts. Live validation remains in I.|
 |G UI comparison|B|equivalent keyboard, accessibility and hardware measurements|
 |H provider onboarding|A, registration owner|document consent and release eligibility per account. Password accounts are done ([ADR-0008](decisions/ADR-0008-account-passwords.md), T24). Connecting and logging in to IMAP and JMAP is [done](design/connections.md) (T31 to T35). OAuth accounts wait for the registration owner.|
-|I live adapters|E,F,H, synthetic contracts|Opt-in test accounts pass the matrix. [Before real accounts](design/connections.md#still-open-before-a-real-account), handle recovery and session locking. Rejected messages (T39) and the [copy a migration keeps](design/migration-copy.md) (T40) are done.|
+|I live adapters|E,F,H, synthetic contracts|Opt-in test accounts pass the matrix. [Before real accounts](design/connections.md#still-open-before-a-real-account), handle session locking. Rejected messages (T39), the [copy a migration keeps](design/migration-copy.md) (T40) and the [recovery code](design/profile-recovery.md) (T41) are done.|
 |J inbox and compose|E,F,G, rendering review|R1/R5 with editor crash recovery|
 |K calendar|D,H|R3 including recurrence conflicts and scheduling|
 |L booking isolation|K, guarantee decision|race tests pass without mail service dependency, deployment separately approved|

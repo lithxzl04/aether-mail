@@ -1,14 +1,16 @@
-# A real profile with a recovery code • proposal • 2026-12-23
+# A real profile with a recovery code • approved • 2026-12-23
 
-Not approved. It changes the [commands](../../crates/daemon/src/main.rs) and adds one function to the [storage crate](../../crates/storage/src/profile.rs). No schema change and no new dependency.
+Approved in [ADR-0015](../decisions/ADR-0015-profile-recovery.md) and done ([T41](../logs/index.md)). It changes the [commands](../../crates/daemon/src/main.rs) and the [storage crate](../../crates/storage/src/profile.rs). No schema change and no new dependency.
 
 ## Problem
+
+This describes the program before the change.
 
 - **`aetherd init` throws the recovery code away.** Who forgets the passphrase loses everything that is only in the profile: waiting mail, unsent changes, accounts and later drafts.
 - **No command uses a code.** The storage crate can set a new passphrase with it, also if `key.db` is lost, and tests cover that. Nothing calls it.
 - **Every profile is a test profile.** It is stored as `aether-synthetic-v1`, and each session adds two invented accounts to it.
 
-## Proposal
+## Design
 
 ### 1. The code is shown once, and a profile counts only after it was typed back
 
@@ -22,17 +24,17 @@ Not approved. It changes the [commands](../../crates/daemon/src/main.rs) and add
 - **`confirm` is a real test.** It opens the profile with the code and does not just compare two texts.
 - **`init` can be repeated** until then, for example if the terminal was closed too early. It replaces `profile.new`, which holds nothing yet. Once `profile` exists, `init` refuses.
 - **Only the code goes to standard output,** the explanation goes to standard error. The code can then be read on the terminal or piped into a password manager.
-- `recover` works on a locked profile only, like `aetherd account`.
+- `recover` works on a locked profile only, like `aetherd account`. If `key.db` is missing, `unlock` says so and names `recover`. Before, it said that there is no profile.
 
 ### 2. The code is easy to copy
 
-Today it is 64 hexadecimal characters in one piece. It stays the same key, shown in groups of four:
+It was 64 hexadecimal characters in one piece. It is still the same key, shown in groups of four:
 
 ```
 0a1b-2c3d-…-9f8e
 ```
 
-That is 79 characters, so it fits on one line of a terminal. Hexadecimal has no letters O or l that look like a digit. When a code is read, dashes, spaces and upper case do not matter. Today a code in upper case is refused as wrong.
+That is 79 characters, so it fits on one line of a terminal. Hexadecimal has no letters O or l that look like a digit. When a code is read, dashes, spaces and upper case do not matter. Before, a code in upper case was refused as wrong.
 
 systemd shows its [recovery keys](https://github.com/systemd/systemd/blob/main/src/shared/recovery-key.c) in a similar way: also 256 bits as 64 characters, in groups of eight with dashes. [Signal](https://support.signal.org/hc/en-us/articles/9708267671322) uses 64 characters too and asks the user to confirm them during the setup.
 
@@ -40,7 +42,7 @@ systemd shows its [recovery keys](https://github.com/systemd/systemd/blob/main/s
 
 - **Folder:** `~/.local/share/aether/profile`, and `aether` instead of `aether-synthetic` for the sockets. A synthetic profile stays where it is and is not opened any more. There is none on this computer.
 - **The two invented accounts** run only with `aetherd serve --synthetic`. The tests of the whole program need them.
-- **`--sync` stays** until Aether locks with the desktop session. This proposal does not approve real accounts.
+- **`--sync` stays** until Aether locks with the desktop session. This does not approve real accounts.
 
 ## Limits
 
@@ -67,7 +69,7 @@ Both are small and can follow at any time, because `key.db` holds the code:
 - **Check digits.** They would tell a typing error from a wrong code. Trying again takes a second, so they are not worth it.
 - **Real and synthetic profiles side by side.** Two places and a switch in every command, only for tests.
 
-## Checked
+## Checked before building
 
 On the development laptop, release build, synthetic profile:
 
@@ -75,15 +77,8 @@ On the development laptop, release build, synthetic profile:
 - Renaming the folder works while the profile is open and locked by Aether. Renaming onto an existing profile fails, so `confirm` can never replace one.
 - The code of systemd and the support page of Signal were read directly.
 
-## Order of work
+## Tests
 
-1. The three commands, the format of the code and the new place.
-2. A run of the real program: init, confirm, forget the passphrase, recover, also without `key.db`.
+The [end-to-end tests](../../crates/daemon/tests/daemon.rs) run the real program: init, confirm, lose `key.db`, recover. They show: nothing but `init` and `confirm` touches an unconfirmed profile, a wrong code confirms nothing and changes nothing, `init` never replaces a confirmed profile, a code with other spacing or upper case works, and the code appears nowhere in the files.
 
-Tests have to show: nothing but `init` and `confirm` touches an unconfirmed profile, a wrong code confirms nothing and changes nothing, `init` never replaces a confirmed profile, a code with other spacing or upper case works, the code appears nowhere in the files, and a crash between any two steps leaves either no profile or a usable one.
-
-## Decisions for the user
-
-1. A profile counts only after its code was typed back with `aetherd confirm`.
-2. The code is 64 characters in groups of four, not words.
-3. The real profile gets its own folder, and the invented accounts run only with `serve --synthetic`.
+**Crashes** were tried by hand. The program was killed at 95 points during `init`, `confirm` and `recover`. Each time there was either no profile or a usable one, and after a killed `recover` exactly one passphrase worked. Lost power was not tested.

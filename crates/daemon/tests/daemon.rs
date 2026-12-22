@@ -44,6 +44,15 @@ fn run(mut command: Command, secrets: &[&str]) -> Output {
     output
 }
 
+/// Makes a profile, confirms its recovery code and returns it.
+fn create(root: &Path) -> String {
+    let made = input(root, "init", PASS);
+    assert!(made.status.success());
+    let code = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    assert!(input(root, "confirm", &code).status.success());
+    code
+}
+
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -70,11 +79,11 @@ fn lock_disconnect_retry_and_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = root.join("aether-synthetic/control.sock");
-    let profile = root.join("aether-synthetic-v1");
-    assert!(input(root, "init", PASS).status.success());
+    let socket = root.join("aether/control.sock");
+    let profile = root.join("aether/profile");
+    create(root);
     assert!(!input(root, "init", PASS).status.success());
-    let mut service = Daemon(command(root, "serve").spawn().unwrap());
+    let mut service = Daemon(command(root, "serve").arg("--synthetic").spawn().unwrap());
     wait_status(root, "locked");
     // ADR-0006: not dumpable, so no core file and no same-UID access to its memory.
     // Never print the result: on failure it holds the inherited environment.
@@ -131,7 +140,7 @@ fn lock_disconnect_retry_and_restart() {
     assert!(input(root, "unlock", PASS).status.success());
     service.0.kill().unwrap();
     service.0.wait().unwrap();
-    let mut restarted = Daemon(command(root, "serve").spawn().unwrap());
+    let mut restarted = Daemon(command(root, "serve").arg("--synthetic").spawn().unwrap());
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     wait_status(root, "unlocked 1=synced@1");
@@ -187,8 +196,8 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    let profile = root.join("aether-synthetic-v1");
-    assert!(input(root, "init", PASS).status.success());
+    let profile = root.join("aether/profile");
+    create(root);
     let account = |args: &str, secrets: &[&str]| account(root, args, secrets);
     let refused = |args: &str, secrets: &[&str], reason: &str| {
         let error = account(args, secrets).unwrap_err();
@@ -287,7 +296,7 @@ fn stored_accounts_sync_only_when_asked() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(input(root, "init", PASS).status.success());
+    create(root);
     let [imap, jmap, token] = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
     let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
     let secrets = [PASS, "synthetic mail password"];
@@ -340,10 +349,9 @@ fn stored_accounts_sync_only_when_asked() {
     let mut service = Daemon(command(root, "serve").spawn().unwrap());
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
-    // The second fixture account answers after more than a second.
-    wait_status(root, "unlocked 1=synced@1 2=synced@1");
+    sleep(Duration::from_millis(500));
     let status = command(root, "status").output().unwrap().stdout;
-    assert_eq!(status, b"unlocked 1=synced@1 2=synced@1\n");
+    assert_eq!(status, b"unlocked\n");
     for listener in [&imap, &jmap, &token] {
         listener.set_nonblocking(true).unwrap();
         let error = listener.accept().map(drop).unwrap_err();
@@ -375,15 +383,130 @@ fn stored_accounts_sync_only_when_asked() {
 }
 
 #[test]
+fn only_a_profile_with_a_confirmed_code_is_used_and_the_code_recovers_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let (new, profile) = (root.join("aether/profile.new"), root.join("aether/profile"));
+    let secrets = [PASS, "synthetic mail password"];
+    let add = "add a@example.test localhost 465 tls";
+    let files = |dir: &Path| -> Vec<_> {
+        let entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let mut files: Vec<_> = entries
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect();
+        files.sort();
+        files
+    };
+    let refused = |action: &str, secrets: &[&str], reason: &str| {
+        let output = run(command(root, action), secrets);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{action}: {error}"
+        );
+    };
+    let init = || {
+        let made = input(root, "init", PASS);
+        assert!(made.status.success());
+        let code = String::from_utf8(made.stdout).unwrap();
+        let code = code.strip_suffix('\n').unwrap().to_owned();
+        let groups: Vec<_> = code.split('-').map(str::len).collect();
+        assert_eq!(groups, [4; 16]);
+        assert!(!String::from_utf8(made.stderr).unwrap().contains(&code));
+        code
+    };
+    refused("confirm", &["0"], "no profile to confirm");
+
+    // What an init that was interrupted can leave behind.
+    fs::create_dir_all(&new).unwrap();
+    for dir in [&new, new.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(new.join("profile.db"), "half").unwrap();
+    let lost = init();
+    let code = init();
+    assert_ne!(lost, code);
+
+    let mut service = Daemon(command(root, "serve").spawn().unwrap());
+    wait_status(root, "locked");
+    let before = files(&new);
+    let plain = code.replace('-', "");
+    for (data, _) in &before {
+        for shown in [&code, &plain] {
+            assert!(
+                !data
+                    .windows(shown.len())
+                    .any(|part| part == shown.as_bytes())
+            );
+        }
+    }
+    refused("unlock", &[PASS], "profile not found");
+    refused("recover", &[&code, "new"], "profile not found");
+    let error = account(root, add, &secrets).unwrap_err();
+    assert!(error.contains("profile not found"), "{error}");
+    let wrong = if plain.ends_with('0') { "1" } else { "0" };
+    let wrong = format!("{}{wrong}", &plain[..63]);
+    for wrong in [&lost, &wrong, &plain[1..]] {
+        refused("confirm", &[wrong], "wrong recovery code");
+    }
+    assert!(!profile.exists());
+    assert!(files(&new) == before);
+
+    let spoken = code.replace('-', " ").to_uppercase();
+    assert!(input(root, "confirm", &spoken).status.success());
+    assert!(!new.exists());
+    let before = files(&profile);
+    refused("init", &[PASS], "already is a profile");
+    refused("confirm", &[&code], "no profile to confirm");
+    // Not even if both are there.
+    fs::create_dir(&new).unwrap();
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).unwrap();
+    for (data, path) in &before {
+        let copy = new.join(path.file_name().unwrap());
+        fs::write(&copy, data).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    refused("confirm", &[&code], "already is a profile");
+    assert!(files(&profile) == before);
+
+    account(root, add, &secrets).unwrap();
+    assert!(input(root, "unlock", PASS).status.success());
+    refused("recover", &[&code, "new passphrase"], "in use");
+    assert!(command(root, "lock").output().unwrap().status.success());
+    fs::remove_file(profile.join("key.db")).unwrap();
+    refused("unlock", &[PASS], "aetherd recover");
+    refused(
+        "recover",
+        &[&wrong, "new passphrase"],
+        "wrong recovery code",
+    );
+    assert!(!profile.join("key.db").exists());
+    assert!(
+        run(command(root, "recover"), &[&spoken, "new passphrase"])
+            .status
+            .success()
+    );
+    refused("unlock", &[PASS], "wrong passphrase");
+    assert!(input(root, "unlock", "new passphrase").status.success());
+    assert!(command(root, "stop").output().unwrap().status.success());
+    assert!(service.0.wait().unwrap().success());
+    let list = account(root, "list", &["new passphrase"]).unwrap();
+    assert!(list.contains("a@example.test"), "{list}");
+}
+
+#[test]
 fn stalled_control_clients_cannot_delay_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(input(root, "init", PASS).status.success());
+    create(root);
     let _service = Daemon(command(root, "serve").spawn().unwrap());
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
-    let runtime = root.join("aether-synthetic");
+    let runtime = root.join("aether");
     let mode = runtime.join("lock.sock").metadata().unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o600);
     // Serial two-second deadlines would hold the control path for 32 seconds.
@@ -393,7 +516,7 @@ fn stalled_control_clients_cannot_delay_lock() {
     let start = Instant::now();
     assert!(command(root, "lock").output().unwrap().status.success());
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(Store::unlock(&root.join("aether-synthetic-v1"), PASS).is_ok());
+    assert!(Store::unlock(&root.join("aether/profile"), PASS).is_ok());
 }
 
 #[test]
@@ -407,5 +530,5 @@ fn unsafe_runtime_directory_is_rejected() {
             .status
             .success()
     );
-    assert!(!root.path().join("aether-synthetic").exists());
+    assert!(!root.path().join("aether").exists());
 }

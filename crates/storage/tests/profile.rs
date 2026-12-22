@@ -72,7 +72,7 @@ fn offline_recovery_and_exclusive_lock() {
     ));
     assert_eq!(fs::read(dir.join("key.db")).unwrap(), before);
     fs::rename(dir.join("key.db"), root.path().join("lost")).unwrap();
-    assert!(Store::unlock(&dir, PASS).is_err());
+    assert!(matches!(Store::unlock(&dir, PASS), Err(Error::NoKey)));
     assert!(!dir.join("key.db").exists());
     drop(Store::recover(&dir, code.expose(), "new").unwrap());
     assert!(Store::unlock(&dir, PASS).is_err());
@@ -80,6 +80,19 @@ fn offline_recovery_and_exclusive_lock() {
     assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
     assert_eq!(db.checkpoint(A).unwrap().cursor(), Some("s1"));
     assert_eq!(db.outstanding(A).unwrap().unwrap().0.payload, op(1).payload);
+}
+
+#[test]
+fn a_profile_that_is_being_confirmed_is_not_discarded() {
+    let root = tempfile::tempdir().unwrap();
+    let new = root.path().join("new");
+    assert_eq!(Store::discard(&new), Ok(()));
+    Store::create(&new, PASS).unwrap();
+    let open = Store::unlock(&new, PASS).unwrap();
+    assert_eq!(Store::discard(&new), Err(Error::Busy));
+    drop(open);
+    assert_eq!(Store::discard(&new), Ok(()));
+    assert!(!new.exists());
 }
 
 #[test]

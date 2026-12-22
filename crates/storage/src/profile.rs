@@ -29,6 +29,27 @@ impl RecoveryKey {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// The code as it is shown, in groups of four.
+    pub fn grouped(&self) -> Zeroizing<String> {
+        // Room for all of it, because growing would leave copies behind.
+        let mut text = Zeroizing::new(String::with_capacity(2 * self.0.len()));
+        for (n, digit) in self.0.chars().enumerate() {
+            if n > 0 && n % 4 == 0 {
+                text.push('-');
+            }
+            text.push(digit);
+        }
+        text
+    }
+}
+
+/// A code as someone typed it.
+fn typed(code: &str) -> Zeroizing<String> {
+    let mut key = Zeroizing::new(String::with_capacity(code.len()));
+    let digits = code.chars().filter(|c| !c.is_whitespace() && *c != '-');
+    key.extend(digits.map(|c| c.to_ascii_lowercase()));
+    key
 }
 
 fn preflight() -> Result<()> {
@@ -43,6 +64,12 @@ fn preflight() -> Result<()> {
         return Err(Error::NoCipher);
     }
     Ok(())
+}
+
+/// Makes a new or renamed folder durable.
+fn sync_parent(dir: &Path) -> Result<()> {
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    Ok(File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?)
 }
 
 fn lock(dir: &Path) -> Result<File> {
@@ -205,20 +232,38 @@ impl Store {
         let _lock = lock(dir)?;
         drop(profile(dir, key.expose(), true)?);
         wrap(dir, &pass, key.expose())?;
-        File::open(
-            dir.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        sync_parent(dir)?;
         Ok(key)
+    }
+
+    /// Deletes a profile that was created but never confirmed. Fine if there is none.
+    pub fn discard(new: &Path) -> Result<()> {
+        // Keeps it from being confirmed meanwhile.
+        let _lock = match lock(new) {
+            Err(Error::Io(std::io::ErrorKind::NotFound)) => return Ok(()),
+            guard => guard?,
+        };
+        Ok(fs::remove_dir_all(new)?)
+    }
+
+    /// Opens the profile at `new` with its recovery code, which shows that the user has it, and
+    /// then moves the profile to `dir`. Never replaces another one.
+    pub fn confirm(new: &Path, dir: &Path, code: &str) -> Result<()> {
+        preflight()?;
+        let _lock = lock(new)?;
+        drop(profile(new, &typed(code), false)?);
+        fs::rename(new, dir)?;
+        sync_parent(dir)
     }
 
     pub fn unlock(dir: &Path, passphrase: &str) -> Result<Self> {
         let pass = passkey(passphrase)?;
         preflight()?;
         let guard = lock(dir)?;
-        let key = read_key(&dir.join("key.db"), &pass)?;
+        let key = read_key(&dir.join("key.db"), &pass).map_err(|error| match error {
+            Error::Io(std::io::ErrorKind::NotFound) => Error::NoKey,
+            error => error,
+        })?;
         let db = profile(dir, key.expose(), false)?;
         Ok(Self {
             db,
@@ -233,8 +278,9 @@ impl Store {
         let pass = passkey(new_passphrase)?;
         preflight()?;
         let guard = lock(dir)?;
-        let db = profile(dir, code, false)?;
-        wrap(dir, &pass, code)?;
+        let code = typed(code);
+        let db = profile(dir, &code, false)?;
+        wrap(dir, &pass, &code)?;
         Ok(Self {
             db,
             dir: dir.into(),

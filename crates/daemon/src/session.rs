@@ -1,7 +1,7 @@
 //! One unlocked profile: a storage thread plus a network runtime thread.
 //! See ADR-0005 for lock ordering and cancellation.
 use crate::{
-    mailbox::{self, Job, Mailbox, imap::Imap, jmap::Jmap, synthetic},
+    mailbox::{self, Job, Mailbox, imap::Imap, jmap::Jmap},
     outbox::{self, Outbox, Queue, Transport},
     smtp::Smtp,
 };
@@ -88,11 +88,10 @@ fn write_events(
                 dirty = true;
             }
             Event::Status(reply) => {
-                let accounts: Vec<_> = states
-                    .iter()
-                    .map(|(account, state)| format!("{account}={state}"))
-                    .collect();
-                let mut status = format!("unlocked {}", accounts.join(" "));
+                let mut status = String::from("unlocked");
+                for (account, state) in &states {
+                    status += &format!(" {account}={state}");
+                }
                 for (i, (account, problem)) in outbox.problems.iter().enumerate() {
                     let start = if i == 0 { " outbox=" } else { "," };
                     status += &format!("{start}{account}:{problem}");
@@ -139,6 +138,13 @@ pub struct Tasks {
 }
 
 impl Tasks {
+    /// Adds the two fixture accounts. No stored account gets their IDs.
+    pub fn synthetic(&mut self) {
+        for (id, mailbox) in mailbox::synthetic() {
+            self.sync(id, mailbox);
+        }
+    }
+
     /// Keeps an account in step with its server.
     pub fn sync(&mut self, account: u64, mailbox: impl Mailbox) {
         self.start(account, mailbox, None::<(Smtp, Outbox)>);
@@ -170,16 +176,13 @@ impl Tasks {
     }
 }
 
-/// Makes the tasks of the two fixture accounts and of the stored accounts, which never have the
-/// same ids. Opens no connection. Without `tls` no IMAP or JMAP server is ever contacted.
+/// Makes the tasks of the stored accounts. Opens no connection. Without `tls` no IMAP or JMAP
+/// server is ever contacted.
 pub fn connect(
     accounts: Vec<(u64, Account)>,
     tasks: &mut Tasks,
     tls: Option<Arc<ClientConfig>>,
 ) -> aether_storage::Result<()> {
-    for (id, mailbox) in synthetic() {
-        tasks.sync(id, mailbox);
-    }
     for (id, account) in accounts {
         let Account { secret, token, .. } = account;
         match (account.servers, &tls) {
@@ -354,11 +357,12 @@ pub(crate) mod tests {
         (tmp, dir, pass())
     }
 
-    /// Like the daemon without `--sync`.
+    /// Like the daemon with `--synthetic`.
     pub(crate) fn offline(
         accounts: Vec<(u64, Account)>,
         tasks: &mut Tasks,
     ) -> aether_storage::Result<()> {
+        tasks.synthetic();
         connect(accounts, tasks, None)
     }
 
@@ -370,7 +374,8 @@ pub(crate) mod tests {
             for (account, transport) in transports {
                 tasks.send(account, transport);
             }
-            connect(Vec::new(), tasks, None)
+            tasks.synthetic();
+            Ok(())
         }
     }
 

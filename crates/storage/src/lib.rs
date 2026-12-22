@@ -50,6 +50,8 @@ pub enum Error {
     Busy,
     NoCipher,
     Unreadable,
+    /// The file with the wrapped key is missing. The recovery code makes a new one.
+    NoKey,
     UnsupportedSchema,
     Io(std::io::ErrorKind),
     Database(Option<rusqlite::ErrorCode>),

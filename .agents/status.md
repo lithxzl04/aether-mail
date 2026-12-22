@@ -49,3 +49,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 ## The copy a migration keeps • 2026-12-23
 
 [ADR-0014](decisions/ADR-0014-migration-copy.md) is complete ([T40](logs/index.md)). `profile.v6.db` is deleted at the first unlock after 7 days, or as soon as an account is removed or its password is changed. After going back to it, no mail is sent until the user decides. Next are the recovery code and session locking.
+
+## A real profile with a recovery code • 2026-12-23
+
+[ADR-0015](decisions/ADR-0015-profile-recovery.md) is complete ([T41](logs/index.md)). `aetherd init` shows a recovery code, `aetherd confirm` makes the profile usable once the code was typed back, and `aetherd recover` sets a new passphrase with it. The profile is stored in `aether/profile`, and the invented accounts run only with `serve --synthetic`. Real accounts still wait for locking with the desktop session.

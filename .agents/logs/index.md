@@ -228,3 +228,19 @@ T40 • 2026-12-23 • [The copy a migration keeps](../design/migration-copy.md)
 **While testing:** three trees shared one target folder. All were touched before the first build, so Cargo used the v6 library for the newer tree. Each tree has to be touched right before its own build.
 
 Not tested: a crash while the copy is marked, a full disk, and a file system other than btrfs.
+
+T41 • 2026-12-23 • [A real profile with a recovery code](../design/profile-recovery.md), all of ADR-0015 at base ce16225.
+
+- `nix flake check --cores 2 --no-write-lock-file -L` passed. The configured builder ran 123 tests (8 core, 27 storage, 88 daemon, one storage measurement ignored) and built `4v1jfaj4c94j19hng44hcpa9p3wv02c8-aetherd`. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 123 tests passed. The tests were built once and ran as separate programs in two groups.
+- `cargo audit` found no vulnerabilities in 172 packages, only the known chrono warning. No change to dependencies or schema.
+
+**A failed check that was first read as passed.** The first flake check failed: `one_session_holds_every_kind_of_account` still expected the invented accounts in every session. The command around it ended with 0, because its last step was a search in the log. The test now expects only the stored accounts. The checks return their own exit code now.
+
+**Crashes,** by hand with the real program and synthetic profiles: killed at 95 points, 29 during `init`, 35 during `confirm` and 31 during `recover`. After `init` there was no profile, and a new `init` worked. After `confirm` the profile was either confirmed or could be confirmed again. After `recover` exactly one passphrase worked, and the code still did. In the first 55 cases every kill came before the end, so 40 later ones were added, and 20 of those programs had already finished.
+
+**Deliberate faults** in a scratch copy each failed a test, 13 in all: confirming without opening the profile, replacing a confirmed profile, a code that has to be typed in lower case, without spaces or without dashes, no own message for a missing `key.db`, writing the new key before the code is checked, `init` beside a confirmed profile, `init` that keeps the unconfirmed one, printing the code to standard error too, a profile that counts without confirmation, discarding a profile that is in use, and invented accounts in a normal session.
+
+The example in the README was run with the new program.
+
+Not tested: lost power and a full disk.
