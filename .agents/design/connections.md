@@ -167,4 +167,4 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-- Locking when the desktop session locks (backlog I).
+- Locking when the desktop session locks (backlog I, [proposed](session-lock.md)).
