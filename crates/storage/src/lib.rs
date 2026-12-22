@@ -2,12 +2,17 @@
 //! Dropping the store closes the database and releases the profile lock.
 #![forbid(unsafe_code)]
 
+mod outbox;
 mod profile;
 mod sync;
 
 use rusqlite::Connection;
 use std::fs::File;
 
+pub use outbox::{
+    Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
+    Resolution, Submission,
+};
 pub use profile::RecoveryKey;
 pub use sync::{Change, Operation, OperationState, Page};
 

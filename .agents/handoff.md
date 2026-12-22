@@ -4,6 +4,8 @@
 
 
 
+
+
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
 ## W9 implemented • 2026-12-22
@@ -19,7 +21,11 @@ Decided in ADR-0006:
 - D-Bus triggers are deferred until before backlog I
 - verified commits are pre-authorized, with the repo-local noreply identity
 
-Still open: final page caps and lock deadline (they need measurement), backlog G, and six decisions in the [outgoing mail proposal](design/submission.md) for backlog F. Parallel agents follow the claim rule in [workflow](workflow.md). Storage and daemon work through T18 is committed and pushed.
+Still open: final page caps and lock deadline (they need measurement) and backlog G.
+
+## Outgoing mail • 2026-12-22
+
+[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Next is step 2: a daemon submission task against the D14 loopback SMTP script, with lock grace, a priority channel for submission events and process-exit crash tests. Step 3 (lettre with TLS) needs a dependency approval first. Parallel agents follow the claim rule in [workflow](workflow.md). Storage and daemon work through T18 is committed and pushed.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
 

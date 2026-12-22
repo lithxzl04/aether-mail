@@ -1,5 +1,7 @@
 use aether_core::{CheckpointError, Scope};
-use aether_storage::{Change, Error, Operation, OperationState, Page, Store};
+use aether_storage::{
+    Change, Error, Operation, OperationState, Outgoing, Page, RecipientState, Reply, Store,
+};
 use std::fs;
 
 const PASS: &str = "synthetic profile passphrase";
@@ -184,6 +186,47 @@ fn restart_never_reissues_uncertain_work() {
 }
 
 #[test]
+fn outbox_survives_restart_without_plaintext() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let to = "aetherrecipientcanary@example.test";
+    let out = Outgoing {
+        id: [9; 16],
+        sender: "aethersendercanary@example.test",
+        recipients: &[to],
+        message: b"Subject: aethersubjectcanary\r\n\r\naetherbodycanary\r\n",
+    };
+    db.queue(1, &out, 0).unwrap();
+    let attempt = db.claim_submission(1, 0).unwrap().unwrap();
+    let ok = Reply {
+        code: 250,
+        enhanced: Some((2, 1, 5)),
+    };
+    db.begin_content(&attempt, &[(to, ok)], 60).unwrap();
+    // The process stops after the acknowledgement, so the content may have left.
+    drop(db);
+    for file in fs::read_dir(&dir).unwrap() {
+        let data = fs::read(file.unwrap().path()).unwrap();
+        for needle in [
+            "aetherrecipientcanary",
+            "aethersendercanary",
+            "aethersubjectcanary",
+            "aetherbodycanary",
+        ] {
+            assert!(!data.windows(needle.len()).any(|s| s == needle.as_bytes()));
+        }
+    }
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert_eq!(
+        db.outbox(1).unwrap()[0].recipients[0].state,
+        RecipientState::Unknown
+    );
+    assert!(db.claim_submission(1, 1_000).unwrap().is_none());
+}
+
+#[test]
 fn refuse_other_versions_and_symlinked_profiles() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("profile");
@@ -195,9 +238,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
         Err(Error::UnsafeProfile)
     ));
 
-    // v1 profiles are refused, not migrated (ADR-0006). Future versions too.
+    // v1 and v2 profiles are refused, not migrated (ADR-0006, ADR-0007). Future versions too.
     let file = path.join("profile.db");
-    for version in [1, 3] {
+    for version in [1, 2, 4] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();

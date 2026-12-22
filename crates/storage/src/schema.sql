@@ -32,5 +32,28 @@ CREATE TABLE intent (
     UNIQUE(account,id)
 ) STRICT;
 CREATE INDEX intent_work ON intent(account,scope,state,seq);
-PRAGMA user_version=2;
+-- Outgoing mail (ADR-0007). One attempt per submission at a time. `phase` is that attempt's
+-- durability point and `sending` marks the recipients it holds. Recovery at unlock turns
+-- `prepared` back into queued and `sending` into unknown.
+CREATE TABLE submission (
+    seq INTEGER PRIMARY KEY, account BLOB NOT NULL, id BLOB NOT NULL, sender TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('idle','prepared','sending')),
+    attempt INTEGER NOT NULL,
+    UNIQUE(account,id)
+) STRICT;
+-- Frozen message bytes. Deleted once every recipient is final.
+CREATE TABLE submission_chunk (
+    submission INTEGER NOT NULL REFERENCES submission(seq), ordinal INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY(submission,ordinal)
+) STRICT;
+CREATE TABLE submission_recipient (
+    submission INTEGER NOT NULL REFERENCES submission(seq), address TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','accepted','refused','deferred','unknown','canceled')),
+    attempts INTEGER NOT NULL, due INTEGER NOT NULL,
+    sending INTEGER NOT NULL CHECK(sending IN (0,1)),
+    code INTEGER, enhanced TEXT,
+    PRIMARY KEY(submission,address)
+) STRICT;
+PRAGMA user_version=3;
 COMMIT;

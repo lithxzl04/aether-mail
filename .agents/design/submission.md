@@ -1,6 +1,6 @@
-# Outgoing mail (backlog F) • proposal • 2026-12-22
+# Outgoing mail (backlog F) • approved • 2026-12-22
 
-Not approved. This turns the [submission exception](sync-engine.md#submission-exception) into a contract for storage, the daemon and adapters. Evidence: [D13–14](../research/protocol-trials.md#d13--smtp-recipient-accounting-and-lock-timing) (SMTP recipient accounting and loopback trials), [P2 and P4](../research/protocols.md) (RFC 5321 and 8621), the [ADR-0006](../decisions/ADR-0006-lock-follow-ups.md) rule for a submission in flight on lock, and the `submission` relation in the [data model](data-model.md).
+Approved with its six decisions in [ADR-0007](../decisions/ADR-0007-outgoing-mail.md). This turns the [submission exception](sync-engine.md#submission-exception) into a contract for storage, the daemon and adapters. Evidence: [D13–14](../research/protocol-trials.md#d13--smtp-recipient-accounting-and-lock-timing) (SMTP recipient accounting and loopback trials), [P2 and P4](../research/protocols.md) (RFC 5321 and 8621), the [ADR-0006](../decisions/ADR-0006-lock-follow-ups.md) rule for a submission in flight on lock, and the `submission` relation in the [data model](data-model.md).
 
 ## Goal and limits
 
@@ -118,3 +118,13 @@ Each step needs approval of this proposal. Step 3 also needs a dependency approv
 4. Hard size cap for a frozen message: 50 MiB is proposed, lower if the server's SIZE says so.
 5. Undo send: optionally hold a queued message for a few seconds before claiming it. Proposed as off in F, with the delay left to the UI work in J.
 6. Whether a resend after an unknown outcome reuses the same Message-ID (recommended).
+
+## Step 1 implemented • T19 • 2026-12-22
+
+[outbox.rs](../../crates/storage/src/outbox.rs) and schema v3. Differences from the text above:
+- One attempt per submission runs at a time, so its phase and number live on the `submission` row, and a `sending` flag marks the recipients the attempt holds. That is two tables plus the chunks, not three.
+- Recovery runs whenever a profile opens (create, unlock, recover), so no caller can skip it.
+- The API is `queue`, `claim_submission`, `begin_content` (after 354), `end_attempt` (`Final`, `Unknown` or `NotSent`), `resolve_recipients` and `outbox`. The caller supplies time as Unix seconds. A forward clock jump makes a retry early, and a backward jump makes it late.
+- An attempt carries at most 100 recipients (the RFC 5321 minimum). Addresses with control characters or angle brackets are refused, so they cannot inject SMTP commands.
+
+Limits: no daemon or network integration yet (step 2). The whole frozen message is read into memory for an attempt (at most 50 MiB). Finished submissions stay listed with their recipients, without the message bytes, until a retention design exists. The cap of 1,000 recipients per message is marked `shortcut:`.
