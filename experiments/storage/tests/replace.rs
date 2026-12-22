@@ -297,7 +297,9 @@ fn timed(step: impl FnOnce()) -> Duration {
     start.elapsed()
 }
 
-/// REPLACE_N messages (default 2000), REPLACE_TEXT=uniform|skewed.
+/// REPLACE_N messages (default 2000), REPLACE_TEXT=uniform|skewed. REPLACE_CLEANUP=1 runs only
+/// full turnover with batched cleanup. During cleanup, REPLACE_AUTOCHECKPOINT sets
+/// wal_autocheckpoint and REPLACE_AUTOMERGE sets FTS5 automerge (0 turns either off).
 #[test]
 #[ignore = "measurement, run with --release --ignored --nocapture"]
 fn measure() {
@@ -305,7 +307,7 @@ fn measure() {
     let uniform = std::env::var("REPLACE_TEXT").is_ok_and(|t| t == "uniform");
     println!("{count} messages, uniform={uniform}. Times in ms.");
     println!(
-        "case|index|unchanged|delete|scan total|scan max|publish|clean total|clean max|search before clean|search after|file MiB"
+        "case|index|unchanged|delete|scan total|scan max|publish|clean total|clean p50|clean p95|clean max|max at batch|batches over 500|checkpoint|search before clean|search after|file MiB"
     );
     let old: Vec<_> = (0..count)
         .map(|i| (i.to_string(), body(i as u64, uniform)))
@@ -323,9 +325,16 @@ fn measure() {
         Some(_) => &[false],
         None => &[false, true],
     };
+    let focus = std::env::var_os("REPLACE_CLEANUP").is_some();
     for (case, new) in [("1% changed", &few), ("all new IDs", &all)] {
+        if focus && case != "all new IDs" {
+            continue;
+        }
         for &contentless in indexes {
             for (keep, batched) in [(false, false), (true, false), (false, true), (true, true)] {
+                if focus && !batched {
+                    continue;
+                }
                 let plan = Plan {
                     keep,
                     batched,
@@ -361,17 +370,43 @@ fn run(case: &str, plan: Plan, old: &[Mail], new: &[Mail]) {
     };
     let before = query(&db);
     let batch = std::env::var("REPLACE_BATCH").map_or(PAGE, |n| n.parse().unwrap());
+    if let Ok(n) = std::env::var("REPLACE_AUTOCHECKPOINT") {
+        let set: i64 = db
+            .query_row(&format!("PRAGMA wal_autocheckpoint={n}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(set.to_string(), n);
+    }
+    if let Ok(n) = std::env::var("REPLACE_AUTOMERGE") {
+        db.execute(
+            "INSERT INTO search(search,rank) VALUES('automerge',?)",
+            [n.parse::<i64>().unwrap()],
+        )
+        .unwrap();
+    }
     let mut cleaning = Vec::new();
     let mut more = plan.batched;
     while more {
         cleaning.push(timed(|| more = clean(&db, 2, batch)));
     }
+    // Deferred WAL work belongs to the cleanup, so time it separately.
+    let checkpoint = timed(|| {
+        db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap()
+    });
     let after = query(&db);
     let expected: BTreeSet<_> = new.iter().cloned().collect();
     assert!(visible(&db) == expected, "wrong inventory");
     let max = |t: &[Duration]| t.iter().max().copied().unwrap_or_default();
+    let mut sorted = cleaning.clone();
+    sorted.sort();
+    let pct = |q: f64| match sorted.len() {
+        0 => Duration::ZERO,
+        n => sorted[((n - 1) as f64 * q).round() as usize],
+    };
+    let slowest = cleaning.iter().enumerate().max_by_key(|(_, t)| **t);
+    let over = cleaning.iter().filter(|t| t.as_millis() > 500).count();
     println!(
-        "{case}|{}|{}|{}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{:.1}|{:.1}|{}",
+        "{case}|{}|{}|{}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{}/{}|{over}|{:.0}|{:.1}|{:.1}|{}",
         if plan.contentless {
             "contentless"
         } else {
@@ -387,7 +422,12 @@ fn run(case: &str, plan: Plan, old: &[Mail], new: &[Mail]) {
         ms(max(&scan)),
         ms(swap),
         ms(cleaning.iter().sum()),
+        ms(pct(0.5)),
+        ms(pct(0.95)),
         ms(max(&cleaning)),
+        slowest.map_or(0, |(i, _)| i + 1),
+        cleaning.len(),
+        ms(checkpoint),
         ms(before),
         ms(after),
         std::fs::metadata(&path).unwrap().len() >> 20

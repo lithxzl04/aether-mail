@@ -1,12 +1,13 @@
 # Handoff • 2026-12-22
 
+
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
 ## W9 stopped on its conditions • 2026-12-22
 
-[ADR-0006](decisions/ADR-0006-lock-follow-ups.md) approves implementation only if reuse scans are no slower than reindexing, no cleanup batch exceeds 0.5 s and the model test passes. The [T14 results](design/inventory-replacement.md) fail the batch condition: 755 ms for 25 rows at full ID turnover. Reuse scans pass at 5,000 skewed messages: 1.9 s against 12.4 s with 1% changed, and 12.6 s against 12.1–12.5 s at full turnover, which is within run-to-run noise. The 10,000 uniform case was not rerun with the corrected plans. Separately, refusing v1 profiles conflicts with ADR-0003 and needs the user's confirmation.
+[ADR-0006](decisions/ADR-0006-lock-follow-ups.md) approves implementation only if reuse scans are no slower than reindexing, no cleanup batch exceeds 0.5 s and the model test passes. The [T14 results](design/inventory-replacement.md) fail the batch condition: 755 ms for 25 rows at full ID turnover. Reuse scans pass at 5,000 skewed messages: 1.9 s against 12.4 s with 1% changed, and 12.6 s against 12.1–12.5 s at full turnover, which is within run-to-run noise. The 10,000 uniform case was not rerun with the corrected plans. The user has since waived ADR-0003's migration trial for synthetic v1 profiles.
 
-Next, if the user agrees: rerun with smaller batches and report per-batch percentiles, not only the maximum. Check whether a WAL checkpoint or an FTS5 merge lands in the slow batch. That is a hypothesis, not yet checked. Do not start implementation.
+[T16](design/inventory-replacement.md#t16-cleanup-batches) re-measured cleanup on a noisy host. 10-row batches lower p50 and p95 but not the maximum (666–1428 ms). The slow batches pay for FTS5 merges and WAL checkpoints, which fire at thresholds regardless of batch size. The 0.5 s condition is still not met. Do not start implementation until the user either relaxes that condition or approves a measurement of explicit bounded FTS5 `merge` and PASSIVE checkpoint steps. Either way, test that a lock interrupt stops an FTS5 merge promptly.
 
 ## Other storage and daemon work
 

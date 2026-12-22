@@ -35,3 +35,29 @@ The combined approach published in 2–3 ms. With full turnover it spent 16.6 s 
 Earlier handoff measurements with 10,000 uniform messages and 125-row cleanup batches gave 33.4–34.4 s inline, 1–4 ms pointer publication, 35–38 s full cleanup, longest batch 1.1–1.5 s, search about 60 ms before and 45 ms after. Reuse with 1% changes used 147 versus 288 MiB. Earlier 5,000 skewed trials saw 12.9–14 s inline and 17–20 s full cleanup with 25-row batches peaking at 250–490 ms. Earlier small-change cleanup took 0.2–0.3 s. Contentless deletion took 2–3 times longer in an earlier trial with batches up to 4.3 s. Keep external content. Prior timings varied up to 1.9×. Only the 5,000 external case was repeated with corrected plans.
 
 Confidence is high for the observed plan and single-scope model, limited for service latency. The probe separates final staging from publication. A real Complete also pays for its last page. Before adoption test account and epoch isolation, duplicate pages, deltas, repeated resets, intent preservation, disk exhaustion, interrupted cleanup, crash recovery and FTS rebuild in the actual writer. Follow [ADR-0003](../decisions/ADR-0003-storage.md) for backup, migration and restore or seek explicit approval for a disposable-profile exception.
+
+## T16 cleanup batches • 2026-12-22
+
+[ADR-0006](../decisions/ADR-0006-lock-follow-ups.md) made a 0.5 s limit per cleanup batch a condition for implementation. T14 broke it, so T16 asked whether smaller batches fix that and what causes the slow batches. Same probe and host as T14: 5,000 skewed messages, full ID turnover, external content, release build. One run per setting, plus one repeat of the default. The host was not quiet: a browser started during the last four runs and 3.6 GB of swap was in use. No compiler ran, checked every 5 s. Absolute times differ from T14 by up to 2×, so compare patterns, not single values. Times in ms. 25-row batches give 201 batches, 10-row batches give 501.
+
+|Cleanup setting|Rows reused|Total|p50|p95|Max (at batch)|Over 500 ms|Final checkpoint|
+|---|---|---:|---:|---:|---:|---:|---:|
+|25 rows, two runs|no|23756 / 17711|41 / 34|347 / 253|1221 (150) / 871 (117)|4 / 1|15 / 8|
+|25 rows, two runs|yes|21506 / 24294|37 / 54|300 / 341|691 (161) / 931 (157)|3 / 5|26 / 17|
+|10 rows|no|16947|12|135|666 (447)|2|57|
+|10 rows|yes|22981|17|164|1428 (447)|5|50|
+|25, WAL autocheckpoint off|no|14314|30|171|603 (31)|1|698|
+|25, WAL autocheckpoint off|yes|15110|31|206|440 (135)|0|565|
+|25, FTS5 automerge off|no|12344|28|186|1797 (191)|3|26|
+|25, FTS5 automerge off|yes|9386|24|163|1652 (191)|1|23|
+|25, both off|no|7489|23|163|1305 (191)|1|331|
+|25, both off|yes|8950|23|164|1302 (191)|1|342|
+
+Observed:
+- Smaller batches cut p50 and p95 roughly in proportion, but not the maximum: 666–1428 ms with 10 rows against 691–1221 ms with 25. The number of rows does not bound the slowest batch.
+- Slow batches are rare: 0–5 per cleanup are over 500 ms.
+- With FTS5 automerge off, the slowest batch fell at the same position in all four runs (191 of 201) and took 1.3–1.8 s, while cleanup totals fell by up to two thirds. An inference, not checked against the FTS5 segment structure: one forced crisis merge (FTS5 forces one when a level reaches 16 segments by default) replaces many small automerges.
+- With WAL autocheckpoint off, the slowest batch fell to 440–603 ms, but the checkpoint afterwards took 565–698 ms in one step. The checkpoint work moves, it does not disappear.
+
+Interpretation: the batches that break 0.5 s pay for index merges and WAL checkpoints. Those fire at thresholds, independent of how many rows a batch deletes. Bounding every step would mean running them as their own small steps: FTS5 `merge` with a small page budget and a PASSIVE checkpoint between batches. That is not measured. Whether a lock interrupt stops an FTS5 merge promptly was not tested either. T13 interrupted a transaction full of FTS deletes, but did not aim at a merge. Even the worst step here (1.8 s) is far below the 12–34 s of replacing the inventory in one transaction.
+
