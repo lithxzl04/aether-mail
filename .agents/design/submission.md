@@ -47,7 +47,7 @@ If no recipient got 250, the client sends QUIT without DATA and the attempt is `
 
 ## JMAP lifecycle
 
-1. **`prepared`:** upload the frozen bytes and create the Email in Drafts with `$draft`. A lost reply here cannot send anything. Before creating it again, look for an existing copy by its Message-ID header.
+1. **`prepared`:** upload the frozen bytes and create the Email in Drafts with `$draft`. A lost reply here cannot send anything. Before creating it again, look for an existing copy by its Message-ID header. If none is exactly this message, store another one ([ADR-0007](../decisions/ADR-0007-outgoing-mail.md#drafts-over-jmap--2026-12-22)).
 2. **`sending`:** recorded for all recipients before the EmailSubmission/set request leaves, because one request hides the SMTP phases. Use `onSuccessUpdateEmail` to move the Email to Sent and remove `$draft`.
 3. **Reply:**
    - `created` → `accepted`
@@ -174,7 +174,12 @@ Limits:
 
 Implemented for synthetic accounts in [the JMAP transport](../../crates/daemon/src/mailbox/jmap/submission.rs) and [the account task](../../crates/daemon/src/mailbox.rs). See [D29](../research/protocol-trials.md#d29--jmap-submission) and [T29](../logs/index.md). No schema change or new dependencies.
 
-The transport looks for one matching sender identity and unambiguous Drafts and Sent roles. It uploads the frozen bytes to an address that the [login may go to](connections.md#jmap-discovery-and-login) and checks account, size and media type. The receipt for storing the draft must show the same size. It may show another blob ID, as at Stalwart ([D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)). Message-ID search narrows draft candidates. Reuse requires the same blob, draft keyword and mailbox, and no visible earlier submission for that Email. A mismatch defers the attempt. A server may assign a different blob ID to identical bytes, so reuse can fail safely.
+The transport looks for one matching sender identity and unambiguous Drafts and Sent roles. It uploads the frozen bytes to an address that the [login may go to](connections.md#jmap-discovery-and-login) and checks account, size and media type. The receipt for storing the draft must show the same size. It may show another blob ID, as at Stalwart ([D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)). Message-ID search narrows draft candidates. If any of them has a visible earlier submission, the attempt is deferred. Otherwise a draft with the same blob, draft keyword and mailbox is reused, and without one the message is stored again. A server may assign a different blob ID to identical bytes, so another draft can be needed for the same message.
+
+Limits of drafts:
+- Every attempt can leave one behind, so up to 8 per message, and up to 8 more each time the user sends it again. Nothing removes them, because a draft that differs may be the user's own edit. The user can see them, and could send one by hand from another client.
+- More than 64 matching drafts defer the attempt.
+- A server may refuse a second message with the same Message-ID ([RFC 8621 §4.8](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.8)). There the attempt is still deferred, until the user decides after 8 of them.
 
 The writer commits `sending` before delivery. The envelope contains only the recipients in the claim, including any Bcc recipients. A successful creation counts as accepted independently of filing. A rate limit pauses the login. A specific `notCreated` rejection defers delivery. A method-level rate limit without a creation receipt leaves the outcome unknown. A lost reply permits one fresh discovery, one EmailSubmission/query and at most one EmailSubmission/get. Only a single final submission matching account, Email, identity and the exact envelope confirms acceptance. A server that normalizes the envelope or discards records can leave a send unknown. An HTTP pause during delivery leaves it unknown and stops further requests, including evidence checks.
 

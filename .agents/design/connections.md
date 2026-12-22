@@ -165,6 +165,5 @@ Real accounts still wait for a real profile in backlog I.
 
 - **iCloud probably has no QRESYNC.** It does not list it before login, and only a login can tell for sure. Then every changed flag costs a full scan of its folder. This is the main reason to have IMAP at all, so the UID comparison (a contract change) should come right after this work.
 - **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
-- **A JMAP send that was interrupted after its draft was stored** may never go out by itself. The next attempt only reuses the draft if it has the blob ID of the new upload, and Stalwart shows that the two can differ ([D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)). It never sends twice. The choice is between downloading the draft to compare it, which needs a rule for downloads, and storing a second draft.
 - **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

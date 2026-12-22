@@ -467,7 +467,7 @@ Not covered: large folders, a long report, a lost connection, SASL without an in
 - **Writing:** setting and clearing a system flag and adding the keyword `work/x~y` arrived. A change to a message that does not exist was refused as gone.
 - **Sending did not work at first.** The draft gets another blob ID than the upload it was made from, with the same size. RFC 8620 §6.1 allows that, but the adapter wanted the same ID in the receipt, so every send was deferred. It now checks the size only. After that a message was accepted, filed in Sent and, by the server's log, delivered.
 - **A lost reply** was simulated by dropping it in the adapter. The server had accepted the message, but its submission list was empty, so the result stayed unknown and nothing was sent again. That is the safe result D29 expects. At such a server a lost reply always ends with the user.
-- **Finding a draft again** by Message-ID gave nothing, even 3 seconds later. An interrupted attempt therefore leaves its draft behind and stores another one. A server that does find it, but with another blob ID, would defer every further attempt.
+- **Finding a draft again** by Message-ID gave nothing, even 3 seconds later. An interrupted attempt therefore leaves its draft behind and stores another one. A server that does find it, but with another blob ID, would defer every further attempt. Since [T36](../logs/index.md) the adapter stores another draft there too.
 
 **Setting it up:** the user needs an address in a domain with a real ending. The server rejects an identity for `example.test`, and it makes none by itself. Without a matching identity the adapter does not send.
 

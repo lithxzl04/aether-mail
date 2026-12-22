@@ -157,3 +157,13 @@ T35 • 2026-12-22 • Stored accounts sync over IMAP and JMAP, on request ([des
 **Real servers.** [D34](../research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart): the program itself against Dovecot and Stalwart on loopback.
 
 Not tested: a hosted provider, a token at a real server, many accounts at once, and memory use with the new libraries.
+
+T36 • 2026-12-22 • Another draft when a JMAP send is tried again ([design](../design/submission.md#step-4--loopback-jmap-submission)), at base 30c1e4e. `nix flake check --cores 2 --no-write-lock-file` passed, and its build ran 105 tests (8 core, 25 storage, 72 daemon, one storage measurement ignored) → 63ky0ig23jj6hhv3y9n6z5mqd79bksh4-aetherd, on the remote builder. The built source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 105 tests in `nix develop` passed. A fresh `cargo audit` found no vulnerabilities in 172 packages and the known chrono warning. The lockfile did not change.
+
+**Tests.** One checks which draft is used: an exact one among several, or a new one if the blob, mailbox or keyword differs or the server's limit keeps a draft from being compared. The other checks when nothing is submitted: a draft that was already submitted, more than 64 drafts, a draft that was not asked for, and a server that refuses a second message with the same Message-ID.
+
+**Deliberate faults** in a scratch copy each failed a test: the old rule, a limit of one draft, no check for an earlier submission, that check only for the compared drafts, no limit on the drafts per request, a draft that was not asked for, and accepting any blob, any mailbox or a missing draft keyword. Two of them passed at first, because an attempt that went on wrongly found no server and was deferred as well. The test now also checks the reason.
+
+**How the tests ran.** Built once, then as separate programs in two groups with four threads in total, instead of one after another with `cargo test`.
+
+Not tested: a real server. Stalwart did not find drafts by Message-ID in D33, so it would not reach the new code.

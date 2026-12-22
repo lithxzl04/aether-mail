@@ -4,15 +4,14 @@
 
 All 5 steps of the [connection design](design/connections.md#order-of-work) are done. No work is half done and nothing is claimed.
 
-**Not pushed:** the commit of step 5. origin/master is at cb77fda, pushed with the user's yes. Ask again for this one. A normal push is enough.
+**Not pushed:** the commit of [T36](logs/index.md), which stores another draft when a JMAP send is tried again. origin/master is at 30c1e4e. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Next, all before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)):
-1. The user's decision: what happens to a JMAP send that was interrupted after its draft was stored. Recommended: store a second draft.
-2. Comparing UIDs without QRESYNC. This changes the adapter contract, so it needs approval.
-3. Stepping over a message that the parser rejects, and showing it.
-4. A rule for `profile.v6.db`, and the rest of backlog I.
+1. Comparing UIDs without QRESYNC. This changes the adapter contract, so write a short design first and get it approved.
+2. Stepping over a message that the parser rejects, and showing it.
+3. A rule for `profile.v6.db`, and the rest of backlog I.
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 

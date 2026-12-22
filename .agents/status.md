@@ -29,3 +29,7 @@ The third step is done ([T33](logs/index.md)): the IMAP adapter connects with TL
 The fourth step is done ([T34](logs/index.md)): the JMAP adapter finds its session over TLS and logs in with a password or a token. A run against a local Stalwart ([D33](research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)) found and fixed a bug that kept it from sending there. It was also built for tests only.
 
 The fifth and last step is done ([T35](logs/index.md)): the daemon makes its adapters from the stored accounts, and `aetherd account add` takes IMAP and JMAP servers. It contacts them only as `aetherd serve --sync`, for test accounts. The real program synced with a local Dovecot and a local Stalwart in one session ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)). No hosted server was ever used.
+
+## Drafts over JMAP • 2026-12-22
+
+A JMAP send that is tried again now stores another draft if none on the server is exactly its message ([ADR-0007](decisions/ADR-0007-outgoing-mail.md#drafts-over-jmap--2026-12-22), [T36](logs/index.md)). Before, it could be deferred until its 8 attempts were used up. Leftover drafts stay on the server.

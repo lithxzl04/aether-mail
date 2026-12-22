@@ -27,3 +27,9 @@ The user approved lettre with TLS through rustls the same day, by directing work
 Rejected: writing SMTP ourselves, because TLS upgrade, reply parsing and dot-stuffing have a history of security bugs. Also rejected: lettre's high-level `send`, which hides which recipients were accepted (D13).
 
 Not decided here: JMAP submission, the Sent copy on generic IMAP, and the outbox UI.
+
+## Drafts over JMAP • 2026-12-22
+
+The user approved storing a second draft when a JMAP send is tried again and no stored draft is exactly the frozen message. A server may give the same bytes another blob ID ([D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)), and until now every further attempt was then deferred. Storing a draft sends nothing. If any draft with this Message-ID was already submitted, the attempt is still deferred.
+
+Rejected: downloading the stored draft to compare it. It leaves fewer drafts behind, but needs a rule for downloads. The cost of this choice is [leftover drafts](../design/submission.md#step-4--loopback-jmap-submission).

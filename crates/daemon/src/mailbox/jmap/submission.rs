@@ -4,6 +4,9 @@ use super::*;
 use crate::outbox::{Opened, Transport};
 use aether_storage::{Attempt, Reply};
 
+/// Drafts with the same Message-ID that one attempt considers. Each attempt stores at most one.
+const MAX_DRAFTS: usize = 64;
+
 pub struct Prepared {
     session: Session,
     request: RequestBuilder,
@@ -106,18 +109,23 @@ impl Session {
         }
     }
 
-    async fn lookup(&mut self, method: &str, filter: Value) -> Result<Option<String>> {
+    /// Every match, or an error if there are more than `limit`.
+    async fn search(&mut self, method: &str, filter: Value, limit: usize) -> Result<Vec<String>> {
         let response = self
             .read(
                 method,
-                json!({"filter":filter,"calculateTotal":true,"limit":1}),
+                json!({"filter":filter,"calculateTotal":true,"limit":limit}),
             )
             .await?;
-        let list = ids(&response["ids"], 1)?;
+        let list = ids(&response["ids"], limit)?;
         if response["position"] != 0 || response["total"] != list.len() {
             return Err(Protocol);
         }
-        Ok(list.first().map(|id| id.to_string()))
+        Ok(list.into_iter().map(str::to_owned).collect())
+    }
+
+    async fn lookup(&mut self, method: &str, filter: Value) -> Result<Option<String>> {
+        Ok(self.search(method, filter, 1).await?.pop())
     }
 
     async fn draft(
@@ -139,34 +147,42 @@ impl Session {
         let blob_id = key(&blob["blobId"])?;
         let query =
             json!({"inMailbox":drafts,"hasKeyword":"$draft","header":["Message-ID",header]});
-        if let Some(email) = self.lookup("Email/query", query).await? {
-            // Header search can be a substring match. Never submit a different message.
-            let rows = self
-                .records(
-                    "Email/get",
-                    json!({"ids":[email],"properties":["id","blobId","mailboxIds","keywords"]}),
-                )
-                .await?;
-            let [row] = rows.as_slice() else {
-                return Err(Protocol);
-            };
-            let marks = marks(row)?;
-            if row["id"] != email
-                || row["blobId"] != blob_id
-                || !marks.mailboxes.contains(drafts)
-                || !marks.flags.contains("$draft")
-            {
-                return Err(Protocol);
-            }
-            // A pre-existing submission could otherwise confirm a later lost request.
+        let found = self.search("Email/query", query, MAX_DRAFTS).await?;
+        if !found.is_empty() {
+            // One of them may have been sent already. Its submission could also confirm a later
+            // lost request.
             if self
-                .lookup("EmailSubmission/query", json!({"emailIds":[email]}))
+                .lookup("EmailSubmission/query", json!({"emailIds":found}))
                 .await?
                 .is_some()
             {
                 return Err(Protocol);
             }
-            return Ok(email);
+            // Drafts beyond the server's limit are not compared. That costs one more draft.
+            let asked = &found[..found.len().min(self.max_get)];
+            let rows = self
+                .records(
+                    "Email/get",
+                    json!({"ids":asked,"properties":["id","blobId","mailboxIds","keywords"]}),
+                )
+                .await?;
+            for row in &rows {
+                let email = key(&row["id"])?;
+                if !asked.iter().any(|id| id == email) {
+                    return Err(Protocol);
+                }
+                let marks = marks(row)?;
+                // Header search can be a substring match, and the user may have edited a draft.
+                // Never submit a different message.
+                if row["blobId"] == blob_id
+                    && marks.mailboxes.contains(drafts)
+                    && marks.flags.contains("$draft")
+                {
+                    return Ok(email.to_owned());
+                }
+            }
+            // A server may give the same bytes another blob id, as Stalwart does (D33). Storing
+            // the message again sends nothing. The other drafts stay, as they may be the user's.
         }
         let import = json!({"emails":{"out":{"blobId":blob_id,"mailboxIds":{(drafts):true},"keywords":{"$draft":true}}}});
         let response = self.read("Email/import", import).await?;

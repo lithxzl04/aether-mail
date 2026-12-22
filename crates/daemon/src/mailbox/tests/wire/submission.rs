@@ -96,6 +96,15 @@ async fn attempt(
     script: Vec<Value>,
     state: RecipientState,
 ) -> Vec<Value> {
+    attempt_step(bench, account, script, state).await.1
+}
+
+async fn attempt_step(
+    bench: &Bench,
+    account: u64,
+    script: Vec<Value>,
+    state: RecipientState,
+) -> (Step, Vec<Value>) {
     enqueue(bench, account, MESSAGE).await;
     let (mut transport, server) = peer(script).await;
     let step = outbox::send_one(account, &mut transport, &bench.outbox()).await;
@@ -118,7 +127,7 @@ async fn attempt(
         })
         .await
         .unwrap();
-    calls
+    (step, calls)
 }
 
 #[test]
@@ -282,33 +291,101 @@ fn lost_submission_needs_specific_positive_evidence_and_never_replays() {
 }
 
 #[test]
-fn draft_reuse_checks_blob_and_previous_submissions() {
+fn only_an_exact_draft_is_reused_and_a_submitted_one_stops_the_attempt() {
     let bench = Bench::new();
     run(async {
-        for (account, blob, existing, expected) in [
-            (1, "blob", false, Accepted),
-            (2, "other", false, Deferred),
-            (3, "blob", true, Deferred),
+        let draft = |id: &str, blob: &str| json!({"id":id,"blobId":blob,"mailboxIds":{"D":true},"keywords":{"$draft":true}});
+        let mut moved = draft("one", "blob");
+        moved["mailboxIds"] = json!({"S":true});
+        let mut finished = draft("one", "blob");
+        finished["keywords"] = json!({});
+        // The server's limit is three messages per request, so "four" is never compared.
+        let many = ["one", "two", "three", "four"];
+        for (account, found, rows, submitted) in [
+            (1, &many[..1], json!([draft("one", "blob")]), "one"),
+            (2, &many[..1], json!([draft("one", "other")]), "M"),
+            (
+                3,
+                &many[..2],
+                json!([draft("two", "blob"), draft("one", "other")]),
+                "two",
+            ),
+            (
+                4,
+                &many[..2],
+                json!([draft("one", "other"), draft("two", "third")]),
+                "M",
+            ),
+            (
+                5,
+                &many[..],
+                json!([draft("one", "1"), draft("two", "2"), draft("three", "3")]),
+                "M",
+            ),
+            (6, &many[..1], json!([moved]), "M"),
+            (7, &many[..1], json!([finished]), "M"),
+        ] {
+            let mut script = prepare();
+            let import = script.pop().unwrap();
+            script.pop();
+            script.push(query("Email/query", found));
+            script.push(query("EmailSubmission/query", &[]));
+            script.push(records("Email/get", rows));
+            if submitted == "M" {
+                script.push(import);
+            }
+            script.push(sent());
+            let calls = attempt(&bench, account, script, Accepted).await;
+            // No draft may have been submitted before, whether or not it is compared.
+            assert_eq!(calls[4][1]["filter"], json!({"emailIds":found}));
+            assert_eq!(calls[5][1]["ids"], json!(found[..found.len().min(3)]));
+            let imports = calls.iter().filter(|call| call[0] == "Email/import");
+            assert_eq!(imports.count(), usize::from(submitted == "M"));
+            let last = calls.last().unwrap();
+            assert_eq!(last[1]["create"]["out"]["emailId"], submitted);
+        }
+    });
+}
+
+#[test]
+fn an_attempt_without_a_safe_draft_submits_nothing() {
+    let bench = Bench::new();
+    run(async {
+        let found = || query("Email/query", &["one", "two"]);
+        let unsent = || query("EmailSubmission/query", &[]);
+        let row = |id: &str, blob: &str| json!([{"id":id,"blobId":blob,"mailboxIds":{"D":true},"keywords":{"$draft":true}}]);
+        let mut crowded = found();
+        crowded["methodResponses"][0][1]["total"] = json!(65);
+        // RFC 8621 §4.8 lets a server refuse a second message with the same Message-ID.
+        let refused = reply(
+            "Email/import",
+            json!({"newState":"same","notCreated":{"out":{"type":"alreadyExists","existingId":"one"}}}),
+        );
+        for (account, answers) in [
+            (1, vec![found(), query("EmailSubmission/query", &["prior"])]),
+            (2, vec![crowded]),
+            (
+                3,
+                vec![found(), unsent(), records("Email/get", row("else", "blob"))],
+            ),
+            (
+                5,
+                vec![
+                    found(),
+                    unsent(),
+                    records("Email/get", row("one", "other")),
+                    refused,
+                ],
+            ),
         ] {
             let mut script = prepare();
             script.truncate(4);
-            script.push(query("Email/query", &["M"]));
-            script.push(records("Email/get",json!([{"id":"M","blobId":blob,"mailboxIds":{"D":true},"keywords":{"$draft":true}}])));
-            if blob == "blob" {
-                script.push(query(
-                    "EmailSubmission/query",
-                    if existing { &["prior"] } else { &[] },
-                ));
-                if !existing {
-                    script.push(sent());
-                }
-            }
-            let calls = attempt(&bench, account, script, expected).await;
-            assert!(calls.iter().all(|call| call[0] != "Email/import"));
-            assert_eq!(
-                calls.iter().any(|call| call[0] == "EmailSubmission/set"),
-                expected == Accepted
-            );
+            let last = answers.last().unwrap()["methodResponses"][0][0].clone();
+            script.extend(answers);
+            let (step, calls) = attempt_step(&bench, account, script, Deferred).await;
+            // Going on would find no server, which defers too but is another failure.
+            assert!(matches!(step, Step::Failed(Failure::Protocol)));
+            assert_eq!(calls.last().unwrap()[0], last);
         }
         // The server changed the message while it stored it.
         let mut script = prepare();
