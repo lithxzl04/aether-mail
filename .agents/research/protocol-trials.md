@@ -162,3 +162,15 @@ An additional disconnect during the second RCPT, after A's positive reply, left 
 - [Client::download](https://docs.rs/crate/jmap-client/0.4.5/source/src/blob/download.rs) returned all 65,537 bytes with Content-Length and with chunked framing. The 64 KiB threshold is illustrative. The API has no caller-set byte ceiling and collects the body before returning a vector. [Client::send](https://docs.rs/crate/jmap-client/0.4.5/source/src/client.rs) also buffers responses before decoding. No peak memory claim. Do not rely on a post-download length check, a timeout or maxChanges for memory safety.
 
 Keep the typed results under evaluation. Before adoption, test a transport that stops at a byte budget while streaming [binary data](https://www.rfc-editor.org/rfc/rfc8620.html#section-6.2), discards partial output and bounds JSON responses. Also test capability and account selection across multiple accounts, TLS, redirect policy, smaller server limits and persistent recovery. No live credentials or new dependencies.
+
+## D16 • Bounded JMAP response bodies
+
+2026-12-22 • base 0ec68b6 • [Synthetic HTTP/1.1 trial](../../experiments/protocols/tests/jmap.rs). The isolated workspace exposes reqwest 0.13.5 as a direct dev-dependency with defaults off. The lockfile adds only that edge. The same package already serves jmap-client, see [D3](#d3--cost-and-maintenance). No application dependency or feature change.
+
+[Response::chunk](https://docs.rs/crate/reqwest/0.13.5/source/src/async_impl/response.rs) yields data frames. The trial rejects oversized declared lengths and checks each frame against the remaining allowance before writing. It awaits writes and flushes before returning the sink. It disables redirects and proxies, accepts only HTTP 200, rejects Content-Encoding and requires explicit framing on HTTP/1.
+
+- The blob trial accepted exactly 64 KiB. For a declared 65,537 bytes the peer sent only headers. For chunked framing it sent 64 KiB and one extra byte without the terminal chunk. In both cases the client returned TooLarge and the peer observed disconnect while withholding the rest. The 64 KiB threshold is a test value.
+- A short fixed-length body and missing terminal chunk failed. The reader also rejected a close-delimited response and a gzip header. Closing the staging consumer caused a write failure and disconnected the peer before the body finished.
+- A Core/echo response decoded through jmap-client after clean completion at the exact byte limit. One extra whitespace byte exceeded the budget. Even a complete JSON document failed when its chunked envelope was interrupted.
+
+High confidence for these fixtures. Prefer evaluating this reader with typed results over collecting whole responses in the D15 helpers. The blob test uses a discard sink. Real staging needs encrypted, cancellation-safe cleanup and atomic publication. JSON still allocates a bounded input buffer and a decoded object graph. Transport buffers and individual frames exist before the byte check. Peak RSS, aggregate concurrency, HTTP/2, TLS and provider behavior remain unmeasured.

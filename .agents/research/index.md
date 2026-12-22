@@ -28,3 +28,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [T14 inventory replacement](../design/inventory-replacement.md) compares row reuse, publication and bounded FTS cleanup.
 
 [D15 JMAP batches and download limits](protocol-trials.md#d15--jmap-batches-and-download-limits) covers method errors, expired state, replay and unbounded buffering.
+
+[D16 Bounded JMAP response bodies](protocol-trials.md#d16--bounded-jmap-response-bodies) tests early rejection, interruption and staging failure.

@@ -13,7 +13,7 @@ cargo audit
 
 The first build downloads dependencies. Tests use synthetic data, in-memory scripts and loopback-only servers for JMAP and SMTP. Set NO_PROXY=127.0.0.1 when using a proxy. Add --offline after fetching for isolated reruns. The Pimalaya watcher characterization describes behavior of a pinned version. A passing characterization can represent a reason to reject that behavior.
 
-Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap` for the [JMAP batches and download trial](tests/jmap.rs). The download test passes when the client buffers more than the synthetic limit. It characterizes a limitation.
+Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap` for the [JMAP batches and download trial](tests/jmap.rs). D15 demonstrates that the client buffers more than the synthetic limit. D16 uses the same locked reqwest version directly to test early disconnect, incomplete responses, failed writes and JSON decoding after a bounded read. The blob sink discards bytes. No attachments are saved.
 
 Run `cargo test --locked --offline --test smtp` for the synthetic SMTP scripts. They bind IPv4 loopback on ephemeral ports. One child exits after a final 250 reply and leaves a synced three-recipient status record in a temporary directory for the parent to check and remove.
 

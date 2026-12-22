@@ -22,6 +22,23 @@ const MAIL: &str = "urn:ietf:params:jmap:mail";
 
 // One connection per scripted response. Bound the wait even if the client never connects.
 async fn serve(listener: &TcpListener, path: &str, body: &str, chunked: bool) -> Value {
+    let response = if chunked {
+        format!(
+            "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        )
+    } else {
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    serve_wire(listener, path, &response, false).await
+}
+
+async fn serve_wire(
+    listener: &TcpListener,
+    path: &str,
+    response: &str,
+    wait_for_close: bool,
+) -> Value {
     timeout(Duration::from_secs(5), async {
         let (socket, _) = listener.accept().await.unwrap();
         let mut peer = BufReader::new(socket);
@@ -44,17 +61,13 @@ async fn serve(listener: &TcpListener, path: &str, body: &str, chunked: bool) ->
         assert!(size <= 8192);
         let mut request = vec![0; size];
         peer.read_exact(&mut request).await.unwrap();
-        let response = if chunked {
-            format!(
-                "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-                body.len()
-            )
-        } else {
-            format!("Content-Length: {}\r\n\r\n{body}", body.len())
-        };
         peer.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{response}").as_bytes())
             .await
             .unwrap();
+        if wait_for_close {
+            // Withhold the rest of the body until the client rejects it.
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        }
         if size == 0 {
             Value::Null
         } else {
@@ -289,5 +302,166 @@ async fn download_buffers_past_local_limit_even_without_content_length() {
             client.download("b")
         );
         assert_eq!(result.unwrap().len(), LIMIT + 1);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    UnexpectedResponse,
+    TooLarge,
+    Interrupted,
+    Write,
+}
+
+// Only hand back the private sink after clean EOF. The limit covers body bytes.
+async fn bounded<W: tokio::io::AsyncWrite + Unpin>(
+    mut response: reqwest::Response,
+    limit: usize,
+    mut stage: W,
+) -> Result<(W, usize), Failure> {
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_ENCODING)
+    {
+        return Err(Failure::UnexpectedResponse);
+    }
+    match response.content_length() {
+        Some(len) if len > limit as u64 => return Err(Failure::TooLarge),
+        // On HTTP/1 a close alone cannot distinguish completion from a broken connection.
+        None if response.version() != reqwest::Version::HTTP_2
+            && !response
+                .headers()
+                .get(reqwest::header::TRANSFER_ENCODING)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked")) =>
+        {
+            return Err(Failure::UnexpectedResponse);
+        }
+        _ => {}
+    }
+    let mut received = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Interrupted)? {
+        if chunk.len() > limit - received {
+            return Err(Failure::TooLarge);
+        }
+        stage.write_all(&chunk).await.map_err(|_| Failure::Write)?;
+        received += chunk.len();
+    }
+    stage.flush().await.map_err(|_| Failure::Write)?;
+    Ok((stage, received))
+}
+
+fn transport() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn blob_stops_before_oversized_body_finishes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = transport();
+    let url = format!("http://{}/blob/a/b", listener.local_addr().unwrap());
+    const LIMIT: usize = 64 * 1024;
+    let chunk = format!("{LIMIT:x}\r\n{}\r\n", "x".repeat(LIMIT));
+    let chunked = format!("Transfer-Encoding: chunked\r\n\r\n{chunk}");
+    for (wire, wait, expected) in [
+        (format!("{chunked}0\r\n\r\n"), false, Ok(LIMIT)),
+        (
+            format!("Content-Length: {}\r\n\r\n", LIMIT + 1),
+            true,
+            Err(Failure::TooLarge),
+        ),
+        (format!("{chunked}1\r\ny\r\n"), true, Err(Failure::TooLarge)),
+        (
+            "Content-Length: 12\r\n\r\nshort".into(),
+            false,
+            Err(Failure::Interrupted),
+        ),
+        (chunked, false, Err(Failure::Interrupted)),
+        (
+            "\r\nambiguous".into(),
+            false,
+            Err(Failure::UnexpectedResponse),
+        ),
+        (
+            "Content-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx".into(),
+            false,
+            Err(Failure::UnexpectedResponse),
+        ),
+    ] {
+        let read = async {
+            let response = client.get(&url).send().await.unwrap();
+            bounded(response, LIMIT, tokio::io::sink())
+                .await
+                .map(|(_, n)| n)
+        };
+        let (_, outcome) = tokio::join!(serve_wire(&listener, "GET /blob/a/b", &wire, wait), read);
+        assert_eq!(outcome, expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_staging_stops_the_download() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/blob/a/b", listener.local_addr().unwrap());
+    let read = async {
+        let response = transport().get(url).send().await.unwrap();
+        let (stage, consumer) = tokio::io::duplex(1);
+        drop(consumer);
+        bounded(response, 12, stage).await
+    };
+    let (_, result) = tokio::join!(
+        serve_wire(
+            &listener,
+            "GET /blob/a/b",
+            "Content-Length: 12\r\n\r\npartial",
+            true
+        ),
+        read
+    );
+    assert!(matches!(result, Err(Failure::Write)));
+}
+
+#[tokio::test]
+async fn json_requires_complete_bounded_body_before_decoding() {
+    use jmap_client::core::response::Response;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = transport();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let body = json!({"sessionState":"session","methodResponses":[["Core/echo",{"ok":true},"s0"]]})
+        .to_string();
+    let prefix = format!(
+        "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+        body.len()
+    );
+    for (end, expected) in [
+        ("0\r\n\r\n", Ok(())),
+        ("1\r\n \r\n0\r\n\r\n", Err(Failure::TooLarge)),
+        ("", Err(Failure::Interrupted)),
+    ] {
+        let wire = format!("{prefix}{end}");
+        let read = async {
+            let response = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(
+                    json!({"using":[CORE],"methodCalls":[["Core/echo",{"ok":true},"s0"]]})
+                        .to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            let (bytes, _) = bounded(response, body.len(), Vec::new()).await?;
+            let decoded: Response<TaggedMethodResponse> =
+                serde_json::from_slice(&bytes).map_err(|_| Failure::UnexpectedResponse)?;
+            assert_eq!(decoded.method_responses()[0].call_id(), "s0");
+            Ok(())
+        };
+        let (_, outcome) = tokio::join!(serve_wire(&listener, "POST /api", &wire, false), read);
+        assert_eq!(outcome, expected);
     }
 }

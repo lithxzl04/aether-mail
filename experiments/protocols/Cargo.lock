@@ -32,6 +32,7 @@ dependencies = [
  "io-imap",
  "jmap-client",
  "lettre",
+ "reqwest",
  "serde_json",
  "tokio",
 ]
