@@ -1,7 +1,7 @@
 //! D27. One page contract, two protocol shapes, the real encrypted store. The servers are
 //! in-memory models. Wire behaviour is covered by D9–26.
 use aether_core::Scope;
-use aether_storage::{Change, Page, Store};
+use aether_storage::{Change, Marks, Page, Store};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 const PASS: &str = "synthetic contract trial";
@@ -27,8 +27,8 @@ enum Coverage {
     Delta { cursor: String, more: bool },
 }
 
-/// IDs and bodies. `None` deletes.
-type Changes = Vec<(String, Option<String>)>;
+/// Text and marks by ID. `None` deletes. No text means only the marks changed.
+type Changes = Vec<(String, Option<(Option<String>, Marks)>)>;
 
 struct Batch {
     coverage: Coverage,
@@ -87,7 +87,10 @@ fn step(store: &mut Store, scope: Scope, mailbox: &mut dyn Mailbox) -> Result<Ne
     let bytes: usize = batch
         .changes
         .iter()
-        .map(|(id, body)| id.len() + body.as_ref().map_or(0, String::len))
+        .map(|(id, new)| {
+            let body = new.as_ref().and_then(|(body, _)| body.as_ref());
+            id.len() + body.map_or(0, String::len)
+        })
         .sum();
     if batch.changes.len() > LIMIT || bytes > MAX_BYTES {
         return Err(Failure::Protocol);
@@ -100,8 +103,9 @@ fn step(store: &mut Store, scope: Scope, mailbox: &mut dyn Mailbox) -> Result<Ne
     let changes: Vec<_> = batch
         .changes
         .iter()
-        .map(|(id, body)| match body {
-            Some(body) => Change::Put { id, body },
+        .map(|(id, new)| match new {
+            Some((Some(body), marks)) => Change::Put { id, body, marks },
+            Some((None, marks)) => Change::Mark { id, marks },
             None => Change::Delete { id },
         })
         .collect();
@@ -125,10 +129,10 @@ struct Mail {
     seen: bool,
 }
 
-/// One mailbox. `log` holds (state, id) for every change since `oldest`.
+/// One mailbox. `log` holds (state, id, created) for every change since `oldest`.
 struct Server {
     mail: BTreeMap<u32, Mail>,
-    log: Vec<(u64, u32)>,
+    log: Vec<(u64, u32, bool)>,
     state: u64,
     oldest: u64,
     epoch: u32,
@@ -153,9 +157,16 @@ impl Server {
         }
     }
 
-    fn touch(&mut self, id: u32) {
+    fn touch(&mut self, id: u32, created: bool) {
         self.state += 1;
-        self.log.push((self.state, id));
+        self.log.push((self.state, id, created));
+    }
+
+    /// Email/changes lists created IDs apart. In IMAP they are the UIDs from the old UIDNEXT on.
+    fn created_since(&self, state: u64, id: u32) -> bool {
+        self.log
+            .iter()
+            .any(|&(at, new, created)| at > state && new == id && created)
     }
 
     fn edit(&mut self) {
@@ -168,7 +179,7 @@ impl Server {
             self.keys += 1;
             let (key, seen) = (self.keys, false);
             self.mail.insert(id, Mail { key, seen });
-            return self.touch(id);
+            return self.touch(id, true);
         }
         let id = ids[self.random.below(ids.len() as u64) as usize];
         if kind < 4 {
@@ -177,7 +188,7 @@ impl Server {
         } else {
             self.mail.remove(&id);
         }
-        self.touch(id);
+        self.touch(id, false);
     }
 
     /// Someone else may change the mailbox between any two requests.
@@ -201,10 +212,14 @@ impl Server {
         }
     }
 
-    fn body(&self, id: u32) -> Option<String> {
+    /// The text is fetched only for a message the client does not have yet.
+    fn message(&self, id: u32, text: bool) -> Option<(Option<String>, Marks)> {
         let Mail { key, seen } = self.mail.get(&id)?;
-        let flag = if *seen { "seen" } else { "unread" };
-        Some(format!("all k{key} {flag}"))
+        let mut marks = Marks::default();
+        if *seen {
+            marks.flags.insert("$seen".into());
+        }
+        Some((text.then(|| format!("all k{key}")), marks))
     }
 }
 
@@ -215,12 +230,12 @@ struct Jmap(Shared);
 
 impl Jmap {
     // JMAP IDs never change, so the epoch stands for the account's identity.
-    fn hydrate(&self, ids: Vec<u32>) -> Changes {
+    fn hydrate(&self, ids: Vec<(u32, bool)>) -> Changes {
         self.0.borrow_mut().race();
         let server = self.0.borrow();
         // notFound is a deletion. Its own entry may be on a later page or never come.
         ids.into_iter()
-            .map(|id| (format!("{}-{id}", server.epoch), server.body(id)))
+            .map(|(id, text)| (format!("{}-{id}", server.epoch), server.message(id, text)))
             .collect()
     }
 
@@ -242,7 +257,7 @@ impl Jmap {
             Some(last) if ids.len() == LIMIT => Coverage::Part(format!("{state} {last}")),
             _ => Coverage::Full(state.to_string()),
         };
-        let changes = self.hydrate(ids);
+        let changes = self.hydrate(ids.into_iter().map(|id| (id, true)).collect());
         Ok(Batch { coverage, changes })
     }
 }
@@ -267,12 +282,12 @@ impl Mailbox for Jmap {
                     if since < server.oldest {
                         return Err(Failure::Expired);
                     }
-                    for &(at, id) in server.log.iter().filter(|(at, _)| *at > since) {
-                        if !ids.contains(&id) {
+                    for &(at, id, _) in server.log.iter().filter(|(at, ..)| *at > since) {
+                        if !ids.iter().any(|&(known, _)| known == id) {
                             if ids.len() == limit {
                                 break;
                             }
-                            ids.push(id);
+                            ids.push((id, server.created_since(since, id)));
                         }
                         state = at;
                     }
@@ -305,7 +320,7 @@ impl Imap {
         }
         let stop = end.min(first + LIMIT as u32);
         let changes = (first..stop)
-            .filter_map(|uid| Some((format!("{epoch}/{uid}"), Some(server.body(uid)?))))
+            .filter_map(|uid| Some((format!("{epoch}/{uid}"), Some(server.message(uid, true)?))))
             .collect();
         let coverage = if stop < end {
             Coverage::Part(format!("{epoch} {modseq} {stop} {end}"))
@@ -344,14 +359,17 @@ impl Mailbox for Imap {
                     let mut uids: Vec<u32> = server
                         .log
                         .iter()
-                        .filter(|(at, _)| *at > n[1])
-                        .map(|&(_, uid)| uid)
+                        .filter(|(at, ..)| *at > n[1])
+                        .map(|&(_, uid, _)| uid)
                         .collect();
                     uids.sort_unstable();
                     uids.dedup();
                     let report = uids
                         .into_iter()
-                        .map(|uid| (format!("{}/{uid}", n[0]), server.body(uid)))
+                        .map(|uid| {
+                            let text = server.created_since(n[1], uid);
+                            (format!("{}/{uid}", n[0]), server.message(uid, text))
+                        })
                         .collect();
                     (report, format!("{} {}", n[0], server.state))
                 });
@@ -450,22 +468,15 @@ fn both_protocol_shapes_converge_on_the_server_after_random_faults() {
                 let join = if jmap { '-' } else { '/' };
                 format!("{}{join}{id}", server.epoch)
             };
-            let expected = |want: Option<bool>| {
-                let mut ids: Vec<_> = server
-                    .mail
-                    .iter()
-                    .filter(|(_, mail)| want.is_none_or(|seen| mail.seen == seen))
-                    .map(|(&id, _)| name(id))
-                    .collect();
-                ids.sort_unstable();
-                ids
-            };
+            let mut expected: Vec<_> = server.mail.keys().map(|&id| name(id)).collect();
+            expected.sort_unstable();
             let case = format!("seed {seed} jmap {jmap}");
-            assert_eq!(found(&store, scope, "all"), expected(None), "{case}");
-            assert_eq!(found(&store, scope, "seen"), expected(Some(true)), "{case}");
+            assert_eq!(found(&store, scope, "all"), expected, "{case}");
             for (&id, mail) in &server.mail {
                 let word = format!("k{}", mail.key);
                 assert_eq!(found(&store, scope, &word), [name(id)], "{case}");
+                let marks = store.marks(scope, &name(id)).unwrap().unwrap();
+                assert_eq!(marks.flags.contains("$seen"), mail.seen, "{case}");
             }
         }
     }
@@ -478,7 +489,12 @@ struct Oversized;
 
 impl Mailbox for Oversized {
     fn page(&mut self, _: Position<'_>, limit: usize) -> Result<Batch, Failure> {
-        let put = |n: usize| (n.to_string(), Some("all".to_owned()));
+        let put = |n: usize| {
+            (
+                n.to_string(),
+                Some((Some("all".to_owned()), Marks::default())),
+            )
+        };
         let coverage = Coverage::Full("s1".into());
         Ok(Batch {
             coverage,
@@ -512,11 +528,11 @@ fn a_page_over_the_cap_or_a_scan_that_cannot_start_commits_nothing() {
     }
 }
 
-// The gap that keeps mutations out of this trial: a write refused before it left the process
-// (D25) is claimed, and the store has no way to make it ready again.
+// A write refused before it left the process (D25) is ready again. Until schema v5 the store
+// could not do this.
 #[test]
-fn a_claimed_intent_cannot_return_to_the_queue() {
-    use aether_storage::{Operation, OperationState};
+fn an_intent_that_never_left_returns_to_the_queue() {
+    use aether_storage::Operation;
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("profile");
     Store::create(&dir, PASS).unwrap();
@@ -535,6 +551,6 @@ fn a_claimed_intent_cannot_return_to_the_queue() {
     // Queueing it again is deduplicated and changes nothing.
     store.enqueue(&base, &flag).unwrap();
     assert!(store.claim(scope).unwrap().is_none());
-    let (_, state) = store.outstanding(scope).unwrap().unwrap();
-    assert_eq!(state, OperationState::Uncertain);
+    store.release(scope, flag.id).unwrap();
+    assert_eq!(store.claim(scope).unwrap().unwrap().id, flag.id);
 }

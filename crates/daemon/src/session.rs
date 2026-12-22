@@ -2,7 +2,7 @@
 //! See ADR-0005 for lock ordering and cancellation.
 use crate::outbox::{self, Outbox, Queue, Transport};
 use aether_core::Scope;
-use aether_storage::{Account, Change, Error, Interrupter, Page, Store};
+use aether_storage::{Account, Change, Error, Interrupter, Marks, Page, Store};
 use std::{
     future::Future,
     io,
@@ -114,7 +114,11 @@ fn synchronize(store: &mut Store, index: usize, body: &str) -> aether_storage::R
         None if store.continuation(scope)?.is_none() => store.apply(
             &base,
             Page::Complete("synthetic-v1".into()),
-            &[Change::Put { id: "1", body }],
+            &[Change::Put {
+                id: "1",
+                body,
+                marks: &Marks::default(),
+            }],
         )?,
         _ => return Ok("unexpected-state".into()),
     };
@@ -430,9 +434,14 @@ pub(crate) mod tests {
                 (item.to_string(), words.collect::<String>())
             })
             .collect();
+        let none = Marks::default();
         let changes: Vec<_> = items
             .iter()
-            .map(|(id, body)| Change::Put { id, body })
+            .map(|(id, body)| Change::Put {
+                id,
+                body,
+                marks: &none,
+            })
             .collect();
         let base = store.checkpoint(scope).unwrap();
         let base = store

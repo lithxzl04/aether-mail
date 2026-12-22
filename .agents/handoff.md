@@ -70,6 +70,8 @@ Open:
 
 Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.
 
-## Adapter contract proposed • 2026-12-22
+## Adapter contract approved, schema v5 done • 2026-12-22
 
-Backlog C has a full [adapter contract](design/provider-interface.md), backed by [D27](research/protocol-trials.md#d27--one-page-contract-over-the-real-store). It waits for the user's approval, and so does schema v5, which it needs. Nothing under crates/ changed. After approval the order is schema v5, the trait in the daemon, the JMAP adapter, then F step 4. How an unreadable or very long server pause ends stays open.
+The user approved the [adapter contract](design/provider-interface.md), schema v5 and one login per account ([ADR-0009](decisions/ADR-0009-adapter-contract.md)). Schema v5 is implemented ([T26](logs/index.md)) and v4 profiles are refused, so existing synthetic profiles must be created again.
+
+Next is step 2 of the contract's [order of work](design/provider-interface.md#order-of-work): the trait in the daemon in place of `Provider`, tested with the D27 models. It has to settle what a `Refused` write becomes. New adapter dependencies need approval, and how an unreadable or very long server pause ends stays open.

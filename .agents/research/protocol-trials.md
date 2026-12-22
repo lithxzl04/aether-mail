@@ -368,4 +368,6 @@ Mutation checks, in scratch copies. Each failed the trial: the new IMAP cursor o
 
 **Dependencies.** The isolated workspace gained aether-storage by path, plus tempfile. All 11 new lock entries have the versions the main workspace already uses.
 
+**Update, schema v5 ([T26](../logs/index.md)).** The trial now keeps the read flag in marks instead of the text, and deltas send marks alone for messages that existed at the cursor. No page was refused for marking an unknown message, so both cursors kept rule 2. The store can now release a claimed intent, and the test of that gap became a test of the release.
+
 Limits. No async, cancellation, network or timing. Writes, content download and scope discovery are written in the contract but not exercised here. The JMAP model returns changes oldest first, although servers may start with the newest. IMAP servers without QRESYNC, and `EXPUNGE` during a scan (D11), are not modelled. Bodies are one short line, and the 1 MiB cap is checked but not tested.

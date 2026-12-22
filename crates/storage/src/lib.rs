@@ -10,13 +10,13 @@ mod sync;
 use rusqlite::Connection;
 use std::fs::File;
 
-pub use account::Account;
+pub use account::{Account, Pause};
 pub use outbox::{
     Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
     Resolution, Submission,
 };
 pub use profile::RecoveryKey;
-pub use sync::{Change, Operation, OperationState, Page};
+pub use sync::{Change, Marks, Operation, OperationState, Page};
 
 pub struct Store {
     db: Connection,
@@ -94,6 +94,7 @@ mod tests {
                     &[Change::Put {
                         id: "7",
                         body: "durable",
+                        marks: &Marks::default(),
                     }],
                 )
                 .unwrap();

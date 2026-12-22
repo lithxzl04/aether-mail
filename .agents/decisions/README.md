@@ -15,3 +15,5 @@
 [ADR-0007](ADR-0007-outgoing-mail.md) approves the outgoing mail queue: a per-recipient ledger, no automatic resend of unknown outcomes, schema v3, 8 attempts and a 50 MiB cap.
 
 [ADR-0008](ADR-0008-account-passwords.md) keeps account passwords in the encrypted profile instead of the desktop keyring, and adds schema v4.
+
+[ADR-0009](ADR-0009-adapter-contract.md) approves the adapter contract, schema v5 and one login per account.

@@ -1,6 +1,6 @@
-# Adapter contract (backlog C) • proposed • 2026-12-22
+# Adapter contract (backlog C) • approved • 2026-12-22
 
-Not approved yet. It replaces the short proposal that stood here. Evidence: protocol trials [D9 to D27](../research/protocol-trials.md), [provider study](../research/providers.md) and the [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). It covers mail over JMAP and IMAP. Gmail and Graph are expected to fit but are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md). The storage half exists (schema v5, [T26](../logs/index.md)). The traits below are not in the daemon yet. It replaces the short proposal that stood here. Evidence: protocol trials [D9 to D27](../research/protocol-trials.md), [provider study](../research/providers.md) and the [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). It covers mail over JMAP and IMAP. Gmail and Graph are expected to fit but are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -37,6 +37,8 @@ trait Mailbox: Send + 'static {
     async fn observe(&mut self, scope: &RemoteScope, id: &str) -> Result<Observed, Failure>;
 }
 ```
+
+A `Change` is a message with its text and marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, the page is refused, because rule 2 was broken.
 
 `Part`, `Full` and `Delta` map one to one to the store's `More`, `Complete` and `Delta`. Resetting is the daemon's job.
 
@@ -97,30 +99,29 @@ A paused login must wait *before* claiming a submission. Otherwise each pause us
 
 One Aether account is one login and one remote account. Shared JMAP accounts wait until someone needs them. The pause is then simply per account, and D25's result for shared accounts stays on record.
 
-## What storage lacks
+## What storage provides
 
-Found by checking the contract against the current [store](../../crates/storage/src/sync.rs). Schema v5 would add:
+Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 
-1. **Release.** A claimed intent can only become done. A write refused before it left (`NotSent`) would stay uncertain forever, although D25 requires it to be ready again. Shown by a test in D27.
-2. **Scope binding.** Nothing maps a scope number to its remote folder.
-3. **Pause.** Nowhere to save the remaining wait.
-4. **Flag check progress.** The record from D22 to D24 has no home.
-5. **Message state apart from text.** A message is one string, so marking it read rewrites and reindexes the whole body. Flags and mailboxes need their own columns.
+1. **`release`** puts a claimed intent back for `NotSent`. After a reset it becomes blocked instead of pending, because its base is gone. It is refused once the intent has been checked, since only a write that may have left is checked.
+2. **`bind`** gives a remote folder its scope number, the same one every time. `bound` lists them.
+3. **`set_pause` and `pause`** hold the remaining wait, or that it is unreadable. The caller compares overlapping pauses, because only it knows how much time has passed.
+4. **`save_check`** keeps the spent reads and the wait on the intent itself. One change per call means one intent per check, so D24's list of IDs is not needed. Claiming starts the record at zero in the same write, as D23 requires. Reads cannot go down.
+5. **Marks** are columns of `message`, and the text is in `message_text`. A change of marks writes neither the text nor the search index. In a full scan, a message with changed marks still gets a new row with its text.
+
+Not provided yet: a write the server `Refused` stays uncertain until it is resolved, although its outcome is known. The daemon step has to decide what the user sees and whether that needs a state of its own.
 
 Attachments and message bodies on demand need their own design before `content` is built.
 
 ## Order of work
 
-1. Schema v5 with items 1 to 4, and item 5 for flags and mailboxes.
+1. Schema v5: done.
 2. The trait in the daemon in place of `Provider`, with the D27 models as its tests. Still synthetic.
 3. The JMAP adapter against the loopback scripts, then F step 4.
 4. The IMAP adapter. It needs a decision on imap-next (D7).
 
 Live accounts remain backlog I.
 
-## Decisions needed
+## Still open
 
-1. Approve this contract, including rule 8, which reverses part of D15.
-2. Approve schema v5 as listed. Existing profiles are synthetic, so v4 would be refused as v3 was.
-3. Approve one login per account for now.
-4. Later, before live accounts: how a pause ends when its delay is unreadable or far too long.
+Before live accounts: how a pause ends when its delay is unreadable or far too long.

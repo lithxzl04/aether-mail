@@ -1,8 +1,9 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
-    Account, Change, Error, Operation, OperationState, Outgoing, Page, RecipientState, Reply, Store,
+    Account, Change, Error, Marks, Operation, OperationState, Outgoing, Page, RecipientState,
+    Reply, Store,
 };
-use std::fs;
+use std::{collections::BTreeSet, fs, time::Duration};
 use zeroize::Zeroizing;
 
 const PASS: &str = "synthetic profile passphrase";
@@ -11,9 +12,14 @@ const A: Scope = Scope {
     id: 7,
 };
 const B: Scope = Scope { account: 2, id: 7 };
+static NONE: Marks = Marks {
+    flags: BTreeSet::new(),
+    mailboxes: BTreeSet::new(),
+};
 const PUT: Change = Change::Put {
     id: "7",
     body: "aetherprivatecanary",
+    marks: &NONE,
 };
 
 fn op(n: u8) -> Operation {
@@ -89,6 +95,7 @@ fn scoped_replay_rollback_and_reset() {
             &[Change::Put {
                 id: "7",
                 body: "unrelated",
+                marks: &NONE,
             }],
         )
         .unwrap();
@@ -121,6 +128,7 @@ fn scoped_replay_rollback_and_reset() {
             &[Change::Put {
                 id: "9",
                 body: "staged",
+                marks: &NONE,
             }],
         )
         .unwrap();
@@ -135,6 +143,7 @@ fn scoped_replay_rollback_and_reset() {
         &[Change::Put {
             id: "8",
             body: "replacement",
+            marks: &NONE,
         }],
     )
     .unwrap();
@@ -177,13 +186,94 @@ fn restart_never_reissues_uncertain_work() {
     assert!(db.claim(A).unwrap().is_none());
     assert_eq!(
         db.outstanding(A).unwrap().unwrap().1,
-        OperationState::Uncertain
+        OperationState::Uncertain {
+            reads: 0,
+            wait: Duration::ZERO
+        }
     );
     db.resolve(A, op(1).id).unwrap();
     db.enqueue(&saved, &op(1)).unwrap();
     assert_eq!(db.claim(A).unwrap().unwrap().id, op(2).id);
     db.resolve(A, op(2).id).unwrap();
     assert!(db.outstanding(A).unwrap().is_none());
+}
+
+#[test]
+fn only_a_write_that_never_left_returns_to_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let base = db.checkpoint(A).unwrap();
+    let saved = db.apply(&base, Page::Complete("one".into()), &[]).unwrap();
+    db.enqueue(&saved, &op(1)).unwrap();
+    db.enqueue(&saved, &op(2)).unwrap();
+    let id = op(1).id;
+    assert_eq!(db.release(A, id), Err(Error::Conflict));
+    // Released, it is first in line again, also after a later delta.
+    assert_eq!(db.claim(A).unwrap().unwrap().id, id);
+    let saved = db.apply(&saved, Page::Delta("two".into()), &[]).unwrap();
+    db.release(A, id).unwrap();
+    assert_eq!(db.release(A, id), Err(Error::Conflict));
+    assert_eq!(db.claim(A).unwrap().unwrap().id, id);
+
+    // Spent reads and the wait survive a restart, and reads are never refunded.
+    let ms = Duration::from_millis;
+    db.save_check(A, id, 1, Duration::from_micros(6_999_001))
+        .unwrap();
+    drop(db);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let uncertain = |reads, wait| OperationState::Uncertain { reads, wait };
+    assert_eq!(
+        db.outstanding(A).unwrap().unwrap().1,
+        uncertain(1, ms(7_000))
+    );
+    assert_eq!(db.save_check(A, id, 0, ms(0)), Err(Error::Conflict));
+    assert_eq!(db.save_check(B, id, 2, ms(0)), Err(Error::Conflict));
+    assert_eq!(db.save_check(A, op(2).id, 1, ms(0)), Err(Error::Conflict));
+    // A checked write may have left, so it cannot be sent again.
+    assert_eq!(db.release(A, id), Err(Error::Conflict));
+    assert!(db.claim(A).unwrap().is_none());
+    db.resolve(A, id).unwrap();
+    assert_eq!(db.save_check(A, id, 2, ms(0)), Err(Error::Conflict));
+
+    // A reset while the write was out invalidates what the intent was based on.
+    assert_eq!(db.claim(A).unwrap().unwrap().id, op(2).id);
+    db.apply(&saved, Page::Reset, &[]).unwrap();
+    db.release(A, op(2).id).unwrap();
+    assert_eq!(
+        db.outstanding(A).unwrap().unwrap().1,
+        OperationState::Blocked
+    );
+    assert!(db.claim(A).unwrap().is_none());
+}
+
+#[test]
+fn a_folder_keeps_its_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert_eq!(db.bind(2, ""), Err(Error::InvalidInput));
+    // B is a scope without a folder, as the synthetic accounts have.
+    let base = db.checkpoint(B).unwrap();
+    db.apply(&base, Page::Complete("one".into()), &[PUT])
+        .unwrap();
+    let inbox = db.bind(2, "INBOX").unwrap();
+    let sent = db.bind(2, "Sent").unwrap();
+    assert_eq!((inbox.id, sent.id), (8, 9));
+    assert_eq!(db.bind(3, "INBOX").unwrap(), Scope { account: 3, id: 1 });
+    // Binding is no sync progress, and syncing keeps the binding.
+    let base = db.checkpoint(inbox).unwrap();
+    assert!(base == aether_core::Checkpoint::new(inbox));
+    db.apply(&base, Page::Complete("one".into()), &[PUT])
+        .unwrap();
+    drop(db);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert_eq!(db.bind(2, "INBOX").unwrap(), inbox);
+    let folders = [(inbox, "INBOX".to_owned()), (sent, "Sent".to_owned())];
+    assert_eq!(db.bound(2).unwrap(), folders);
+    assert_eq!(db.checkpoint(inbox).unwrap().cursor(), Some("one"));
 }
 
 #[test]
@@ -252,9 +342,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
         Err(Error::UnsafeProfile)
     ));
 
-    // v1 to v3 profiles are refused, not migrated (ADR-0006 to ADR-0008). Future versions too.
+    // v1 to v4 profiles are refused, not migrated (ADR-0006 to ADR-0009). Future versions too.
     let file = path.join("profile.db");
-    for version in [1, 2, 3, 5] {
+    for version in [1, 2, 3, 4, 6] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
@@ -291,7 +381,11 @@ fn page_and_publish_commit_time() {
                 .collect();
             let changes: Vec<_> = items
                 .iter()
-                .map(|(id, body)| Change::Put { id, body })
+                .map(|(id, body)| Change::Put {
+                    id,
+                    body,
+                    marks: &NONE,
+                })
                 .collect();
             let base = db.checkpoint(scope).unwrap();
             let start = std::time::Instant::now();

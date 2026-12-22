@@ -51,4 +51,4 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 
 [D26 Retry-After dates](protocol-trials.md#d26--retry-after-dates) covers delays given as dates, measured from the server's own Date header, and the httpdate review.
 
-[D27 One page contract over the real store](protocol-trials.md#d27--one-page-contract-over-the-real-store) tests the proposed adapter contract with JMAP and IMAP models under random faults, and reverses D15's notFound rule.
+[D27 One page contract over the real store](protocol-trials.md#d27--one-page-contract-over-the-real-store) tests the adapter contract with JMAP and IMAP models under random faults, and reverses D15's notFound rule.

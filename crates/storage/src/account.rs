@@ -1,6 +1,7 @@
 //! Mail accounts and their passwords, inside the encrypted profile (ADR-0008).
-use crate::{Error, Result, Store, outbox::valid_address};
+use crate::{Error, Result, Store, outbox::valid_address, sync::millis};
 use rusqlite::{OptionalExtension, params};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Where an account sends mail and how it logs in. Not `Debug`, because it holds the password.
@@ -13,6 +14,16 @@ pub struct Account {
     pub starttls: bool,
     pub user: String,
     pub password: Zeroizing<String>,
+}
+
+/// How long a server asked a login to stay quiet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// What was left when it was saved. After a restart it is waited again in full, because
+    /// no clock survives one (D22).
+    For(Duration),
+    /// The server's delay could not be read.
+    Unreadable,
 }
 
 /// AUTH PLAIN separates its fields with NUL, and no server needs other control characters.
@@ -89,6 +100,39 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Replaces the saved pause. `None` clears it. Two replies can overlap, so the caller keeps
+    /// the longer pause: only it knows how much of the old one has passed.
+    pub fn set_pause(&mut self, account: u64, pause: Option<Pause>) -> Result<()> {
+        let key = account.to_be_bytes();
+        let wait = match pause {
+            None => {
+                self.db
+                    .execute("DELETE FROM pause WHERE account=?", [key])?;
+                return Ok(());
+            }
+            Some(Pause::For(wait)) => Some(millis(wait)),
+            Some(Pause::Unreadable) => None,
+        };
+        self.db.execute(
+            "INSERT OR REPLACE INTO pause VALUES(?,?)",
+            params![key, wait],
+        )?;
+        Ok(())
+    }
+
+    pub fn pause(&self, account: u64) -> Result<Option<Pause>> {
+        let find = "SELECT wait FROM pause WHERE account=?";
+        let wait: Option<Option<i64>> = self
+            .db
+            .query_row(find, [account.to_be_bytes()], |r| r.get(0))
+            .optional()?;
+        Ok(wait.map(|wait| {
+            wait.map_or(Pause::Unreadable, |ms| {
+                Pause::For(Duration::from_millis(ms as u64))
+            })
+        }))
+    }
+
     /// Deletes the account, its password and the record of what it sent. Conflict while a
     /// message still has a recipient without a final state. False if there is no such account.
     // shortcut: only synthetic accounts have synced mail, so none is deleted here. Live
@@ -117,6 +161,7 @@ impl Store {
             tx.execute(&delete, [key])?;
         }
         tx.execute("DELETE FROM submission WHERE account=?", [key])?;
+        tx.execute("DELETE FROM pause WHERE account=?", [key])?;
         tx.execute("DELETE FROM account WHERE id=?", [id])?;
         tx.commit()?;
         Ok(true)
@@ -227,6 +272,36 @@ mod tests {
         ] {
             assert_eq!(rows(&db, table), 1, "{table}");
         }
+    }
+
+    #[test]
+    fn a_pause_survives_reopening_and_is_never_shortened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        let _key = Store::create(&dir, "synthetic pass").unwrap();
+        let mut db = Store::unlock(&dir, "synthetic pass").unwrap();
+        let id = db.add_account(&account("a@example.test")).unwrap();
+        assert_eq!(db.pause(id), Ok(None));
+        let longest = Pause::For(Duration::from_millis(i64::MAX as u64));
+        for (set, stored) in [
+            (
+                Pause::For(Duration::from_nanos(1)),
+                Pause::For(Duration::from_millis(1)),
+            ),
+            (Pause::For(Duration::MAX), longest),
+            (Pause::Unreadable, Pause::Unreadable),
+        ] {
+            db.set_pause(id, Some(set)).unwrap();
+            db.set_pause(1, Some(longest)).unwrap();
+            drop(db);
+            db = Store::unlock(&dir, "synthetic pass").unwrap();
+            assert_eq!(db.pause(id), Ok(Some(stored)));
+        }
+        db.set_pause(1, None).unwrap();
+        assert_eq!(db.pause(1), Ok(None));
+        assert_eq!(db.pause(id), Ok(Some(Pause::Unreadable)));
+        assert_eq!(db.remove_account("a@example.test"), Ok(true));
+        assert_eq!(rows(&db, "pause"), 0);
     }
 
     #[test]

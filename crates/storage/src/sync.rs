@@ -1,6 +1,7 @@
 use crate::{Error, Result, Store};
 use aether_core::{Checkpoint, CheckpointError, Scope};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::{collections::BTreeSet, time::Duration};
 
 /// Full scans publish only on Complete. Reset discards partial scans, never the visible view.
 pub enum Page {
@@ -10,18 +11,44 @@ pub enum Page {
     Delta(String),
 }
 
-/// A scan reuses the stored row of an ID whose body is unchanged, so an ID must never
+/// What a server can change about a message without changing its text. Names are compared byte
+/// for byte and cannot contain spaces, so an adapter must settle on one spelling of each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub flags: BTreeSet<String>,
+    /// Empty where the scope itself is the mailbox, as in IMAP.
+    pub mailboxes: BTreeSet<String>,
+}
+
+/// A scan reuses the stored row of an ID whose content is unchanged, so an ID must never
 /// name a different message in a later protocol epoch. Include the epoch, such as an
 /// IMAP UIDVALIDITY, in the ID.
 pub enum Change<'a> {
-    Put { id: &'a str, body: &'a str },
-    Delete { id: &'a str },
+    Put {
+        id: &'a str,
+        body: &'a str,
+        marks: &'a Marks,
+    },
+    /// Replaces the marks of a stored message and keeps its text. Only in a Delta. Conflict if
+    /// the message is not stored, because then the cursor promised more than was returned.
+    Mark {
+        id: &'a str,
+        marks: &'a Marks,
+    },
+    Delete {
+        id: &'a str,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OperationState {
     Pending,
-    Uncertain,
+    /// The effect is unknown. `reads` counts the checks spent on it, and the next one may go
+    /// out after `wait`, counted from when it was saved or loaded, whichever is later.
+    Uncertain {
+        reads: u32,
+        wait: Duration,
+    },
     Blocked,
 }
 
@@ -30,38 +57,102 @@ pub struct Operation {
     pub payload: Vec<u8>,
 }
 
-// Per-ID statements, bound as account, scope, ID, body, visible, generation. `+seen` keeps
-// SQLite from choosing index `dead`, which scans the whole scope for each message (T14).
-const DROP_FUTURE: &str = "DELETE FROM message WHERE account=?1 AND scope=?2 AND remote_id=?3
-    AND body IS NOT ?4 AND born>?5";
-const EXPIRE: &str = "UPDATE message SET seen=?5 WHERE account=?1 AND scope=?2 AND remote_id=?3
-    AND body IS NOT ?4 AND +seen>?5";
-const EXTEND: &str = "UPDATE message SET seen=?6 WHERE account=?1 AND scope=?2 AND remote_id=?3
-    AND body=?4 AND +seen>=?5";
-const INSERT: &str = "INSERT INTO message(account,scope,remote_id,body,born,seen)
-    VALUES(?1,?2,?3,?4,?5,?5)";
+// A NULL body, flags or mailboxes matches no row.
+macro_rules! same {
+    () => {
+        "(flags IS ?5 AND mailboxes IS ?6 AND EXISTS(
+            SELECT 1 FROM message_text WHERE message=local_id AND body=?4))"
+    };
+}
+// Per-ID statements, bound as account, scope, ID, body, flags, mailboxes, visible, generation.
+// `+seen` keeps SQLite from choosing index `dead`, which scans the whole scope for each
+// message (T14).
+const DROP_FUTURE: &str = concat!(
+    "DELETE FROM message WHERE account=?1 AND scope=?2 AND remote_id=?3 AND born>?7 AND NOT ",
+    same!()
+);
+const EXPIRE: &str = concat!(
+    "UPDATE message SET seen=?7 WHERE account=?1 AND scope=?2 AND remote_id=?3 AND +seen>?7
+    AND NOT ",
+    same!()
+);
+const EXTEND: &str = concat!(
+    "UPDATE message SET seen=?8 WHERE account=?1 AND scope=?2 AND remote_id=?3 AND +seen>=?7
+    AND ",
+    same!()
+);
+const MARK: &str = "UPDATE message SET flags=?5,mailboxes=?6 WHERE account=?1 AND scope=?2
+    AND remote_id=?3 AND born<=?4 AND +seen>=?4";
 const CLEAN: &str = "DELETE FROM message WHERE rowid IN (
     SELECT m.rowid FROM scope s JOIN message m
     ON m.account=s.account AND m.scope=s.id AND m.seen<s.visible LIMIT ?)";
 
+/// One spelling for each set, so equal marks are equal text.
+fn joined(names: &BTreeSet<String>) -> Result<String> {
+    let bad = |c: char| c.is_whitespace() || c.is_control();
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.contains(bad))
+    {
+        return Err(Error::InvalidInput);
+    }
+    Ok(names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Text, flags and mailboxes as stored.
+type Content<'a> = (&'a str, String, String);
+
+fn insert(
+    tx: &Transaction,
+    [account, folder]: [&[u8; 8]; 2],
+    generation: i64,
+    id: &str,
+    (body, flags, mailboxes): &Content,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO message(account,scope,remote_id,flags,mailboxes,born,seen)
+        VALUES(?1,?2,?3,?4,?5,?6,?6)",
+        params![account, folder, id, flags, mailboxes, generation],
+    )?;
+    tx.execute(
+        "INSERT INTO message_text VALUES(last_insert_rowid(),?)",
+        [body],
+    )?;
+    Ok(())
+}
+
 /// Record an ID in the scan of generation `g` while `v` stays visible. `None` drops it
 /// from the scan. Rows the scan leaves untouched expire when it is published.
+// shortcut: a message whose marks changed since the last scan gets a new row, text and index
+// entries included. Version the marks on their own if rescans prove slow.
 fn stage(
     tx: &Transaction,
     key: [&[u8; 8]; 2],
     v: i64,
     g: i64,
     id: &str,
-    body: Option<&str>,
+    content: Option<&Content>,
 ) -> Result<()> {
     let [account, folder] = key;
-    // Undo what this scan, or an abandoned one, recorded for the ID. A matching body is spared.
-    tx.execute(DROP_FUTURE, params![account, folder, id, body, v])?;
-    tx.execute(EXPIRE, params![account, folder, id, body, v])?;
-    let Some(body) = body else { return Ok(()) };
+    let (body, flags, mailboxes) = match content {
+        Some((body, flags, mailboxes)) => (Some(body), Some(flags), Some(mailboxes)),
+        None => (None, None, None),
+    };
+    // Undo what this scan, or an abandoned one, recorded for the ID. Matching content is spared.
+    for sql in [DROP_FUTURE, EXPIRE] {
+        tx.execute(sql, params![account, folder, id, body, flags, mailboxes, v])?;
+    }
+    let Some(content) = content else {
+        return Ok(());
+    };
     // Rows with seen < v are dead. Extending one would revive it before cleanup.
-    if tx.execute(EXTEND, params![account, folder, id, body, v, g])? == 0 {
-        tx.execute(INSERT, params![account, folder, id, body, g])?;
+    let row = params![account, folder, id, body, flags, mailboxes, v, g];
+    if tx.execute(EXTEND, row)? == 0 {
+        insert(tx, key, g, id, content)?;
     }
     Ok(())
 }
@@ -84,7 +175,62 @@ fn load(db: &Connection, scope: Scope) -> Result<Checkpoint> {
     Ok(snapshot.unwrap_or_else(|| Checkpoint::new(scope)))
 }
 
+/// Rounded up, so a wait is never shortened. One too long to store becomes the longest.
+pub(crate) fn millis(wait: Duration) -> i64 {
+    i64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX)
+}
+
 impl Store {
+    /// The scope of a remote folder, created on first use. `remote` is whatever the adapter
+    /// needs to find the folder again. A scope is never deleted, so its id is never reused.
+    pub fn bind(&mut self, account: u64, remote: &str) -> Result<Scope> {
+        if remote.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let key = account.to_be_bytes();
+        let tx = self.db.transaction()?;
+        let bound = tx
+            .query_row(
+                "SELECT id FROM scope WHERE account=? AND remote=?",
+                params![key, remote],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match bound {
+            Some(id) => u64::from_be_bytes(id),
+            None => {
+                let last: Option<[u8; 8]> =
+                    tx.query_row("SELECT max(id) FROM scope WHERE account=?", [key], |r| {
+                        r.get(0)
+                    })?;
+                let id = last
+                    .map_or(0, u64::from_be_bytes)
+                    .checked_add(1)
+                    .ok_or(Error::Conflict)?;
+                tx.execute(
+                    "INSERT INTO scope(account,id,revision,visible,generation,remote)
+                    VALUES(?,?,?,0,1,?)",
+                    params![key, id.to_be_bytes(), 0u64.to_be_bytes(), remote],
+                )?;
+                id
+            }
+        };
+        tx.commit()?;
+        Ok(Scope { account, id })
+    }
+
+    /// Every scope bound to a remote folder, oldest first.
+    pub fn bound(&self, account: u64) -> Result<Vec<(Scope, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,remote FROM scope WHERE account=? AND remote IS NOT NULL ORDER BY id",
+        )?;
+        let scopes = stmt.query_map([account.to_be_bytes()], |r| {
+            let id = u64::from_be_bytes(r.get(0)?);
+            Ok((Scope { account, id }, r.get(1)?))
+        })?;
+        Ok(scopes.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn checkpoint(&self, scope: Scope) -> Result<Checkpoint> {
         load(&self.db, scope)
     }
@@ -141,7 +287,8 @@ impl Store {
                 .ok_or(Error::Checkpoint(CheckpointError::RevisionExhausted))?;
         }
         tx.execute(
-            "INSERT INTO scope VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,id)
+            "INSERT INTO scope(account,id,revision,cursor,resume,visible,generation)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,id)
             DO UPDATE SET revision=excluded.revision,cursor=excluded.cursor,resume=excluded.resume,
             visible=excluded.visible,generation=excluded.generation",
             params![
@@ -161,25 +308,41 @@ impl Store {
             )?;
         }
         for change in changes {
-            let (id, body) = match change {
-                Change::Put { id, body } => (*id, Some(*body)),
-                Change::Delete { id } => (*id, None),
+            let (id, body, marks) = match change {
+                Change::Put { id, body, marks } => (*id, Some(*body), Some(*marks)),
+                Change::Mark { id, marks } if !scan => (*id, None, Some(*marks)),
+                Change::Mark { .. } => return Err(Error::InvalidInput),
+                Change::Delete { id } => (*id, None, None),
             };
             if id.is_empty() {
                 return Err(Error::InvalidInput);
             }
-            if scan {
-                stage(&tx, [&account, &folder], visible, generation, id, body)?;
+            let marks = marks
+                .map(|m| Ok::<_, Error>((joined(&m.flags)?, joined(&m.mailboxes)?)))
+                .transpose()?;
+            let key = [&account, &folder];
+            // A delta edits the visible inventory. No scan is active, so no future rows exist.
+            if let (None, Some((flags, mailboxes))) = (body, &marks) {
+                let row = params![account, folder, id, visible, flags, mailboxes];
+                if tx.execute(MARK, row)? == 0 {
+                    return Err(Error::Conflict);
+                }
                 continue;
             }
-            // A delta edits the visible inventory. No scan is active, so no future rows exist.
+            let content = body
+                .zip(marks)
+                .map(|(body, (flags, mailboxes))| (body, flags, mailboxes));
+            if scan {
+                stage(&tx, key, visible, generation, id, content.as_ref())?;
+                continue;
+            }
             tx.execute(
                 "DELETE FROM message WHERE account=?1 AND scope=?2 AND remote_id=?3
                 AND born<=?4 AND +seen>=?4",
                 params![account, folder, id, visible],
             )?;
-            if let Some(body) = body {
-                tx.execute(INSERT, params![account, folder, id, body, visible])?;
+            if let Some(content) = &content {
+                insert(&tx, key, visible, id, content)?;
             }
         }
         tx.commit()?;
@@ -201,10 +364,31 @@ impl Store {
         Ok(self.db.execute(CLEAN, [bound])? == limit || purged)
     }
 
+    /// The marks of a visible message, or `None` if there is no such message.
+    pub fn marks(&self, scope: Scope, id: &str) -> Result<Option<Marks>> {
+        let split = |names: String| names.split_whitespace().map(str::to_owned).collect();
+        Ok(self
+            .db
+            .query_row(
+                "SELECT flags,mailboxes FROM message m JOIN scope s
+                ON s.account=m.account AND s.id=m.scope
+                WHERE m.account=? AND m.scope=? AND m.remote_id=?
+                AND m.born<=s.visible AND +m.seen>=s.visible",
+                params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
+                |r| {
+                    Ok(Marks {
+                        flags: split(r.get(0)?),
+                        mailboxes: split(r.get(1)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Return up to 100 scoped remote IDs matching an FTS5 expression.
     pub fn search(&self, scope: Scope, query: &str) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare(
-            "SELECT remote_id FROM search JOIN message m ON m.rowid=search.rowid
+            "SELECT remote_id FROM search JOIN message m ON m.local_id=search.rowid
             JOIN scope s ON s.account=m.account AND s.id=m.scope
             WHERE search MATCH ? AND m.account=? AND m.scope=?
             AND m.born<=s.visible AND m.seen>=s.visible ORDER BY m.rowid LIMIT 100",
@@ -238,7 +422,9 @@ impl Store {
             "blocked"
         };
         let inserted = tx.execute(
-            "INSERT INTO intent(account,scope,id,payload,state) VALUES(?,?,?,?,?)
+            "INSERT INTO intent(account,scope,id,payload,state,generation)
+            VALUES(?1,?2,?3,?4,?5,
+                coalesce((SELECT generation FROM scope WHERE account=?1 AND id=?2),0))
             ON CONFLICT(account,id) DO NOTHING",
             params![account, folder, op.id, op.payload, state],
         )?;
@@ -261,7 +447,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let op = tx
             .query_row(
-                "UPDATE intent SET state='uncertain'
+                "UPDATE intent SET state='uncertain',reads=0,wait=0
              WHERE state='pending' AND seq=(
                 SELECT seq FROM intent WHERE account=? AND scope=? AND state!='done'
                 ORDER BY seq LIMIT 1
@@ -284,13 +470,16 @@ impl Store {
         let head = self
             .db
             .query_row(
-                "SELECT id,payload,state FROM intent
+                "SELECT id,payload,state,reads,wait FROM intent
              WHERE account=? AND scope=? AND state!='done' ORDER BY seq LIMIT 1",
                 [scope.account.to_be_bytes(), scope.id.to_be_bytes()],
                 |r| {
                     let state = match r.get::<_, String>(2)?.as_str() {
                         "pending" => OperationState::Pending,
-                        "uncertain" => OperationState::Uncertain,
+                        "uncertain" => OperationState::Uncertain {
+                            reads: r.get(3)?,
+                            wait: Duration::from_millis(r.get::<_, i64>(4)? as u64),
+                        },
                         "blocked" => OperationState::Blocked,
                         _ => return Err(rusqlite::Error::InvalidQuery),
                     };
@@ -305,6 +494,44 @@ impl Store {
             )
             .optional()?;
         Ok(head)
+    }
+
+    /// Undo a claim. Only for a write that certainly never left this process. After a reset the
+    /// intent is blocked, like those that were waiting then. Conflict once it has been checked,
+    /// because only a write that may have left is checked.
+    pub fn release(&mut self, scope: Scope, id: [u8; 16]) -> Result<()> {
+        let updated = self.db.execute(
+            "UPDATE intent SET state=iif(generation=(SELECT generation FROM scope s
+                WHERE s.account=intent.account AND s.id=intent.scope),'pending','blocked')
+            WHERE account=? AND scope=? AND id=? AND state='uncertain' AND reads=0",
+            params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
+        )?;
+        if updated == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Save the progress of checking an uncertain intent. Count a read before sending it, so
+    /// that a lock or crash cannot refund it, and save the wait again after its outcome.
+    /// Conflict if the intent is not uncertain or `reads` would go down.
+    pub fn save_check(
+        &mut self,
+        scope: Scope,
+        id: [u8; 16],
+        reads: u32,
+        wait: Duration,
+    ) -> Result<()> {
+        let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
+        let updated = self.db.execute(
+            "UPDATE intent SET reads=?4,wait=?5 WHERE account=?1 AND scope=?2 AND id=?3
+            AND state='uncertain' AND reads<=?4",
+            params![account, folder, id, reads, millis(wait)],
+        )?;
+        if updated == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 
     /// Resolve only after confirming the remote effect or explicit user resolution.
@@ -330,8 +557,18 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    type Model = BTreeMap<String, String>;
-    type Edits = [(String, Option<String>)];
+    /// Text and marks of each message.
+    type Model = BTreeMap<String, (String, Marks)>;
+    /// `None` deletes. No text changes only the marks.
+    type Edits = [(String, Option<(Option<String>, Marks)>)];
+
+    fn marks(flags: &[&str], mailboxes: &[&str]) -> Marks {
+        let set = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+        Marks {
+            flags: set(flags),
+            mailboxes: set(mailboxes),
+        }
+    }
 
     fn open() -> (tempfile::TempDir, Store) {
         let tmp = tempfile::tempdir().unwrap();
@@ -367,25 +604,36 @@ mod tests {
     }
 
     fn edit(model: &mut Model, page: &Edits) {
-        for (id, body) in page {
-            match body {
-                Some(body) => model.insert(id.clone(), body.clone()),
-                None => model.remove(id),
-            };
+        for (id, new) in page {
+            match new {
+                Some((Some(body), marks)) => {
+                    model.insert(id.clone(), (body.clone(), marks.clone()));
+                }
+                Some((None, marks)) => model.get_mut(id).unwrap().1 = marks.clone(),
+                None => drop(model.remove(id)),
+            }
         }
     }
 
-    fn visible(store: &Store, scope: Scope) -> Vec<(String, String)> {
+    fn visible(store: &Store, scope: Scope) -> Vec<(String, (String, Marks))> {
+        let split = |names: String| names.split_whitespace().map(str::to_owned).collect();
         let key = [scope.account.to_be_bytes(), scope.id.to_be_bytes()];
         store
             .db
             .prepare(
-                "SELECT remote_id,body FROM message m JOIN scope s ON s.account=m.account
-                AND s.id=m.scope WHERE m.account=? AND m.scope=?
+                "SELECT remote_id,body,flags,mailboxes FROM message m
+                JOIN message_text ON message=local_id
+                JOIN scope s ON s.account=m.account AND s.id=m.scope WHERE m.account=? AND m.scope=?
                 AND born<=visible AND seen>=visible ORDER BY remote_id",
             )
             .unwrap()
-            .query_map(key, |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(key, |r| {
+                let marks = Marks {
+                    flags: split(r.get(2)?),
+                    mailboxes: split(r.get(3)?),
+                };
+                Ok((r.get(0)?, (r.get(1)?, marks)))
+            })
             .unwrap()
             .map(|row| row.unwrap())
             .collect()
@@ -398,6 +646,7 @@ mod tests {
         let (_tmp, mut store) = open();
         store.db.execute_batch("PRAGMA synchronous=OFF").unwrap();
         let (mut published, mut abandoned, mut deltas, mut overlapping) = (0, 0, 0, 0);
+        let mut marked = 0;
         for seed in 1..=100u64 {
             let scope = Scope {
                 account: seed % 3,
@@ -412,22 +661,39 @@ mod tests {
             };
             let (mut shown, mut scan, mut synced) = (Model::new(), Model::new(), false);
             for step in 0..60 {
-                let page: Vec<_> = (0..1 + random(3))
+                let mut page: Vec<_> = (0..1 + random(3))
                     .map(|_| {
                         let id = format!("m{}", random(5));
-                        (id, (random(4) > 0).then(|| format!("w{}", random(3))))
+                        let marks = marks(
+                            &["$flagged", "$seen"][random(3) as usize..],
+                            &["inbox"][random(2) as usize..],
+                        );
+                        let put = |body| (Some(format!("w{body}")), marks);
+                        (id, (random(4) > 0).then(|| put(random(3))))
                     })
                     .collect();
+                let kind = random(10);
+                if kind <= 5 && synced {
+                    // Mark a message that exists once the rest of the page is in.
+                    let mut after = shown.clone();
+                    edit(&mut after, &page);
+                    if after.contains_key(&page[0].0) {
+                        let marks = marks(&[["$draft", "$seen"][random(2) as usize]], &["sent"]);
+                        page.push((page[0].0.clone(), Some((None, marks))));
+                        marked += 1;
+                    }
+                }
                 let changes: Vec<_> = page
                     .iter()
-                    .map(|(id, body)| match body {
-                        Some(body) => Change::Put { id, body },
+                    .map(|(id, new)| match new {
+                        Some((Some(body), marks)) => Change::Put { id, body, marks },
+                        Some((None, marks)) => Change::Mark { id, marks },
                         None => Change::Delete { id },
                     })
                     .collect();
                 let base = store.checkpoint(scope).unwrap();
                 let token = format!("t{step}");
-                match (random(10), synced) {
+                match (kind, synced) {
                     (0..=5, true) => {
                         store.apply(&base, Page::Delta(token), &changes).unwrap();
                         edit(&mut shown, &page);
@@ -461,7 +727,7 @@ mod tests {
                 found.sort();
                 let expected: Vec<_> = shown
                     .iter()
-                    .filter(|(_, b)| *b == "w1")
+                    .filter(|(_, (body, _))| body == "w1")
                     .map(|(id, _)| id.clone())
                     .collect();
                 assert_eq!(found, expected, "seed {seed} step {step}");
@@ -483,6 +749,9 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
+            for (id, (_, marks)) in &model {
+                assert_eq!(store.marks(scope, id).unwrap().as_ref(), Some(marks));
+            }
             assert_eq!(
                 (visible(&store, scope), rows),
                 (model.clone(), model.len() as i64)
@@ -496,6 +765,74 @@ mod tests {
             "published {published}, abandoned {abandoned}, deltas {deltas}, cleaned while scanning {overlapping}"
         );
         assert!(published > 100 && abandoned > 50 && deltas > 300 && overlapping > 100);
+        assert!(marked > 300, "{marked}");
+        // Each message has its text and no text outlives its message.
+        let count = |table: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table}");
+            store.db.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("message"), count("message_text"));
+    }
+
+    #[test]
+    fn a_mark_writes_neither_the_text_nor_its_index() {
+        let (_tmp, mut store) = open();
+        let scope = Scope { account: 1, id: 1 };
+        let base = store.checkpoint(scope).unwrap();
+        let (body, unread) = ("canary ".repeat(1000), marks(&[], &["inbox"]));
+        let put = Change::Put {
+            id: "1",
+            body: &body,
+            marks: &unread,
+        };
+        let base = store
+            .apply(&base, Page::Complete("s1".into()), &[put])
+            .unwrap();
+        // Any write to the text, and with it the index, now fails.
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER t1 BEFORE UPDATE ON message_text BEGIN SELECT raise(ABORT,''); END;
+                CREATE TEMP TRIGGER t2 BEFORE DELETE ON message_text BEGIN SELECT raise(ABORT,''); END;
+                CREATE TEMP TRIGGER t3 BEFORE INSERT ON message_text BEGIN SELECT raise(ABORT,''); END;",
+            )
+            .unwrap();
+        let seen = marks(&["$seen"], &["archive", "inbox"]);
+        let mark = |id| Change::Mark { id, marks: &seen };
+        let base = store
+            .apply(&base, Page::Delta("s2".into()), &[mark("1")])
+            .unwrap();
+        assert_eq!(store.marks(scope, "1").unwrap(), Some(seen.clone()));
+        assert_eq!(store.search(scope, "canary").unwrap(), ["1"]);
+
+        // Nothing of a refused page stays: an unknown message, a name with a space.
+        let spaced = marks(&["two words"], &[]);
+        let bad = Change::Mark {
+            id: "1",
+            marks: &spaced,
+        };
+        for (change, error) in [(mark("2"), Error::Conflict), (bad, Error::InvalidInput)] {
+            let page = [
+                Change::Mark {
+                    id: "1",
+                    marks: &unread,
+                },
+                change,
+            ];
+            let refused = store.apply(&base, Page::Delta("s3".into()), &page);
+            assert_eq!(refused.err(), Some(error));
+            assert_eq!(store.marks(scope, "1").unwrap(), Some(seen.clone()));
+        }
+        // A scan must bring the text.
+        let base = store.apply(&base, Page::Reset, &[]).unwrap();
+        let scan = store.apply(&base, Page::Complete("s3".into()), &[mark("1")]);
+        assert_eq!(scan.err(), Some(Error::InvalidInput));
+        // A message the scan did not find is gone, though its row still waits for cleanup.
+        let base = store
+            .apply(&base, Page::Complete("s3".into()), &[])
+            .unwrap();
+        let gone = store.apply(&base, Page::Delta("s4".into()), &[mark("1")]);
+        assert_eq!(gone.err(), Some(Error::Conflict));
     }
 
     /// T16 left open whether the lock interrupt stops an FTS5 merge. `optimize` is one large
@@ -510,10 +847,15 @@ mod tests {
                 (i.to_string(), words.collect::<String>())
             })
             .collect();
+        let none = Marks::default();
         for (n, page) in items.chunks(125).enumerate() {
             let changes: Vec<_> = page
                 .iter()
-                .map(|(id, body)| Change::Put { id, body })
+                .map(|(id, body)| Change::Put {
+                    id,
+                    body,
+                    marks: &none,
+                })
                 .collect();
             let base = store.checkpoint(scope).unwrap();
             store

@@ -2,33 +2,45 @@ BEGIN IMMEDIATE;
 PRAGMA application_id=0x41455448;
 -- Readers see a message in generation `visible` when born <= visible <= seen.
 -- `generation` is the scan being staged. Only Reset raises it, so abandoned scans are never reused.
+-- `remote` names the folder on the server. Only synthetic scopes have none.
 CREATE TABLE scope (
     account BLOB NOT NULL, id BLOB NOT NULL,
     revision BLOB NOT NULL, cursor TEXT, resume TEXT,
     visible INTEGER NOT NULL, generation INTEGER NOT NULL CHECK(generation >= visible),
-    PRIMARY KEY(account,id)
+    remote TEXT,
+    PRIMARY KEY(account,id), UNIQUE(account,remote)
 ) STRICT;
 CREATE TABLE message (
     local_id INTEGER PRIMARY KEY,
     account BLOB NOT NULL, scope BLOB NOT NULL,
-    remote_id TEXT NOT NULL, body TEXT NOT NULL,
+    remote_id TEXT NOT NULL,
+    flags TEXT NOT NULL, mailboxes TEXT NOT NULL, -- sorted, separated by spaces
     born INTEGER NOT NULL, seen INTEGER NOT NULL,
     UNIQUE(account,scope,remote_id,born),
     FOREIGN KEY(account,scope) REFERENCES scope(account,id)
 ) STRICT;
 -- Rows with seen < visible are dead: no reader can see them again.
 CREATE INDEX dead ON message(account,scope,seen);
-CREATE VIRTUAL TABLE search USING fts5(body,content=message,content_rowid=rowid);
-CREATE TRIGGER add_message AFTER INSERT ON message BEGIN
-    INSERT INTO search(rowid,body) VALUES(new.rowid,new.body);
+-- Apart from `message`, so that a flag change rewrites neither the text nor its index.
+CREATE TABLE message_text (
+    message INTEGER PRIMARY KEY REFERENCES message(local_id) ON DELETE CASCADE,
+    body TEXT NOT NULL
+) STRICT;
+CREATE VIRTUAL TABLE search USING fts5(body,content=message_text,content_rowid=message);
+CREATE TRIGGER add_text AFTER INSERT ON message_text BEGIN
+    INSERT INTO search(rowid,body) VALUES(new.message,new.body);
 END;
-CREATE TRIGGER remove_message AFTER DELETE ON message BEGIN
-    INSERT INTO search(search,rowid,body) VALUES('delete',old.rowid,old.body);
+CREATE TRIGGER remove_text AFTER DELETE ON message_text BEGIN
+    INSERT INTO search(search,rowid,body) VALUES('delete',old.message,old.body);
 END;
+-- `generation` is the scope's when the intent was queued. `reads` and `wait` (milliseconds)
+-- are the progress of checking an uncertain one.
 CREATE TABLE intent (
     seq INTEGER PRIMARY KEY, account BLOB NOT NULL, scope BLOB NOT NULL,
     id BLOB NOT NULL, payload BLOB NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','uncertain','blocked','done')),
+    generation INTEGER NOT NULL,
+    reads INTEGER NOT NULL DEFAULT 0, wait INTEGER NOT NULL DEFAULT 0,
     UNIQUE(account,id)
 ) STRICT;
 CREATE INDEX intent_work ON intent(account,scope,state,seq);
@@ -65,5 +77,8 @@ CREATE TABLE account (
     user TEXT NOT NULL, password TEXT NOT NULL
 ) STRICT;
 INSERT INTO sqlite_sequence VALUES('account',2);
-PRAGMA user_version=4;
+-- What was left of a server's pause when it was saved, in milliseconds. NULL if the server's
+-- delay could not be read.
+CREATE TABLE pause (account BLOB PRIMARY KEY, wait INTEGER) STRICT;
+PRAGMA user_version=5;
 COMMIT;
