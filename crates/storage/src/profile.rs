@@ -3,6 +3,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Once;
 use zeroize::Zeroizing;
 
 /// Possession grants full access. Never print, log or store beside the profile.
@@ -26,6 +27,10 @@ impl RecoveryKey {
 }
 
 fn preflight() -> Result<()> {
+    // SQLite counts as initialized before SQLCipher's own setup has finished, so a second
+    // thread could open its first database without a cipher and fail. One open must finish.
+    static FIRST: Once = Once::new();
+    FIRST.call_once(|| drop(Connection::open_in_memory()));
     let version: Option<String> = Connection::open_in_memory()?
         .query_row("PRAGMA cipher_version", [], |row| row.get(0))
         .optional()?;
