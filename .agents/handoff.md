@@ -4,11 +4,11 @@
 
 All steps of the [connection design](design/connections.md#order-of-work), the [IMAP comparison](design/uid-comparison.md#order-of-work) and [rejected IMAP answers](design/rejected-answers.md) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) and [D38](research/protocol-trials.md#d38--the-subject-header-against-dovecot) checked them on local Dovecot. Nothing is claimed.
 
-**Pushed:** everything up to 3ffce8d. Later commits are local. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to 9695563. Later commits are local. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
-**Next, before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)): recovery and session locking for backlog I. The [proposal](design/migration-copy.md) for `profile.v6.db` waits for the user's approval of its three decisions. No code before that. It does not block real accounts, only the next schema change.
+**Next, before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)): recovery and session locking for backlog I. The next migration has to treat its copy like [this one](design/migration-copy.md).
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 
@@ -43,7 +43,7 @@ Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-p
 
 Open:
 - OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
-- Before real accounts (backlog I): a profile that is not synthetic and shows its recovery code, a rule for the copy that a migration keeps, and the D-Bus lock triggers.
+- Before real accounts (backlog I): a profile that is not synthetic and shows its recovery code, and the D-Bus lock triggers.
 - Nothing checks a login when an account is added. A wrong password shows only when mail is due.
 
 ## Protocol research • 2026-12-22
@@ -118,5 +118,5 @@ The UI comparison (backlog G) depends on none of these. What is pushed is listed
 [ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). All steps of its [order of work](design/connections.md#order-of-work) are done ([T31 to T35](logs/index.md)). For what comes next, see the [start](#start-here).
 
 Good to know:
-- The migration leaves `profile.v6.db` beside the profile, with old passwords in it. [Going back](design/encrypted-storage.md#migration-from-v6) can send mail twice.
+- The migration leaves `profile.v6.db` beside the profile, with old passwords in it, for [7 days](design/migration-copy.md). [Going back](design/encrypted-storage.md#migration-from-v6) sends nothing by itself.
 - [migrate-v7.sql](../crates/storage/src/migrate-v7.sql) must end with the same tables as schema.sql. A test compares them, using the old schema in `crates/storage/tests/schema-v6.sql`.

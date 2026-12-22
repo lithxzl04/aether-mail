@@ -25,6 +25,7 @@ fn open(profile: &Path, pass: &str) -> io::Result<Store> {
 fn failed(error: Error) -> io::Error {
     io::Error::other(match error {
         Error::InvalidInput => "invalid address, host, port, user or password",
+        Error::Io(_) => "account not changed, the old profile.v6.db could not be deleted",
         _ => "account not changed, storage failed",
     })
 }

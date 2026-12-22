@@ -1,5 +1,5 @@
 //! Mail accounts, their servers and secrets, inside the encrypted profile (ADR-0008, ADR-0011).
-use crate::{Error, Result, Store, outbox::valid_address, sync::millis};
+use crate::{Error, Result, Store, outbox::valid_address, profile::delete_copy, sync::millis};
 use rusqlite::{OptionalExtension, params};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -146,15 +146,20 @@ impl Store {
     }
 
     /// Replaces a password with a password, or a token with a token. False if the address has
-    /// no account.
+    /// no account. A migration's copy still has the old one, so it goes too, or nothing changes.
     pub fn set_secret(&mut self, address: &str, secret: &str) -> Result<bool> {
         if !valid_login(secret) {
             return Err(Error::InvalidInput);
         }
-        let changed = self.db.execute(
+        let tx = self.db.transaction()?;
+        let changed = tx.execute(
             "UPDATE account SET secret=? WHERE address=?",
             [secret, address],
         )?;
+        if changed > 0 {
+            delete_copy(&self.dir)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -193,7 +198,7 @@ impl Store {
 
     /// Deletes the account, its secret, its synced mail with any change not yet sent, and the
     /// record of what it sent. Conflict while a message still has a recipient without a final
-    /// state. False if there is no such account.
+    /// state. False if there is no such account. A migration's copy goes too, or nothing changes.
     // shortcut: one transaction, 32 s for 10,000 messages of 8 KiB (T31). Delete in turns, like
     // the cleanup, if that gets in the way.
     pub fn remove_account(&mut self, address: &str) -> Result<bool> {
@@ -228,6 +233,7 @@ impl Store {
             tx.execute(&format!("DELETE FROM {table} WHERE account=?"), [key])?;
         }
         tx.execute("DELETE FROM account WHERE id=?", [id])?;
+        delete_copy(&self.dir)?;
         tx.commit()?;
         Ok(true)
     }

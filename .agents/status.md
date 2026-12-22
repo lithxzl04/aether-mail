@@ -45,3 +45,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 ## Rejected IMAP answers • 2026-12-23
 
 [ADR-0013](decisions/ADR-0013-rejected-answers.md) is complete ([T39](logs/index.md)). The IMAP adapter asks for the subject header instead of ENVELOPE. A message that the parser rejects no longer stops its folder and is stored with a placeholder if its subject cannot be read. [Local Dovecot](research/protocol-trials.md#d38--the-subject-header-against-dovecot) passed with neither extension, with CONDSTORE and with QRESYNC. No hosted account was used. Next is what is left before a real account.
+
+## The copy a migration keeps • 2026-12-23
+
+[ADR-0014](decisions/ADR-0014-migration-copy.md) is complete ([T40](logs/index.md)). `profile.v6.db` is deleted at the first unlock after 7 days, or as soon as an account is removed or its password is changed. After going back to it, no mail is sent until the user decides. Next are the recovery code and session locking.

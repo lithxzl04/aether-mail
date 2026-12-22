@@ -4,7 +4,12 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Once;
+use std::time::Duration;
 use zeroize::Zeroizing;
+
+/// The old profile that a migration keeps. It holds old passwords and mail.
+const COPY: &str = "profile.v6.db";
+const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Possession grants full access. Never print, log or store beside the profile.
 pub struct RecoveryKey(Zeroizing<String>);
@@ -90,10 +95,17 @@ fn version(db: &Connection) -> Result<i64> {
     Ok(if id == 0x41455448 { version } else { 0 })
 }
 
-/// Turns a v6 profile into v7. First keeps a checked copy as `profile.v6.db`, which opens with the
-/// same passphrase and recovery code. After any failure the profile is still v6.
-// shortcut: nothing deletes that copy, and it holds old passwords and mail. Decide when it may
-// go before real accounts (backlog I).
+/// Deletes the copy that a migration kept. Fine if there is none.
+pub(crate) fn delete_copy(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join(COPY)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        deleted => deleted?,
+    }
+    Ok(File::open(dir)?.sync_all()?)
+}
+
+/// Turns a v6 profile into v7. First keeps a checked copy, which opens with the same passphrase
+/// and recovery code. After any failure the profile is still v6.
 fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
     // Leaves no write-ahead log, so that the file alone is the whole profile.
     let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
@@ -106,13 +118,20 @@ fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
     let staging = dir.join("profile.v6.new");
     fs::copy(&file, &staging)?;
     let copy = connect(&staging, key, false)?;
+    // After a crash, a journal file would be applied to the next copy.
+    copy.pragma_update(None, "journal_mode", "MEMORY")?;
+    // It may be sent before someone goes back to the copy, and must not be sent twice.
+    copy.execute(
+        "UPDATE submission_recipient SET state='unknown' WHERE state IN ('queued','deferred')",
+        [],
+    )?;
     let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if check != "ok" || version(&copy)? != 6 {
         return Err(Error::Unreadable);
     }
     drop(copy);
     File::open(&staging)?.sync_all()?;
-    fs::rename(staging, dir.join("profile.v6.db"))?;
+    fs::rename(staging, dir.join(COPY))?;
     File::open(dir)?.sync_all()?;
     let db = connect(&file, key, false)?;
     db.execute_batch(include_str!("migrate-v7.sql"))?;
@@ -138,6 +157,13 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     }
     // A crash or lock can leave an outgoing attempt half done. Settle it before anyone reads.
     crate::outbox::recover(&db)?;
+    let copy = dir.join(COPY).symlink_metadata();
+    let made = copy.and_then(|meta| meta.modified());
+    // A time in the future must not keep it forever.
+    if made.is_ok_and(|made| !made.elapsed().is_ok_and(|age| age < KEEP_COPY)) {
+        // No reason to refuse the profile. The next unlock tries again.
+        let _ = delete_copy(dir);
+    }
     Ok(db)
 }
 
@@ -194,7 +220,11 @@ impl Store {
         let guard = lock(dir)?;
         let key = read_key(&dir.join("key.db"), &pass)?;
         let db = profile(dir, key.expose(), false)?;
-        Ok(Self { db, _lock: guard })
+        Ok(Self {
+            db,
+            dir: dir.into(),
+            _lock: guard,
+        })
     }
 
     /// Validate an offline code before replacing the passphrase wrapper.
@@ -205,6 +235,10 @@ impl Store {
         let guard = lock(dir)?;
         let db = profile(dir, code, false)?;
         wrap(dir, &pass, code)?;
-        Ok(Self { db, _lock: guard })
+        Ok(Self {
+            db,
+            dir: dir.into(),
+            _lock: guard,
+        })
     }
 }

@@ -9,6 +9,7 @@ mod sync;
 
 use rusqlite::Connection;
 use std::fs::File;
+use std::path::PathBuf;
 
 pub use account::{Account, Server, Servers};
 pub use outbox::{
@@ -20,6 +21,7 @@ pub use sync::{Change, Marks, Operation, OperationState, Page, Refusal};
 
 pub struct Store {
     db: Connection,
+    dir: PathBuf,
     _lock: File,
 }
 

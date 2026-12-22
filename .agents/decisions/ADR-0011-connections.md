@@ -13,7 +13,7 @@
 ## Details settled while building v7
 
 - An access token is only accepted for JMAP. The tokens that IMAP and SMTP take expire, and nothing renews one yet.
-- The migration keeps a checked copy of the old profile as `profile.v6.db`. Nothing deletes it. **It holds the passwords and mail of that time, also after an account is removed.** When it may go has to be decided before real accounts (backlog I).
+- The migration keeps a checked copy of the old profile as `profile.v6.db`. In this version nothing deletes it. **It holds the passwords and mail of that time, also after an account is removed.** When it may go was decided in [ADR-0014](ADR-0014-migration-copy.md).
 - Removing an account also deletes its synced mail, the words of that mail in the search index, and flag changes that were not sent yet. Unfinished outgoing mail still prevents removal.
 
 ## Syncing is off by default

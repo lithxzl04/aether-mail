@@ -47,11 +47,13 @@ Store::recover opens the existing data with the code before writing a new wrappe
 Opening a v6 profile, with the passphrase or the recovery code, turns it into v7 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)):
 
 1. Move the write-ahead log into `profile.db` and close it.
-2. Copy it, open the copy with the key, and run SQLite's integrity check on every page. Then name it `profile.v6.db`.
+2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, and run SQLite's integrity check on every page. Then name it `profile.v6.db`.
 3. Change `profile.db` in one transaction.
 
 A failure or crash at any point leaves a usable v6 profile, and the next unlock tries again. It needs free space for a second copy.
 
+The copy is [deleted](migration-copy.md) at the first unlock after 7 days, or as soon as an account is removed or its password is changed.
+
 **Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.v6.db` over `profile.db`. The log can remain after a lock, and it belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
 
-Everything since the migration is lost that way, including the record of sent mail. A message that was queued in the copy and sent since would be **sent again**. There is no restore command for this reason.
+Everything since the migration is lost that way, including the record of sent mail. Mail that was waiting shows as `unknown`, because it may have been sent since. Aether does not send it until the user decides. There is no restore command.

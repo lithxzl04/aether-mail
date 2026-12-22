@@ -214,3 +214,17 @@ Two were not noticed at first. The case for a header without its length ended in
 **Dovecot.** [D38](../research/protocol-trials.md#d38--the-subject-header-against-dovecot) passed with neither extension, with CONDSTORE and with QRESYNC. Dovecot sends nothing that the library rejects, so stepping over was tested only with scripts.
 
 Not tested: a hosted provider, a large mailbox and memory use.
+
+T40 • 2026-12-23 • [The copy a migration keeps](../design/migration-copy.md), all of ADR-0014 at base 9695563.
+
+- `nix flake check --cores 2 --no-write-lock-file -L` passed. The configured builder ran 121 tests (8 core, 26 storage, 87 daemon, one storage measurement ignored) and built `503kbxv7l7jlblv5s21fn6q8dk1zid1d-aetherd`. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 121 tests passed. The tests were built once and ran as separate programs in two groups.
+- `cargo audit` found no vulnerabilities in 172 packages, only the known chrono warning. No change to dependencies or schema.
+
+**Trial with the last v6 version** (cff80f6~1), in a scratch copy with a synthetic profile. v6 queued a message, v7 migrated the profile and recorded the message as sent, and the copy was put back as the [steps](../design/encrypted-storage.md#migration-from-v6) say. v6 then showed the message as unknown and had nothing to send, until it was released by hand. With the marking left out, v6 would have sent it again.
+
+**Deliberate faults** in a scratch copy each failed a test, 13 in all: no marking, never deleting the copy, deleting it after half the time, keeping one from the future, refusing the unlock if it cannot be deleted, and for a changed password or a removed account: keeping the copy, deleting it too late, ignoring a failed deletion, and deleting it although nothing changed. The fault for a password that is changed before the copy goes was first written wrongly and failed for another reason. It was corrected and run again.
+
+**While testing:** three trees shared one target folder. All were touched before the first build, so Cargo used the v6 library for the newer tree. Each tree has to be touched right before its own build.
+
+Not tested: a crash while the copy is marked, a full disk, and a file system other than btrfs.

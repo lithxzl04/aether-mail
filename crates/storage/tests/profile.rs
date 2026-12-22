@@ -479,7 +479,9 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
         INSERT INTO submission VALUES(1,x'0000000000000003',x'02020202020202020202020202020202',
             'a@example.test','idle',1);
         INSERT INTO submission_chunk VALUES(1,0,x'0304');
-        INSERT INTO submission_recipient VALUES(1,'to@example.test','deferred',1,99,0,451,NULL);",
+        INSERT INTO submission_recipient VALUES(1,'to@example.test','deferred',1,99,0,451,NULL),
+            (1,'you@example.test','queued',0,99,0,NULL,NULL),
+            (1,'zoe@example.test','accepted',1,99,0,250,NULL);",
     )
     .unwrap();
     let before = dump(&old);
@@ -504,6 +506,17 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
     old.execute_batch("DROP TABLE pause_v6").unwrap();
     assert!(dump(&old) == before);
     drop(old);
+
+    // In the copy, mail that waits is marked, so that nothing is sent twice after going back.
+    let mut marked = before.clone();
+    for row in &mut marked.1 {
+        if row.starts_with("submission_recipient ") {
+            *row = row
+                .replace("deferred", "unknown")
+                .replace("queued", "unknown");
+        }
+    }
+    assert_ne!(marked, before);
 
     // The second round restores the copy that the first one kept.
     let backup = dir.join("profile.v6.db");
@@ -555,16 +568,24 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
                 .filter(|row| !changed.iter().any(|t| row.starts_with(t)));
             kept.cloned().collect()
         };
-        assert_eq!(same(&rows), same(&before.1));
+        let kept = if round == 0 { &before } else { &marked };
+        assert_eq!(same(&rows), same(&kept.1));
         drop(new);
         let copy = open(&backup);
         assert_eq!(version(&copy), 6);
-        assert!(dump(&copy) == before);
+        assert!(dump(&copy) == marked);
         drop(copy);
+        let mut db = Store::unlock(&dir, PASS).unwrap();
+        let attempt = db.claim_submission(3, 1 << 40).unwrap();
+        assert_eq!(attempt.is_some(), round == 0);
+        drop(db);
         fs::copy(&backup, &file).unwrap();
     }
     let mut db = Store::recover(&dir, key.expose(), "another synthetic passphrase").unwrap();
+    assert_eq!(db.remove_account("a@example.test"), Err(Error::Conflict));
+    assert!(backup.exists());
     assert_eq!(db.remove_account("b@example.test"), Ok(true));
+    assert!(!backup.exists());
     let account = Account {
         address: "c@example.test".into(),
         secret: Zeroizing::new("synthetic c".into()),
@@ -577,6 +598,64 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
         }),
     };
     assert_eq!(db.add_account(&account), Ok(6));
+}
+
+#[test]
+fn the_copy_of_a_migration_goes_after_a_week_or_with_an_old_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    let key = Store::create(&dir, PASS).unwrap();
+    let copy = dir.join("profile.v6.db");
+    let hour = Duration::from_secs(60 * 60);
+    let now = SystemTime::now();
+    for (made, stays) in [
+        (now, true),
+        (now - 167 * hour, true),
+        (now - 168 * hour, false),
+        // The clock was wrong when it was made.
+        (now + hour, false),
+    ] {
+        fs::write(&copy, "old").unwrap();
+        let file = fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(made).unwrap();
+        drop(Store::unlock(&dir, PASS).unwrap());
+        assert_eq!(copy.exists(), stays, "{made:?}");
+    }
+
+    let secret = |db: &Store| db.accounts().unwrap()[0].1.secret.to_string();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let account = Account {
+        address: "a@example.test".into(),
+        secret: Zeroizing::new("synthetic a".into()),
+        token: false,
+        servers: Servers::Smtp(Server {
+            host: "localhost".into(),
+            port: 465,
+            starttls: false,
+            user: "a".into(),
+        }),
+    };
+    db.add_account(&account).unwrap();
+    fs::write(&copy, "old").unwrap();
+    assert_eq!(db.set_secret("b@example.test", "synthetic b"), Ok(false));
+    assert_eq!(db.remove_account("b@example.test"), Ok(false));
+    assert!(copy.exists());
+    assert_eq!(db.set_secret("a@example.test", "synthetic b"), Ok(true));
+    assert!(!copy.exists());
+
+    // What cannot be deleted stops the change, but not an unlock.
+    fs::create_dir(&copy).unwrap();
+    let old = now - 200 * hour;
+    fs::File::open(&copy).unwrap().set_modified(old).unwrap();
+    assert!(db.set_secret("a@example.test", "synthetic c").is_err());
+    assert!(db.remove_account("a@example.test").is_err());
+    drop(db);
+    let mut db = Store::recover(&dir, key.expose(), PASS).unwrap();
+    assert_eq!(secret(&db), "synthetic b");
+    fs::remove_dir(&copy).unwrap();
+    fs::write(&copy, "old").unwrap();
+    assert_eq!(db.remove_account("a@example.test"), Ok(true));
+    assert!(!copy.exists());
 }
 
 /// Measurement, not a pass criterion: a pending lock waits for the current transaction.

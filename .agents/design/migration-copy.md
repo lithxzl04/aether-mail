@@ -1,10 +1,10 @@
-# The copy a migration keeps • proposal • 2026-12-23
+# The copy a migration keeps • approved • 2026-12-23
 
-Not approved. It changes the [storage crate](../../crates/storage/src/profile.rs) only. No schema change and no new dependency.
+Approved in [ADR-0014](../decisions/ADR-0014-migration-copy.md) and done ([T40](../logs/index.md)). It changes the [storage crate](../../crates/storage/src/profile.rs) only. No schema change and no new dependency.
 
 ## Problem
 
-[Opening a v6 profile](encrypted-storage.md#migration-from-v6) turns it into v7 and first keeps the old file as `profile.v6.db`. Three things are wrong with that copy:
+This describes the program before the change. [Opening a v6 profile](encrypted-storage.md#migration-from-v6) turns it into v7 and first keeps the old file as `profile.v6.db`. Three things are wrong with that copy:
 
 - **Nothing deletes it.** It holds the mail and passwords of that time.
 - **It breaks a promise.** A removed account or a replaced password is overwritten in `profile.db`, but stays in the copy.
@@ -12,7 +12,7 @@ Not approved. It changes the [storage crate](../../crates/storage/src/profile.rs
 
 **It does not block real accounts.** `init` only makes synthetic profiles, and the first real one will start at v7 or later, without a copy. The rule has to exist before the next schema change after that. The message list will probably need one, for sender and date.
 
-## Proposal
+## Design
 
 The copy is only there in case the new version turns out to be bad. Mail can be fetched again from the server. Mail waiting to be sent, unsent flag changes and accounts cannot. So the copy is useful for a few days and a burden after that.
 
@@ -37,17 +37,13 @@ The next migration uses the same rules for its copy.
 - **Give the copy its own key, and delete the key.** This would also erase what an SSD keeps. The same old pages of the profile stay there anyway, so it helps only together with a new key for the whole profile.
 - **Remove the v6 migration,** because no real v6 profile exists. Less code, but the next migration needs the same steps and tests.
 
-## Checked for this proposal
+## Checked before building
 
 - The time of a copied file is the time of copying, also after renaming it. Tried on btrfs.
 - Only `queued` and `deferred` recipients are ever claimed for sending, in v7 and in the last v6 version. Read in the source.
 
-## Order of work
+## Tests
 
-One step. Tests have to show: a copy younger than 7 days stays and an older one goes, removing an account or changing a password deletes it or changes nothing, and a restored copy sends nothing until the user decides. SQLite's journal for the change in the copy has to stay in memory. After a crash, a journal file would be applied to the next copy.
+The tests show: a copy younger than 7 days stays and an older one goes, removing an account or changing a password deletes it or changes nothing, and a restored copy sends nothing until the user decides. SQLite's journal for the change in the copy stays in memory, because after a crash a journal file would be applied to the next copy. No test covers that.
 
-## Decisions for the user
-
-1. Delete the copy at the first unlock after 7 days.
-2. Delete it at once when an account is removed or its password is changed.
-3. Mark mail that waits in the copy as `unknown`, so that going back never sends by itself.
+The last v6 version was also run on a restored copy. It sent nothing until the message was released by hand. Without the marking it would have sent it a second time.
