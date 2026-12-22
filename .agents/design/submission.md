@@ -1,0 +1,120 @@
+# Outgoing mail (backlog F) • proposal • 2026-12-22
+
+Not approved. This turns the [submission exception](sync-engine.md#submission-exception) into a contract for storage, the daemon and adapters. Evidence: [D13–14](../research/protocol-trials.md#d13--smtp-recipient-accounting-and-lock-timing) (SMTP recipient accounting and loopback trials), [P2 and P4](../research/protocols.md) (RFC 5321 and 8621), the [ADR-0006](../decisions/ADR-0006-lock-follow-ups.md) rule for a submission in flight on lock, and the `submission` relation in the [data model](data-model.md).
+
+## Goal and limits
+
+A persistent outbox (R2) that never loses a send, never sends twice without the user's explicit choice, and records each recipient's outcome. It must survive a crash, a lock and a restart. Backlog F's acceptance: partial recipients and unknown outcomes never duplicate automatically.
+
+Not part of F: composing MIME and managing drafts (backlog J), the outbox UI (J), and copying to Sent on generic IMAP servers (backlog I). The caller hands F a finished message.
+
+## Model
+
+Three new tables in schema v3. Everything lives in the encrypted profile.
+
+|Table|Holds|
+|---|---|
+|submission|account, a 16-byte ID chosen by the caller (deduplicates a double-clicked Send), envelope sender, frozen message in 1 MiB encrypted chunk rows, size, creation time|
+|submission_recipient|submission, envelope address, state, attempt count, next due time, last SMTP code and enhanced status code|
+|submission_attempt|submission, attempt number, phase (`prepared`, `sending`, `done`)|
+
+- **Frozen message.** The caller builds the MIME once, including Message-ID and Date and excluding any Bcc header, and the store keeps those exact bytes. A retry or a resend after an unknown outcome sends the same bytes. The size is checked against the server's SIZE limit before DATA, with a hard cap to be decided (see the end).
+- **Recipient states.** `queued`, `accepted`, `refused` (permanent), `deferred` (retry later), `unknown` and `canceled`. Only `queued` and `deferred` recipients that are due are ever sent automatically.
+- **Reply text is not stored.** SMTP reply text can echo addresses. Only the numeric code and the enhanced status code are kept.
+- **Independent from the intent queue.** Flag and move intents are FIFO per scope, and an uncertain head blocks the rest. Submissions do not block each other: one unknown send must not hold back an unrelated message. Within an account, one attempt runs at a time.
+
+## SMTP lifecycle
+
+Nothing goes on the wire before the state it would change is durable.
+
+|Step|Durable before the next step|
+|---|---|
+|1. Send (UI command)|submission and recipients `queued`, before the UI is told the message is queued|
+|2. Claim|new attempt in phase `prepared` for the due recipients|
+|3. Connect, EHLO, AUTH, MAIL FROM, RCPT for each, DATA|nothing, because no content has been sent|
+|4. Reply 354 to DATA|**writer acknowledgement:** attempt becomes `sending` and records the recipients that got 250 to RCPT. A 5xx to RCPT becomes `refused` and a 4xx becomes `deferred` with a due time. The network task waits for this commit before sending content (D13)|
+|5. Content and terminator|nothing new, because the attempt is already `sending`|
+|6. Final reply|recipients become `accepted` (250), `deferred` (4xx) or `refused` (5xx), and the attempt becomes `done`|
+
+If no recipient got 250, the client sends QUIT without DATA and the attempt is `done`. After a crash or lock, recovery runs once at unlock:
+
+|Attempt phase at recovery|Its recipients become|Why|
+|---|---|---|
+|`prepared`|`queued`|no content was sent (D14: a disconnect before 354 is retryable)|
+|`sending`|`unknown`|content may have been accepted (D14: a lost final reply, or a crash after 250 before the commit)|
+
+`sending` deliberately includes attempts where the connection dropped between the acknowledgement and the first byte. Treating those as unknown costs the user a question. Treating them as unsent would risk a duplicate.
+
+## JMAP lifecycle
+
+1. **`prepared`:** upload the frozen bytes and create the Email in Drafts with `$draft`. A lost reply here cannot send anything. Before creating it again, look for an existing copy by its Message-ID header.
+2. **`sending`:** recorded for all recipients before the EmailSubmission/set request leaves, because one request hides the SMTP phases. Use `onSuccessUpdateEmail` to move the Email to Sent and remove `$draft`.
+3. **Reply:**
+   - `created` → `accepted`
+   - `notCreated` → `deferred` for rateLimit; `refused` for tooLarge, forbiddenFrom, forbiddenMailFrom, forbiddenToSend, invalidRecipients or noRecipients
+   - no reply → `unknown`
+4. **Evidence after `unknown`:** EmailSubmission/query filtered by the Email ID. If a submission is found, the outcome is `accepted`. If none is found, it stays `unknown`, because servers may delete old submission records. JMAP is the one transport where an unknown can become known without the user.
+
+## Unknown outcomes
+
+Never resolved automatically, except by JMAP evidence that is positive and specific. The outbox says which recipients may have received the message. The user can:
+- **mark as sent**
+- **cancel**
+- **send again** to those recipients, after a warning that some may get it twice. The resend uses the same frozen bytes and Message-ID, so receiving systems that deduplicate by Message-ID can suppress the copy. That deduplication is reported for some providers but not verified here.
+
+A Sent copy that the server filed itself is evidence that it accepted the message, on providers that do this (to be checked per provider). It is shown to the user, but the decision stays theirs.
+
+## Retries
+
+- Only `deferred` recipients are retried, each with a persisted due time using capped full jitter and the provider's delay floor ([sync-engine §6](sync-engine.md)).
+- The bound is per recipient: proposed 8 attempts over about 24 hours, then "still not delivered, your decision".
+- An authentication failure pauses the whole account and asks for reauthorization, so failures don't pile up.
+- A 5xx is never retried automatically.
+
+## Lock and shutdown
+
+This is the ADR-0006 rule made concrete. It changes the ADR-0005 lock order only while an attempt is inside the commit window.
+1. Lock first stops new attempts and makes the writer refuse new acknowledgements. A `prepared` attempt is cancelled at once, and its recipients stay `queued` with no content sent.
+2. An attempt in `sending` gets the grace period (1–2 s to start with) for its final reply and that reply's commit. The store stays open meanwhile.
+3. Then lock continues as today: set `lock_requested`, interrupt the writer, close the store, cancel the network. An attempt still waiting recovers as `unknown`.
+
+**Writer priority.** The event queue is FIFO. A final reply queued behind 8 sync pages, each of which can take over a second, would miss the grace period. Submission events therefore go through their own channel, and the writer drains that channel first.
+
+## Security and privacy
+
+- Addresses and message bytes exist only in the encrypted profile. Status and diagnostics show counts and states, never addresses, subjects or reply text.
+- Bcc recipients exist only in the envelope.
+- **TLS:** implicit TLS on port 465 is preferred, as RFC 8314 recommends. STARTTLS on port 587 is used only when the server offers it, and is required: never fall back to plaintext. STARTTLS has had reply-injection bugs. Lettre's [RUSTSEC-2026-0560](../research/rust-ecosystem.md) is fixed in 0.11.24, and 0.11.26 is pinned.
+- **TLS stack:** use rustls, which jmap-client already brings into the trial lockfile with aws-lc-rs, so there is one TLS stack for JMAP and SMTP. That is a dependency decision for step 3 below.
+- **Authentication:** XOAUTH2 or OAUTHBEARER for Gmail and Microsoft. PLAIN over TLS for app passwords (iCloud, Fastmail SMTP). Credentials come from secure storage ([authentication](authentication.md)) and never reach logs or replies.
+
+## Retention
+
+- Once every recipient is final (`accepted`, `refused` or `canceled`), delete the message chunks. On generic IMAP that waits until the Sent copy is handled. The submission row stays without content, for deduplication.
+- An account cannot be purged while any of its submissions is unfinished ([security](security.md)).
+
+## Implementation steps
+
+Each step needs approval of this proposal. Step 3 also needs a dependency approval.
+1. **Storage:** schema v3, the outbox API (queue, claim, acknowledge, finish, resolve, list) and recovery at unlock. A model test crashes at every boundary and checks that no recipient ever goes from `sending` back to `queued`.
+2. **Daemon:** a submission task against the D14 loopback SMTP script, without TLS. Lock grace, the priority channel and process-exit crash tests.
+3. **Transport:** lettre in the workspace with TLS, AUTH, SIZE and the 465/587 policy.
+4. **JMAP submission:** after the backlog C adapter contract.
+
+## Acceptance tests
+
+- A crash before the acknowledgement, after it but before content, after the terminator, and after 250 but before the commit each recover to the state in the tables above.
+- A lock in each phase, with the grace period both met and missed.
+- Mixed 250, 450 and 550 RCPT replies and final 451 or 554 replies. Only deferred recipients are retried, the retry bound holds, and due times survive a restart.
+- Sending the same ID twice queues one submission. The same ID with different content is rejected.
+- No address or message byte appears on disk in plaintext (as in the existing canary test), or in status or diagnostics.
+- JMAP: a lost EmailSubmission reply, followed by a query that finds the submission and one that does not.
+
+## Decisions needed
+
+1. Approve this model and lifecycle.
+2. Schema v3: extend the synthetic-profile exception to refuse v2 profiles instead of migrating them. Only disposable profiles exist.
+3. Retry bound for deferred recipients: 8 attempts over about 24 hours is proposed.
+4. Hard size cap for a frozen message: 50 MiB is proposed, lower if the server's SIZE says so.
+5. Undo send: optionally hold a queued message for a few seconds before claiming it. Proposed as off in F, with the delay left to the UI work in J.
+6. Whether a resend after an unknown outcome reuses the same Message-ID (recommended).

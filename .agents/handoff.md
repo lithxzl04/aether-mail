@@ -19,7 +19,7 @@ Decided in ADR-0006:
 - D-Bus triggers are deferred until before backlog I
 - verified commits are pre-authorized, with the repo-local noreply identity
 
-Still open: final page caps and lock deadline (they need measurement), a task-claim convention for parallel agents (draft pending user review), backlog F and G. All storage and daemon work through T15 is committed.
+Still open: final page caps and lock deadline (they need measurement), backlog G, and six decisions in the [outgoing mail proposal](design/submission.md) for backlog F. Parallel agents follow the claim rule in [workflow](workflow.md). Storage and daemon work through T18 is committed and pushed.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
 

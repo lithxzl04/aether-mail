@@ -9,7 +9,7 @@ All application work requires explicit implementation approval. IDs refer to pre
 |C protocol evaluation|B|[Synthetic replay fixtures](testing/sync-scenarios.md) complete. [Candidate probes](research/protocol-trials.md) cover selected APIs. Full adapter contracts and adoption remain open.|
 |D storage|B, [ADR-0003](decisions/ADR-0003-storage.md)|Schema v1, encrypted recovery, crash tests and scoped search implemented. Older schemas unsupported. Future migrations need explicit tests.|
 |E service|C,D, [ADR-0004](decisions/ADR-0004-synthetic-daemon.md)|Synthetic daemon and lock controls implemented. Real adapters, GUI and session lifecycle remain open. [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) lock path and cancellation implemented. [W9](findings/daemon-review.md) inventory replacement fixed in schema v2 ([T17](logs/index.md)).|
-|F submission|D, SMTP review|partial recipients and unknown outcome never duplicate automatically|
+|F submission|D, SMTP review|partial recipients and unknown outcome never duplicate automatically. [Proposal](design/submission.md) awaits approval.|
 |G UI comparison|B|equivalent keyboard, accessibility and hardware measurements|
 |H provider onboarding|A, registration owner|document consent and release eligibility per account|
 |I live adapters|E,F,H, synthetic contracts|opt-in test accounts pass matrix|
