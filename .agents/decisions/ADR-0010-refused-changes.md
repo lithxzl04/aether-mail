@@ -1,6 +1,6 @@
 # ADR-0010 • Refused changes and schema v6
 
-2026-12-22. Accepted. After schema v5 the user was asked whether to continue with the daemon step of [ADR-0009](ADR-0009-adapter-contract.md), including a "refused" state and schema v6, and whether to push. The answer was "push it first", which was taken as approval of both, in that order.
+2026-12-22. Accepted. After schema v5 the user was asked whether to continue with the daemon step of [ADR-0009](ADR-0009-adapter-contract.md), including a "refused" state and schema v6, and whether to push. The answer was "push it first", which was taken as approval of both, in that order. The user confirmed the daemon step and schema v6 explicitly after they were committed (4a7db49).
 
 ## Decision
 
