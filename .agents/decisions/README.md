@@ -13,3 +13,5 @@
 [ADR-0006](ADR-0006-lock-follow-ups.md) disables core dumps, sets the submission-on-lock rule, defers D-Bus triggers, sets W9 conditions and pre-authorizes verified commits.
 
 [ADR-0007](ADR-0007-outgoing-mail.md) approves the outgoing mail queue: a per-recipient ledger, no automatic resend of unknown outcomes, schema v3, 8 attempts and a 50 MiB cap.
+
+[ADR-0008](ADR-0008-account-passwords.md) keeps account passwords in the encrypted profile instead of the desktop keyring, and adds schema v4.

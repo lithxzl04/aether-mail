@@ -25,9 +25,18 @@ Still open: final page caps and lock deadline (they need measurement) and backlo
 
 ## Outgoing mail • 2026-12-22
 
-[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Step 2 is done ([T21](logs/index.md), [design](design/submission.md#step-2-implemented--t21--2026-12-22)): a daemon task per account, a priority channel, a 2 s lock grace and process-exit crash tests, all against a loopback SMTP script. Step 3 is done ([T23](logs/index.md), [design](design/submission.md#step-3-implemented--t23--2026-12-22)): SMTP over TLS with lettre, whose approval and choices are in ADR-0007. The daemon binary has no accounts, so it sends nothing. Step 4 (JMAP submission) waits for the backlog C adapter contract. Real servers need backlog H (accounts and credentials) first. Parallel agents follow the claim rule in [workflow](workflow.md). Work through T18 is pushed. T19 to T23 are committed locally. The user declined a push on 2026-12-22, so ask before pushing.
+[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Step 2 is done ([T21](logs/index.md), [design](design/submission.md#step-2-implemented--t21--2026-12-22)): a daemon task per account, a priority channel, a 2 s lock grace and process-exit crash tests, all against a loopback SMTP script. Step 3 is done ([T23](logs/index.md), [design](design/submission.md#step-3-implemented--t23--2026-12-22)): SMTP over TLS with lettre, whose approval and choices are in ADR-0007. Step 4 (JMAP submission) waits for the backlog C adapter contract. Parallel agents follow the claim rule in [workflow](workflow.md). Work through T18 is pushed. T19 to T24 are committed locally. The user declined a push on 2026-12-22, so ask before pushing.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
+
+## Accounts • 2026-12-22
+
+Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-passwords.md), [T24](logs/index.md)). Passwords are in the encrypted profile, schema v4, and `aetherd account` edits them while Aether is locked ([commands](design/ipc.md)). At unlock the daemon builds one SMTP transport per account, and connects only when that account has queued mail. No command queues mail yet, so it still sends nothing.
+
+Open:
+- OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
+- Before real accounts (backlog I): a profile that is not synthetic and shows its recovery code, a tested migration for the next schema, and the D-Bus lock triggers.
+- Nothing checks a login when an account is added. A wrong password shows only when mail is due.
 
 ## Protocol research • 2026-12-22
 

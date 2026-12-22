@@ -1,8 +1,9 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
-    Change, Error, Operation, OperationState, Outgoing, Page, RecipientState, Reply, Store,
+    Account, Change, Error, Operation, OperationState, Outgoing, Page, RecipientState, Reply, Store,
 };
 use std::fs;
+use zeroize::Zeroizing;
 
 const PASS: &str = "synthetic profile passphrase";
 const A: Scope = Scope {
@@ -199,6 +200,15 @@ fn outbox_survives_restart_without_plaintext() {
         message: b"Subject: aethersubjectcanary\r\n\r\naetherbodycanary\r\n",
     };
     db.queue(1, &out, 0).unwrap();
+    let account = Account {
+        address: "aetheraddresscanary@example.test".into(),
+        host: "aetherhostcanary.example.test".into(),
+        port: 465,
+        starttls: false,
+        user: "aetherusercanary".into(),
+        password: Zeroizing::new("aetherpasswordcanary".into()),
+    };
+    db.add_account(&account).unwrap();
     let attempt = db.claim_submission(1, 0).unwrap().unwrap();
     let ok = Reply {
         code: 250,
@@ -214,6 +224,10 @@ fn outbox_survives_restart_without_plaintext() {
             "aethersendercanary",
             "aethersubjectcanary",
             "aetherbodycanary",
+            "aetheraddresscanary",
+            "aetherhostcanary",
+            "aetherusercanary",
+            "aetherpasswordcanary",
         ] {
             assert!(!data.windows(needle.len()).any(|s| s == needle.as_bytes()));
         }
@@ -238,9 +252,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
         Err(Error::UnsafeProfile)
     ));
 
-    // v1 and v2 profiles are refused, not migrated (ADR-0006, ADR-0007). Future versions too.
+    // v1 to v3 profiles are refused, not migrated (ADR-0006 to ADR-0008). Future versions too.
     let file = path.join("profile.db");
-    for version in [1, 2, 4] {
+    for version in [1, 2, 3, 5] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();

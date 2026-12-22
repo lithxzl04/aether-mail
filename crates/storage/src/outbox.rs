@@ -80,7 +80,7 @@ pub struct Submission {
 
 /// One claimed attempt. Report it with `begin_content` and then `end_attempt`.
 pub struct Attempt {
-    account: u64,
+    pub account: u64,
     seq: i64,
     number: i64,
     pub sender: String,
@@ -91,7 +91,7 @@ pub struct Attempt {
     pub tries: u32,
 }
 
-fn valid_address(address: &str) -> bool {
+pub(crate) fn valid_address(address: &str) -> bool {
     // Control characters could inject SMTP commands. Angle brackets would break the path.
     !address.is_empty()
         && address.len() <= 320

@@ -1,7 +1,7 @@
 //! SMTP submission over TLS (ADR-0007 step 3). Drives lettre's connection one command at a
 //! time, because its `send` hides which recipients were accepted (D13).
 use crate::outbox::{Opened, Replies, Transport};
-use aether_storage::{Attempt, Reply};
+use aether_storage::{Account, Attempt, Reply};
 use lettre::{
     Address,
     transport::smtp::{
@@ -44,7 +44,9 @@ pub enum Security {
 pub enum Secret {
     /// Sent with AUTH PLAIN.
     Password(Zeroizing<String>),
-    /// An OAuth 2.0 access token, sent with XOAUTH2.
+    /// An OAuth 2.0 access token, sent with XOAUTH2. No account can store one yet, because the
+    /// owner of the OAuth registration is undecided (ADR-0008).
+    #[cfg_attr(not(test), expect(dead_code))]
     Token(Zeroizing<String>),
 }
 
@@ -55,6 +57,23 @@ pub struct Smtp {
     user: String,
     secret: Secret,
     tls: TlsParameters,
+}
+
+/// A transport for every stored account. Blocks on files, and opens no connection.
+pub fn connect(accounts: Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, Smtp)>> {
+    let transport = |(id, account): (u64, Account)| {
+        let security = match account.starttls {
+            true => Security::StartTls,
+            false => Security::Implicit,
+        };
+        let secret = Secret::Password(account.password);
+        let smtp = Smtp::new(account.host, account.port, security, account.user, secret);
+        // Only a TLS library without any protocol version fails here. A missing certificate
+        // store does not. It makes every connection fail.
+        let failed = aether_storage::Error::Io(std::io::ErrorKind::Other);
+        Ok((id, smtp.map_err(|_| failed)?))
+    };
+    accounts.into_iter().map(transport).collect()
 }
 
 impl Smtp {
@@ -777,7 +796,8 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
         transports.push((100, untrusting.unwrap()));
         drop(store);
 
-        let session = Session::unlock(dir.clone(), pass(), synthetic(), transports).unwrap();
+        let session =
+            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
         thread::sleep(Duration::from_secs(2));
         assert!(!session.status().get().contains("outbox"));
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
@@ -839,9 +859,11 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
             servers.push(server);
         }
         drop(store);
-        let session = Session::unlock(dir.clone(), pass(), synthetic(), transports).unwrap();
+        let session =
+            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
         thread::sleep(Duration::from_millis(1500));
-        assert!(session.status().get().ends_with("outbox=login-refused"));
+        let problems = "outbox=1:login-refused,2:login-refused,3:login-refused";
+        assert!(session.status().get().ends_with(problems));
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
         let store = Store::unlock(&dir, PASS).unwrap();
         for (account, server) in (1..).zip(servers) {
@@ -852,6 +874,32 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
             let log = server.join().unwrap();
             assert!(!log.iter().any(|line| line.starts_with("MAIL")), "{log:?}");
         }
+    }
+
+    #[test]
+    fn stored_accounts_become_transports() {
+        let account = |starttls| Account {
+            address: "me@example.test".into(),
+            host: "smtp.example.test".into(),
+            port: 2525,
+            starttls,
+            user: "me".into(),
+            password: Zeroizing::new("synthetic password".into()),
+        };
+        let transports = connect(vec![(3, account(false)), (4, account(true))]).unwrap();
+        let expected = [(3, Security::Implicit), (4, Security::StartTls)];
+        for ((id, smtp), (account, security)) in transports.iter().zip(expected) {
+            assert!(*id == account && smtp.security == security);
+            assert_eq!(
+                (&*smtp.host, smtp.port, &*smtp.user),
+                ("smtp.example.test", 2525, "me")
+            );
+            let Secret::Password(password) = &smtp.secret else {
+                panic!("not a password");
+            };
+            assert_eq!(password.as_str(), "synthetic password");
+        }
+        assert_eq!(transports.len(), 2);
     }
 
     /// The real limits are minutes, so this calls `deliver` with short ones.

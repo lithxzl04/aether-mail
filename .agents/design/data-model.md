@@ -4,7 +4,7 @@
 
 |Relation|Identity and constraints|
 |---|---|
-|account|id, provider, secret reference, status, generation|
+|account|id, provider, secret, status, generation (implemented: id, address, SMTP server and password, [ADR-0008](../decisions/ADR-0008-account-passwords.md))|
 |scope|scope_id, kind, remote folder or query definition, epoch, committed cursor, pending page, scan generation|
 |message|local_id, provider ID when stable, envelope, date, raw blob reference, body availability, remote version|
 |membership|scope_id, epoch, remote key unique, local_id, flags, modseq, last seen scan. IMAP key is UID. Labels allow many memberships|

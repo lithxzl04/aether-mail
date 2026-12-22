@@ -157,14 +157,14 @@ Limits:
 
 - **TLS:** implicit TLS or STARTTLS, chosen per account. Without STARTTLS on offer, or with a certificate that is untrusted or for another name, nothing but EHLO is sent. There is no plaintext mode and no option to skip verification.
 - **Login:** AUTH PLAIN for app passwords and XOAUTH2 for tokens. lettre has no OAUTHBEARER.
-- **Refused login:** the account's task stops until the next unlock, and status shows `outbox=login-refused`. The message that was tried is deferred and the others keep their attempts. A temporary failure (454) is an ordinary retry.
+- **Refused login:** the account's task stops until the next unlock, and status names it, as in `outbox=3:login-refused`. The message that was tried is deferred and the others keep their attempts. A temporary failure (454) is an ordinary retry.
 - **SIZE** comes from a second EHLO, because lettre does not keep it. A message over the server's limit is refused without being sent.
 - **Refusals by the client** use the code a server would send, so they need no new state: 552 5.3.4 too large, 554 5.6.3 needs 8BITMIME, 553 5.6.7 needs SMTPUTF8, 553 5.1.3 and 5.1.7 for something that is not an address.
 - **Time limits:** 3 minutes without progress on a 64 KiB block, and 10 minutes for the final reply (RFC 5321). Giving up on either is unknown.
 - **Privacy:** EHLO says `[127.0.0.1]`. Reply text is dropped after its codes are read.
 
 Limits:
-- The daemon binary still sends nothing. Accounts, stored credentials and token refresh belong to backlog H and I.
+- The daemon connects for stored accounts ([ADR-0008](../decisions/ADR-0008-account-passwords.md)), but no command queues mail yet, so it still sends nothing. Token refresh waits for OAuth accounts.
 - A TLS or connection failure is retried like any other, and nothing tells the user that the certificate was the reason.
 - lettre does not wipe its copy of the credentials from memory. The transport keeps its own copy in a wiped buffer and makes lettre's only for the AUTH command.
 - An upload that breaks off before the end is unknown, although the server cannot have accepted it. This follows the lifecycle above and could be refined.

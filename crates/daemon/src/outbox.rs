@@ -3,6 +3,7 @@
 use crate::{hold, session::Event};
 use aether_storage::{Attempt, Ended, Error, Interrupter, Reply, Store};
 use std::{
+    collections::BTreeMap,
     future::Future,
     sync::{Arc, Mutex, mpsc as std_mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -154,9 +155,9 @@ pub struct Queue {
     shield: Arc<Mutex<()>>,
     /// Attempts whose content may have been sent and whose outcome is not committed.
     sending: usize,
-    /// What keeps mail from being sent until the next unlock: a step that could not be
-    /// stored, or refused credentials.
-    pub problem: Option<&'static str>,
+    /// What keeps an account's mail from being sent until the next unlock: a step that could
+    /// not be stored, or refused credentials.
+    pub problems: BTreeMap<u64, &'static str>,
 }
 
 impl Queue {
@@ -165,7 +166,7 @@ impl Queue {
             requests,
             shield,
             sending: 0,
-            problem: None,
+            problems: BTreeMap::new(),
         }
     }
 
@@ -173,6 +174,10 @@ impl Queue {
     pub fn step(&mut self, store: &mut Store) -> bool {
         let Ok(request) = self.requests.try_recv() else {
             return false;
+        };
+        let account = match &request {
+            Request::Claim(account, _) => *account,
+            Request::Begin(attempt, ..) | Request::End(attempt, _) => attempt.account,
         };
         let result = match request {
             Request::Claim(account, answer) => {
@@ -200,7 +205,7 @@ impl Queue {
         // `Begin` returns InvalidInput for a server reply outside the protocol. The attempt
         // then ends as unsent.
         if !matches!(result, Ok(()) | Err(Error::InvalidInput)) {
-            self.problem = Some("storage-error");
+            self.problems.insert(account, "storage-error");
         }
         true
     }
@@ -214,7 +219,9 @@ impl Queue {
     ) -> aether_storage::Result<()> {
         match outcome {
             Outcome::Final(_) | Outcome::Unknown => self.sending = self.sending.saturating_sub(1),
-            Outcome::LoginRefused => self.problem = Some("login-refused"),
+            Outcome::LoginRefused => {
+                self.problems.insert(attempt.account, "login-refused");
+            }
             Outcome::NotSent(_) => {}
         }
         let at = retry_at(attempt);
@@ -455,7 +462,7 @@ mod tests {
     }
 
     fn unlock(dir: &Path, transports: Vec<(u64, Smtp)>) -> Session {
-        Session::unlock(dir.into(), pass(), synthetic(), transports).unwrap()
+        Session::unlock(dir.into(), pass(), synthetic(), |_| Ok(transports)).unwrap()
     }
 
     fn recipients(store: &Store, account: u64) -> Vec<RecipientStatus> {
@@ -610,7 +617,7 @@ mod tests {
             while queue.step(&mut store) {}
             done.store(true, Ordering::Release);
         });
-        assert_eq!(queue.problem, None);
+        assert!(queue.problems.is_empty());
         for account in 1..=40 {
             assert_eq!(states(&store, account), [RecipientState::Accepted]);
         }

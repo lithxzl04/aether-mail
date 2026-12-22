@@ -55,5 +55,15 @@ CREATE TABLE submission_recipient (
     code INTEGER, enhanced TEXT,
     PRIMARY KEY(submission,address)
 ) STRICT;
-PRAGMA user_version=3;
+-- Mail accounts (ADR-0008). An id is never used again, so nothing a removed account left behind
+-- can reach a later one. 1 and 2 belong to the daemon's synthetic accounts.
+CREATE TABLE account (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+    starttls INTEGER NOT NULL CHECK(starttls IN (0,1)),
+    user TEXT NOT NULL, password TEXT NOT NULL
+) STRICT;
+INSERT INTO sqlite_sequence VALUES('account',2);
+PRAGMA user_version=4;
 COMMIT;

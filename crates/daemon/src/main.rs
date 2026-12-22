@@ -1,9 +1,9 @@
-//! Local-only daemon and control client for Aether's synthetic fixture profile.
+//! Daemon and control client for Aether's synthetic fixture profile. It connects to a server
+//! only when an account has queued mail.
 #![forbid(unsafe_code)]
+mod accounts;
 mod outbox;
 mod session;
-// Nothing creates an account outside tests until backlog H and I.
-#[cfg_attr(not(test), expect(dead_code))]
 mod smtp;
 
 use aether_storage::{Error, Store};
@@ -157,9 +157,6 @@ enum State {
     Draining(Draining),
 }
 
-/// The daemon has no accounts yet, so it queues nothing and sends nothing (backlog H and I).
-const NO_TRANSPORT: Vec<(u64, smtp::Smtp)> = Vec::new();
-
 /// Orders lock and unlock. `transition` may be held for a KDF or a lock deadline,
 /// `state` only for a moment, so status never waits for either.
 struct Vault {
@@ -211,7 +208,7 @@ impl Vault {
             }
             _ => {}
         }
-        let session = match Session::unlock(path, pass, providers, NO_TRANSPORT) {
+        let session = match Session::unlock(path, pass, providers, smtp::connect) {
             Ok(session) => session,
             Err(error) => return unlock_error(&error),
         };
@@ -326,13 +323,12 @@ fn serve(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-fn password() -> io::Result<Zeroizing<String>> {
+/// Exactly `N` lines from a pipe, so no secret is an argument or shows on a terminal.
+fn secrets<const N: usize>() -> io::Result<[Zeroizing<String>; N]> {
     if io::stdin().is_terminal() {
-        return Err(io::Error::other(
-            "pipe a synthetic passphrase through stdin",
-        ));
+        return Err(io::Error::other("pipe one secret per line through stdin"));
     }
-    let mut buf = Zeroizing::new(vec![0u8; MAX_PASS + 2]);
+    let mut buf = Zeroizing::new(vec![0u8; N * (MAX_PASS + 1) + 1]);
     let mut n = 0;
     while n < buf.len() {
         let count = io::stdin().read(&mut buf[n..])?;
@@ -342,11 +338,13 @@ fn password() -> io::Result<Zeroizing<String>> {
         n += count;
     }
     let text = std::str::from_utf8(&buf[..n]).map_err(|_| invalid())?;
-    let pass = text.strip_suffix('\n').unwrap_or(text);
-    if pass.trim().is_empty() || pass.len() > MAX_PASS || pass.contains(['\n', '\r']) {
+    let lines = text.strip_suffix('\n').unwrap_or(text).split('\n');
+    let lines: Vec<_> = lines.map(|line| Zeroizing::new(line.to_owned())).collect();
+    let bad = |line: &str| line.trim().is_empty() || line.len() > MAX_PASS || line.contains('\r');
+    if lines.iter().any(|line| bad(line)) {
         return Err(invalid());
     }
-    Ok(Zeroizing::new(pass.to_owned()))
+    lines.try_into().map_err(|_| invalid())
 }
 
 fn main() -> io::Result<()> {
@@ -360,16 +358,19 @@ fn main() -> io::Result<()> {
             maximum: Some(0),
         },
     )?;
-    let mut args = env::args_os().skip(1);
-    let action = args.next();
-    if args.next().is_some() {
-        return Err(invalid());
-    }
-    let cmd = match action.as_deref().and_then(|s| s.to_str()) {
-        Some("serve") => return serve(&endpoint()?),
-        Some("init") => {
+    let args: Result<Vec<_>, _> = env::args_os().skip(1).map(|a| a.into_string()).collect();
+    let args = args.map_err(|_| invalid())?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let action = match args[..] {
+        ["account", ref rest @ ..] => return accounts::run(&profile()?, rest),
+        [action] => action,
+        _ => "",
+    };
+    let cmd = match action {
+        "serve" => return serve(&endpoint()?),
+        "init" => {
             let path = profile()?;
-            let pass = password()?;
+            let [pass] = secrets()?;
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -379,18 +380,19 @@ fn main() -> io::Result<()> {
                 .map_err(|_| io::Error::other("cannot create synthetic profile"))?;
             return Ok(());
         }
-        Some("status") => STATUS,
-        Some("unlock") => UNLOCK,
-        Some("lock") => LOCK,
-        Some("stop") => STOP,
+        "status" => STATUS,
+        "unlock" => UNLOCK,
+        "lock" => LOCK,
+        "stop" => STOP,
         _ => {
             return Err(io::Error::other(
-                "usage: aetherd init|serve|status|unlock|lock|stop",
+                "usage: aetherd init|serve|status|unlock|lock|stop|account",
             ));
         }
     };
     let pass = if cmd == UNLOCK {
-        password()?
+        let [pass] = secrets()?;
+        pass
     } else {
         Zeroizing::new(String::new())
     };
@@ -408,7 +410,8 @@ fn main() -> io::Result<()> {
     drop(pass);
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     let mut result = String::new();
-    socket.take(256).read_to_string(&mut result)?;
+    // Room for a problem with each of about 200 accounts.
+    socket.take(4096).read_to_string(&mut result)?;
     if !result.ends_with('\n') {
         return Err(io::Error::other("command failed, check status"));
     }

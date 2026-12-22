@@ -11,7 +11,7 @@ All application work requires explicit implementation approval. IDs refer to pre
 |E service|C,D, [ADR-0004](decisions/ADR-0004-synthetic-daemon.md)|Synthetic daemon and lock controls implemented. Real adapters, GUI and session lifecycle remain open. [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) lock path and cancellation implemented. [W9](findings/daemon-review.md) inventory replacement fixed in schema v2 ([T17](logs/index.md)).|
 |F submission|D, SMTP review|partial recipients and unknown outcome never duplicate automatically. [ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved. Steps 1 (outbox storage, T19), 2 (daemon, T21) and 3 (SMTP transport, T23) are done. Step 4 (JMAP) remains and waits for the backlog C adapter contract.|
 |G UI comparison|B|equivalent keyboard, accessibility and hardware measurements|
-|H provider onboarding|A, registration owner|document consent and release eligibility per account|
+|H provider onboarding|A, registration owner|document consent and release eligibility per account. Password accounts are done ([ADR-0008](decisions/ADR-0008-account-passwords.md), T24). OAuth accounts wait for the registration owner.|
 |I live adapters|E,F,H, synthetic contracts|opt-in test accounts pass matrix|
 |J inbox and compose|E,F,G, rendering review|R1/R5 with editor crash recovery|
 |K calendar|D,H|R3 including recurrence conflicts and scheduling|

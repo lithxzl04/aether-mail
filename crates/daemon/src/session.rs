@@ -2,7 +2,7 @@
 //! See ADR-0005 for lock ordering and cancellation.
 use crate::outbox::{self, Outbox, Queue, Transport};
 use aether_core::Scope;
-use aether_storage::{Change, Error, Interrupter, Page, Store};
+use aether_storage::{Account, Change, Error, Interrupter, Page, Store};
 use std::{
     future::Future,
     io,
@@ -168,9 +168,12 @@ fn write_events(
                     .enumerate()
                     .map(|(i, state)| format!("{}={state}", i + 1))
                     .collect();
-                let problem = outbox.problem.map(|problem| format!(" outbox={problem}"));
-                let problem = problem.unwrap_or_default();
-                let _ = reply.send(format!("unlocked {}{problem}", accounts.join(" ")));
+                let mut status = format!("unlocked {}", accounts.join(" "));
+                for (i, (account, problem)) in outbox.problems.iter().enumerate() {
+                    let start = if i == 0 { " outbox=" } else { "," };
+                    status += &format!("{start}{account}:{problem}");
+                }
+                let _ = reply.send(status);
             }
             Event::Wake => {}
             Event::Lock => break,
@@ -218,13 +221,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Blocks for the passphrase KDF. Call outside any async runtime. Mail is sent for the
-    /// accounts that have a transport.
+    /// Blocks for the passphrase KDF. Call outside any async runtime. `connect` gets the
+    /// profile's accounts and returns a transport for each account that sends mail.
     pub fn unlock<P: Provider, T: Transport>(
         path: PathBuf,
         pass: Zeroizing<String>,
         providers: Vec<P>,
-        transports: Vec<(u64, T)>,
+        connect: impl FnOnce(Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, T)>>,
     ) -> aether_storage::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -242,9 +245,9 @@ impl Session {
             .spawn(move || {
                 let result = Store::unlock(&path, &pass);
                 drop(pass);
-                match result {
-                    Ok(store) => {
-                        if ready.send(Ok(store.interrupter())).is_ok() {
+                match result.and_then(|store| Ok((store.accounts()?, store))) {
+                    Ok((accounts, store)) => {
+                        if ready.send(Ok((store.interrupter(), accounts))).is_ok() {
                             write_events(store, rx, queue, &flag, count);
                         }
                     }
@@ -262,10 +265,11 @@ impl Session {
             cancel: None,
             network: None,
         };
-        let interrupter = opened
+        let (interrupter, accounts) = opened
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
+        let transports = connect(accounts)?;
 
         let (cancel, cancelled) = oneshot::channel();
         let (done, finished) = std_mpsc::channel();
@@ -344,7 +348,7 @@ impl Drop for Session {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{NO_TRANSPORT, outbox::Request};
+    use crate::{outbox::Request, smtp};
     use aether_storage::{Outgoing, Reply};
     use std::{io::Read, net::TcpListener, time::Instant};
     use tokio::{io::AsyncReadExt, net::TcpStream};
@@ -389,11 +393,11 @@ pub(crate) mod tests {
             dir.clone(),
             Zeroizing::new("wrong".into()),
             synthetic(),
-            NO_TRANSPORT,
+            smtp::connect,
         );
         assert_eq!(wrong.err(), Some(Error::Unreadable));
-        let session = Session::unlock(dir.clone(), pass(), synthetic(), NO_TRANSPORT).unwrap();
-        let busy = Session::unlock(dir.clone(), pass(), synthetic(), NO_TRANSPORT);
+        let session = Session::unlock(dir.clone(), pass(), synthetic(), smtp::connect).unwrap();
+        let busy = Session::unlock(dir.clone(), pass(), synthetic(), smtp::connect);
         assert_eq!(busy.err(), Some(Error::Busy));
         drop(session);
         assert!(Store::unlock(&dir, PASS).is_ok());
@@ -405,7 +409,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let session =
-            Session::unlock(dir.clone(), pass, vec![Hanging(address)], NO_TRANSPORT).unwrap();
+            Session::unlock(dir.clone(), pass, vec![Hanging(address)], smtp::connect).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(LOCK_DEADLINE)).unwrap();
         let start = Instant::now();
@@ -440,7 +444,7 @@ pub(crate) mod tests {
 
         // The first snapshot publishes at once and leaves 1000 indexed rows to clean up.
         let session =
-            Session::unlock(dir.clone(), pass.clone(), synthetic(), NO_TRANSPORT).unwrap();
+            Session::unlock(dir.clone(), pass.clone(), synthetic(), smtp::connect).unwrap();
         thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
@@ -461,7 +465,7 @@ pub(crate) mod tests {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let session =
-                Session::unlock(dir.clone(), pass.clone(), synthetic(), NO_TRANSPORT).unwrap();
+                Session::unlock(dir.clone(), pass.clone(), synthetic(), smtp::connect).unwrap();
             thread::sleep(Duration::from_secs(2));
             assert!(matches!(session.lock().unwrap(), Closed::Locked));
             if !Store::unlock(&dir, PASS).unwrap().clean(1).unwrap() {
@@ -475,7 +479,7 @@ pub(crate) mod tests {
     fn blocked_network_thread_cannot_keep_the_store_open() {
         let (_tmp, dir, pass) = profile();
         let providers = vec![Blocking(LOCK_DEADLINE + Duration::from_secs(2))];
-        let session = Session::unlock(dir.clone(), pass, providers, NO_TRANSPORT).unwrap();
+        let session = Session::unlock(dir.clone(), pass, providers, smtp::connect).unwrap();
         thread::sleep(Duration::from_millis(50));
         let Closed::Stuck(draining) = session.lock().unwrap() else {
             panic!("expected a stuck network thread");
@@ -526,7 +530,7 @@ pub(crate) mod tests {
             assert_eq!(begun.blocking_recv(), Ok(expected));
         }
         events.try_send(Event::Status(status)).unwrap();
-        assert!(statuses.recv().unwrap().ends_with("outbox=storage-error"));
+        assert!(statuses.recv().unwrap().ends_with("outbox=1:storage-error"));
         drop((events, requests));
         writer.join().unwrap();
     }

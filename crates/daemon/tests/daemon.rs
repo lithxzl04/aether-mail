@@ -1,8 +1,9 @@
 use aether_core::Scope;
-use aether_storage::{Error, Store};
+use aether_storage::{Error, Outgoing, RecipientState, Store};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
     process::{Child, Command, Output, Stdio},
@@ -21,16 +22,24 @@ fn command(root: &Path, action: &str) -> Command {
 }
 
 fn input(root: &Path, action: &str, pass: &str) -> Output {
-    let mut child = command(root, action)
+    run(command(root, action), &[pass])
+}
+
+/// Pipes one secret per line, and checks that none is printed.
+fn run(mut command: Command, secrets: &[&str]) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{pass}").unwrap();
+    let lines = secrets.join("\n") + "\n";
+    // A command that refuses its arguments exits without reading.
+    let _ = child.stdin.take().unwrap().write_all(lines.as_bytes());
     let output = child.wait_with_output().unwrap();
     for bytes in [&output.stdout, &output.stderr] {
-        assert!(!String::from_utf8_lossy(bytes).contains(pass));
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!secrets.iter().any(|secret| text.contains(secret)));
     }
     output
 }
@@ -131,6 +140,140 @@ fn lock_disconnect_retry_and_restart() {
     assert!(!socket.exists());
     assert!(!socket.with_file_name("lock.sock").exists());
     assert!(Store::unlock(&profile, PASS).is_ok());
+}
+
+/// A connection from the daemon. Fails instead of waiting forever.
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok((stream, _)) = listener.accept() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            return stream;
+        }
+        assert!(Instant::now() < until, "the daemon did not connect");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn accounts_are_edited_while_locked_and_used_after_unlock() {
+    const PASSWORD: &str = "synthetic mail password";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = root.join("aether-synthetic-v1");
+    assert!(input(root, "init", PASS).status.success());
+    // The reply on success, or the reason for a failure.
+    let account = |args: &str, secrets: &[&str]| -> Result<String, String> {
+        let mut cmd = command(root, "account");
+        cmd.args(args.split_whitespace());
+        let output = run(cmd, secrets);
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        match output.status.success() {
+            true => Ok(text(&output.stdout)),
+            false => Err(text(&output.stderr)),
+        }
+    };
+    let refused = |args: &str, secrets: &[&str], reason: &str| {
+        let error = account(args, secrets).unwrap_err();
+        assert!(error.contains(reason), "{args}: {error}");
+    };
+
+    let implicit = TcpListener::bind("127.0.0.1:0").unwrap();
+    let starttls = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let add_a = format!("add a@example.test localhost {} tls", port(&implicit));
+    let add_b = format!(
+        "add b@example.test localhost {} starttls bee",
+        port(&starttls)
+    );
+    let both = [PASS, PASSWORD];
+    assert!(
+        account(&add_a, &both)
+            .unwrap()
+            .starts_with("added account 3")
+    );
+    assert!(
+        account(&add_b, &both)
+            .unwrap()
+            .starts_with("added account 4")
+    );
+    refused(&add_a, &both, "already has an account");
+    refused(
+        &add_a,
+        &["wrong fixture credential", PASSWORD],
+        "wrong passphrase",
+    );
+    refused(&add_a, &[PASS], "invalid");
+    refused("add c@example.test localhost 25 plain", &both, "usage");
+    refused("add nobody localhost 465 tls", &both, "invalid address");
+    refused(
+        "add c@example.test localhost 99999 tls",
+        &both,
+        "invalid address",
+    );
+    refused("password c@example.test", &both, "no account");
+    account("password a@example.test", &[PASS, "changed mail password"]).unwrap();
+    let expected = format!(
+        "3 a@example.test localhost:{} tls a@example.test\n4 b@example.test localhost:{} starttls bee\n",
+        port(&implicit),
+        port(&starttls)
+    );
+    assert_eq!(account("list", &[PASS]).unwrap(), expected);
+
+    // Nothing else can queue mail yet, so the test does it in the profile.
+    let mut db = Store::unlock(&profile, PASS).unwrap();
+    let passwords = db.accounts().unwrap().into_iter().map(|(_, a)| a.password);
+    let passwords: Vec<_> = passwords.map(|p| p.to_string()).collect();
+    assert_eq!(passwords, ["changed mail password", PASSWORD]);
+    for (id, sender) in [(3, "a@example.test"), (4, "b@example.test")] {
+        let out = Outgoing {
+            id: [1; 16],
+            sender,
+            recipients: &["to@example.test"],
+            message: b"Subject: synthetic\r\n\r\n",
+        };
+        db.queue(id, &out, 0).unwrap();
+    }
+    drop(db);
+    refused("remove a@example.test", &[PASS], "unfinished mail");
+
+    let _service = Daemon(command(root, "serve").spawn().unwrap());
+    wait_status(root, "locked");
+    assert!(input(root, "unlock", PASS).status.success());
+    refused("list", &[PASS], "aetherd lock first");
+    // TLS from the first byte: a handshake record that names the server.
+    let mut stream = accept(&implicit);
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[..2], [0x16, 0x03]);
+    let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+    stream.read_exact(&mut hello).unwrap();
+    let name = b"localhost";
+    assert!(hello.windows(name.len()).any(|part| part == name));
+    drop(stream);
+    // Without STARTTLS on offer, the client leaves before it logs in.
+    let mut stream = accept(&starttls);
+    stream.write_all(b"220 synthetic\r\n").unwrap();
+    let n = stream.read(&mut hello).unwrap();
+    assert_eq!(hello[..n], *b"EHLO [127.0.0.1]\r\n");
+    stream.write_all(b"250 AUTH PLAIN\r\n").unwrap();
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    assert!(!rest.contains("AUTH"), "{rest}");
+    // Lock waits for the storage thread, which has both outcomes by then.
+    sleep(Duration::from_millis(300));
+    assert!(command(root, "lock").output().unwrap().status.success());
+
+    let db = Store::unlock(&profile, PASS).unwrap();
+    for id in [3, 4] {
+        let recipient = db.outbox(id).unwrap().remove(0).recipients.remove(0);
+        assert_eq!(recipient.state, RecipientState::Deferred);
+        assert_eq!((recipient.attempts, recipient.code), (1, None));
+    }
 }
 
 #[test]
