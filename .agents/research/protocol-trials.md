@@ -210,3 +210,19 @@ Limited to synthetic HTTP/1.1 and an in-memory checkpoint. The initial client di
 **Conflicts.** stateMismatch aborted the conditional write. A fresh Email/get confirmed A independently and left B blocked with its desired value. The [keywords accessor](https://docs.rs/crate/jmap-client/0.4.5/source/src/email/get.rs) returns an empty list on omission. The probe verifies the property is present before interpreting absence of $seen. A missing field aborts the entire reconciliation, while an explicit empty object confirms unread. No write receipt or targeted read advances a sync checkpoint.
 
 **Failure boundary.** Read-only access and low object or request limits left the queue ready without sending. The model marks intent unknown before I/O. A truncated reply kept both intents unknown and prevented another dispatch. The tests do not establish durable crash recovery, cancellation behavior, duplicate JSON member detection, conflict UI or real mailbox permissions. All per-item errors are held for review in this model. Next evaluate how to reconcile an unknown flag update after a lost reply while preserving later user edits. Submission recovery is separate.
+
+## D20 • Flag readback after a lost reply
+
+2026-12-22 • [Synthetic JMAP trials](../../experiments/protocols/tests/jmap/set.rs) extending 32e1031, jmap-client 0.4.5. One account, one outstanding flag intent and at most one queued edit per message. High confidence for the scripted interleavings only.
+
+[Email/get](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.2) can show that a read/unread goal is satisfied. It cannot identify which action caused the observed flag. The [get state](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.1) covers all objects of that type in the account. Keep the sync checkpoint independent of these targeted reads.
+
+After a truncated Email/set response, the trial queued opposite edits for A and B. Three reads followed without resending the write.
+
+1. Both messages were seen. A's original mark-read goal was met. B's original mark-unread remained uncertain even though the observed flag matched the newer edit. Releasing that edit now could lose it if the original write finished later.
+2. Both were unread. This satisfied A's newer edit and B's original one. B's newer edit became eligible for its own read.
+3. Only B was requested. Its desired seen flag was still absent, so the newer edit stayed blocked.
+
+The model compares the current intent with the exact snapshot requested, including revision. Repeating a delayed result after two toggles cannot clear the later revision even when its desired value is identical. Wrong accounts, repeated or unexpected IDs, invalid keywords and notFound abort the entire staged read. The initial draft injected a late receipt after truncation. The verified script obtains evidence solely through subsequent reads.
+
+Limits include in-memory state, a fixed number of reads and no crash or simultaneous provider test. An unmet unknown head can remain unresolved indefinitely. A future adapter needs a bounded reconciliation schedule and user-visible resolution. This evidence applies to flag goals only. It cannot establish submission acceptance or justify automatic write replay.

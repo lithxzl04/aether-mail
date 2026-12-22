@@ -24,3 +24,5 @@ D17 runs in the same JMAP test target. It exercises a read-only shared account w
 D18 uses the same target. The server changes session state between Email/changes and Email/get. The reader discards that page, fetches the session again and gets one chance to replay with tighter limits. Other scripts cover account removal, lost Mail access, unusable settings, incomplete discovery and repeated changes.
 
 Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap set::` for [D19](tests/jmap/set.rs). These loopback trials model read/unread flag updates, partial receipts, stale state and a lost response. The pinned keyword-removal test passes when the builder emits false. The wire trial sends null explicitly.
+
+D20 extends the same `set::` tests. After a truncated Email/set response, three scripted Email/get responses exercise one queued edit per message. The server checks the ID list on each read. Stale and malformed response fixtures cover revision checks and atomic rejection.

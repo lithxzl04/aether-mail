@@ -1,4 +1,4 @@
-//! D19. One synthetic account and one outstanding flag change per ID.
+//! D19–20. One synthetic account, one outstanding change and one queued edit per ID.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -180,12 +180,43 @@ async fn partial_receipt_survives_session_change() {
     );
 }
 
-// A read can confirm the desired flag independently of the failed write.
-fn reconcile(pending: &mut Pending, reply: TaggedMethodResponse) -> Option<String> {
+async fn read_flags(
+    client: &Client,
+    session: &Session,
+    requested: &Pending,
+) -> Result<TaggedMethodResponse, Failure> {
+    let max = session
+        .core_capabilities()
+        .ok_or(Failure::Unavailable)?
+        .max_objects_in_get()
+        .min(125);
+    if !session.has_capability(MAIL)
+        || session
+            .account("a")
+            .and_then(|a| a.capability(MAIL))
+            .is_none()
+        || requested.is_empty()
+        || requested.len() > max
+    {
+        return Err(Failure::Unavailable);
+    }
+    let mut read = client.build().account_id("a");
+    read.get_email()
+        .ids(requested.keys().copied())
+        .properties([Property::Id, Property::Keywords]);
+    single(&transport(), session, read).await
+}
+
+// A read confirms the requested revision's goal, never the cause of the flag change.
+fn reconcile(
+    pending: &mut Pending,
+    requested: &Pending,
+    reply: TaggedMethodResponse,
+) -> Option<String> {
     let get = reply.unwrap_get_email().ok()?;
     if get.account_id() != Some("a")
         || !get.not_found().is_empty()
-        || get.list().len() != pending.len()
+        || get.list().len() != requested.len()
         || get.state().is_empty()
     {
         return None;
@@ -194,8 +225,8 @@ fn reconcile(pending: &mut Pending, reply: TaggedMethodResponse) -> Option<Strin
     let mut observed = BTreeSet::new();
     for mail in get.list() {
         let id = mail.id()?;
-        let intent = staged.get_mut(id)?;
-        if !observed.insert(id) || intent.status != Status::Refresh {
+        let intent = requested.get(id)?;
+        if !observed.insert(id) || !matches!(intent.status, Status::Refresh | Status::Unknown) {
             return None;
         }
         // keywords() returns an empty list even when the property is absent.
@@ -204,10 +235,13 @@ fn reconcile(pending: &mut Pending, reply: TaggedMethodResponse) -> Option<Strin
         if keys.values().any(|value| value != true) {
             return None;
         }
+        if staged.get(id) != Some(intent) {
+            continue;
+        }
         if intent.seen == keys.contains_key("$seen") {
             staged.remove(id);
-        } else {
-            intent.status = Status::Blocked;
+        } else if intent.status == Status::Refresh {
+            staged.get_mut(id)?.status = Status::Blocked;
         }
     }
     *pending = staged;
@@ -236,24 +270,20 @@ async fn stale_base_requires_a_read_before_reconsidering_flags() {
         Err(Failure::Unavailable)
     );
 
-    let mut read = client.build().account_id("a");
-    read.get_email()
-        .ids(pending.keys().copied())
-        .properties([Property::Id, Property::Keywords]);
+    let requested = pending.clone();
     let body = json!({"sessionState":"session","methodResponses":[["Email/get",{
         "accountId":"a","state":"fresh","list":[
             {"id":"B","keywords":{"$seen":true,"$flagged":true}},
             {"id":"A","keywords":{"$seen":true}}
         ],"notFound":[]},"s0"]]})
     .to_string();
-    let http = transport();
     let (wire, reply) = tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        single(&http, &session, read)
+        read_flags(&client, &session, &requested)
     );
     assert_eq!(wire["methodCalls"][0][0], "Email/get");
     assert_eq!(
-        reconcile(&mut pending, reply.unwrap()).as_deref(),
+        reconcile(&mut pending, &requested, reply.unwrap()).as_deref(),
         Some("fresh")
     );
     assert_eq!(
@@ -268,8 +298,53 @@ async fn stale_base_requires_a_read_before_reconsidering_flags() {
     );
 }
 
+async fn observe_flags(
+    client: &Client,
+    listener: &TcpListener,
+    pending: &mut Pending,
+    queued: &mut Pending,
+    state: &str,
+    list: Value,
+) {
+    let session = client.session();
+    let requested = pending.clone();
+    let body = json!({"sessionState":"session","methodResponses":[["Email/get",{
+        "accountId":"a","state":state,"notFound":[],"list":list
+    },"s0"]]})
+    .to_string();
+    let (wire, reply) = tokio::join!(
+        serve(listener, "POST /api", &body, false),
+        read_flags(client, &session, &requested)
+    );
+    let ids: Vec<_> = requested.keys().collect();
+    assert_eq!(
+        wire["methodCalls"],
+        json!([["Email/get",{
+        "accountId":"a","ids":ids,"properties":["id","keywords"]},"s0"]])
+    );
+    assert_eq!(
+        reconcile(pending, &requested, reply.unwrap()).as_deref(),
+        Some(state)
+    );
+
+    // A successor stays behind an uncertain head. Promotion schedules a fresh read only.
+    queued.retain(|id, edit| {
+        if pending.contains_key(id) {
+            return true;
+        }
+        pending.insert(
+            id,
+            Intent {
+                status: Status::Refresh,
+                ..*edit
+            },
+        );
+        false
+    });
+}
+
 #[tokio::test]
-async fn lost_reply_is_not_replayed() {
+async fn lost_reply_readback_preserves_successors_without_replaying() {
     let (client, listener) = session().await;
     let session = client.session();
     let mut pending = flags();
@@ -285,6 +360,83 @@ async fn lost_reply_is_not_replayed() {
     );
     assert_eq!(
         write(&session, &mut pending, "before").await,
+        Err(Failure::Unavailable)
+    );
+
+    // Both edits arrive after dispatch. B's new value already matches the server,
+    // but the earlier unset could still complete after this read.
+    let mut queued = flags();
+    for change in queued.values_mut() {
+        change.revision += 1;
+        change.seen = !change.seen;
+        change.status = Status::Blocked;
+    }
+    let later = queued.clone();
+    let uncertain_b = pending["B"];
+    observe_flags(
+        &client,
+        &listener,
+        &mut pending,
+        &mut queued,
+        "first",
+        json!([
+            {"id":"A","keywords":{"$seen":true}},{"id":"B","keywords":{"$seen":true}}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        pending["A"],
+        Intent {
+            status: Status::Refresh,
+            ..later["A"]
+        }
+    );
+    assert_eq!(pending["B"], uncertain_b);
+    assert_eq!(queued, Pending::from([("B", later["B"])]));
+    assert_eq!(
+        write(&session, &mut pending, "first").await,
+        Err(Failure::Unavailable)
+    );
+
+    // The second observation satisfies A's new edit and B's old one.
+    observe_flags(
+        &client,
+        &listener,
+        &mut pending,
+        &mut queued,
+        "later",
+        json!([
+            {"id":"B","keywords":{}},{"id":"A","keywords":{}}
+        ]),
+    )
+    .await;
+    assert!(queued.is_empty());
+    assert_eq!(
+        pending,
+        Pending::from([(
+            "B",
+            Intent {
+                status: Status::Refresh,
+                ..later["B"]
+            }
+        )])
+    );
+
+    // B's new edit needs its own observation and remains unresolved.
+    observe_flags(
+        &client,
+        &listener,
+        &mut pending,
+        &mut queued,
+        "latest",
+        json!([
+            {"id":"B","keywords":{}}
+        ]),
+    )
+    .await;
+    assert_eq!(pending, Pending::from([("B", later["B"])]));
+    assert_eq!(
+        write(&session, &mut pending, "latest").await,
         Err(Failure::Unavailable)
     );
 }
@@ -344,10 +496,24 @@ fn missing_keywords_do_not_confirm_unread() {
     let original = pending.clone();
     let mut get = json!(["Email/get",{"accountId":"a","state":"fresh","list":[
         {"id":"A","keywords":{"$seen":true}},{"id":"B"}],"notFound":[]},"s0"]);
-    assert!(reconcile(&mut pending, serde_json::from_value(get.clone()).unwrap()).is_none());
+    assert!(
+        reconcile(
+            &mut pending,
+            &original,
+            serde_json::from_value(get.clone()).unwrap()
+        )
+        .is_none()
+    );
     assert_eq!(pending, original);
     get[1]["list"][1]["keywords"] = json!({});
-    assert!(reconcile(&mut pending, serde_json::from_value(get).unwrap()).is_some());
+    assert!(
+        reconcile(
+            &mut pending,
+            &original,
+            serde_json::from_value(get).unwrap()
+        )
+        .is_some()
+    );
     assert!(pending.is_empty());
 }
 
@@ -370,5 +536,60 @@ async fn preflight_refusal_keeps_the_original_queue() {
             result = write(&session,&mut pending,"before") => assert_eq!(result, Err(Failure::Unavailable)),
         }
         assert_eq!(pending, flags());
+    }
+}
+
+#[test]
+fn delayed_read_cannot_acknowledge_a_newer_revision_even_after_two_toggles() {
+    let mut requested = flags();
+    for intent in requested.values_mut() {
+        intent.status = Status::Unknown;
+    }
+    let mut pending = requested.clone();
+    pending.get_mut("A").unwrap().revision += 2;
+    let newer = pending["A"];
+    let get = json!(["Email/get",{"accountId":"a","state":"fresh","notFound":[],"list":[
+        {"id":"B","keywords":{}},{"id":"A","keywords":{"$seen":true}}
+    ]},"s0"]);
+    for _ in 0..2 {
+        reconcile(
+            &mut pending,
+            &requested,
+            serde_json::from_value(get.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pending, Pending::from([("A", newer)]));
+    }
+}
+
+#[test]
+fn incomplete_readback_keeps_the_whole_uncertain_batch() {
+    let mut requested = flags();
+    for intent in requested.values_mut() {
+        intent.status = Status::Unknown;
+    }
+    for (path, bad) in [
+        ("/1/accountId", json!("other")),
+        ("/1/list/1/id", json!("A")),
+        ("/1/list/1/id", json!("C")),
+        ("/1/list/1/keywords", Value::Null),
+        ("/1/list/1/keywords", json!({"$seen":false})),
+        ("/1/notFound", json!(["B"])),
+    ] {
+        let mut get = json!(["Email/get",{"accountId":"a","state":"fresh","notFound":[],"list":[
+            {"id":"A","keywords":{"$seen":true}},{"id":"B","keywords":{}}
+        ]},"s0"]);
+        *get.pointer_mut(path).unwrap() = bad;
+        let mut pending = requested.clone();
+        assert!(
+            reconcile(
+                &mut pending,
+                &requested,
+                serde_json::from_value(get).unwrap()
+            )
+            .is_none(),
+            "{path}"
+        );
+        assert_eq!(pending, requested);
     }
 }

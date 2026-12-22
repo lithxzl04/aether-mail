@@ -36,3 +36,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D18 JMAP session rediscovery](protocol-trials.md#d18--jmap-session-rediscovery) covers read replay after a limit change and rejection after access loss.
 
 [D19 JMAP flag updates and partial results](protocol-trials.md#d19--jmap-flag-updates-and-partial-results) covers keyword removal, mixed receipts, stateMismatch and a lost reply.
+
+[D20 Flag readback after a lost reply](protocol-trials.md#d20--flag-readback-after-a-lost-reply) covers uncertain writes, queued edits and delayed responses.
