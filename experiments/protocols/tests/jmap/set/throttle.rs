@@ -214,3 +214,63 @@ async fn long_delays_are_honored_and_unreadable_ones_have_no_end() {
         }
     }
 }
+
+// D26. No date here is near the real time, so any use of the local clock changes a result.
+#[tokio::test]
+async fn retry_dates_are_measured_from_the_servers_own_date() {
+    let (client, listener) = session_with(small_server).await;
+    let session = client.session();
+    let view = shared_view();
+    let sent = "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+    for (date, retry, expected) in [
+        (sent, "Sun, 06 Nov 1994 08:49:42 GMT", Ok(5)),
+        // The two obsolete formats, which a recipient must still accept.
+        (sent, "Sunday, 06-Nov-94 08:49:42 GMT", Ok(5)),
+        (sent, "Sun Nov  6 08:49:42 1994", Ok(5)),
+        (
+            "Date: Sun Nov  6 08:49:37 1994\r\n",
+            "Sun, 06 Nov 1994 08:49:42 GMT",
+            Ok(5),
+        ),
+        // Across midnight and past D21's cap for checks.
+        (sent, "Mon, 07 Nov 1994 08:49:37 GMT", Ok(86_400)),
+        // A server clock far ahead of the local one.
+        (
+            "Date: Thu, 31 Dec 2099 23:59:50 GMT\r\n",
+            "Thu, 31 Dec 2099 23:59:59 GMT",
+            Ok(9),
+        ),
+        // Now, and already past.
+        (sent, "Sun, 06 Nov 1994 08:49:37 GMT", Ok(0)),
+        (sent, "Sun, 06 Nov 1994 08:49:36 GMT", Ok(0)),
+        // Nothing safe to measure from.
+        ("", "Sun, 06 Nov 1994 08:49:42 GMT", Err(())),
+        (
+            "Date: yesterday\r\n",
+            "Sun, 06 Nov 1994 08:49:42 GMT",
+            Err(()),
+        ),
+        (
+            "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:49:41 GMT\r\n",
+            "Sun, 06 Nov 1994 08:49:42 GMT",
+            Err(()),
+        ),
+        // Not an HTTP date.
+        (sent, "Sun, 06 Nov 1994 08:49:42 +0100", Err(())),
+    ] {
+        let case = format!("{date}{retry}");
+        let clock = LoginClock::default();
+        clock.set(secs(100));
+        let headers = format!("{date}Retry-After: {retry}\r\n");
+        let (_, page) = tokio::join!(
+            status_reply(&listener, BUSY, &headers),
+            split_page(&clock, &client, &session, &view)
+        );
+        let (failure, until) = match expected {
+            Ok(wait) => (Failure::Backoff(secs(wait)), secs(100 + wait)),
+            Err(()) => (Failure::UnsupportedDelay, Duration::MAX),
+        };
+        assert_eq!(page.err(), Some(failure), "{case}");
+        assert_eq!(clock.until.get(), until, "{case}");
+    }
+}

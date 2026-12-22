@@ -332,3 +332,19 @@ Mutation checks, in scratch copies. Nine faults each failed at least one trial: 
 Limits. An unreadable delay stops the login with no way to resume, so D25 is not usable as it stands against a server that sends dates. No login status is shown: a waiting flag check still says “Checking read status”. A 429 without Retry-After slows only the path that received it. jmap-client's own first connection, blob downloads and uploads, and push do not pass the gate. All paths may resume at the same moment, because the pause adds no jitter. If nothing is sent between the end of a pause and a restart, the saved wait runs again. Repeated locks during a long pause extend it each time. A crash between receiving a 429 and saving it loses the pause. One task and no threads, so no request can start between the check and the send. No result here authorizes automatic replay of a write or submission.
 
 Next candidate: Retry-After dates. They are valid HTTP and now stop a whole login. The trial needs a parser (none is in the lockfile) and a rule for a wrong local clock, for example measuring the delay from the response's own Date header.
+
+## D26 • Retry-After dates
+
+2026-12-22 • [Table trial](../../experiments/protocols/tests/jmap/set/throttle.rs) extending 3fec8f8 with jmap-client 0.4.5 and httpdate 1.0.4. High confidence for the scripted headers.
+
+**Rule.** A Retry-After date becomes a delay by subtracting the same response's [Date](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.6.1) header, counted from receipt. Both values come from the server, so a wrong local clock does not matter. Date is stamped at or before receipt, so the wait can run over by the transit time and the lost fraction of a second, but not under if the server's Date is honest. A date at or before Date asks for no wait. A missing, repeated or invalid Date leaves the delay unreadable, and D25 then keeps the login paused. Servers with a clock must send Date on a 429 but [may omit it on a 503](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.6.1). Falling back to the local clock was rejected: a fast clock would send early and a clock reset to 1970 would wait for decades.
+
+**Results.** Twelve header pairs through Email/changes, none near the real time. All three [HTTP-date formats](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7) gave 5 s. A date one day later gave 86400 s, a server clock in 2099 gave 9 s, and present or past dates gave 0. A missing, invalid or repeated Date and a date with a numeric zone were unreadable. D21's 60-second cap for flag checks still applies to the computed delay.
+
+**Dependency.** The user approved [httpdate](https://github.com/pyfisch/httpdate) for this workspace on 2026-12-22. MIT OR Apache-2.0, no runtime dependencies, `forbid(unsafe_code)`. 1.0.4 is from 2026-12-14. Its only library change since 1.0.3 (2023) rejects an RFC 850 date without a space before the time, read in a diff of both crates. The lockfile gained that one package, and its checksum matches the reviewed file. Use in the daemon needs its own approval.
+
+Mutation checks, in a scratch copy. Measuring from the local clock, using it when Date is missing, accepting the first of repeated headers and calling a passed date unreadable each failed the trial.
+
+Limits. An unreadable delay still pauses the login with no way to resume, and no status says so. A readable but absurd date can pause it for years. httpdate rejects a leap second (:60), which HTTP allows. A proxy that rewrites Date but not Retry-After would skew the wait.
+
+Next candidate: how a login leaves a pause that is unreadable or far too long. This is a product choice (a manual resume, a capped automatic retry, or both) and needs the user's decision.

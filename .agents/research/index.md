@@ -48,3 +48,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D24 Chunked flag readback rounds](protocol-trials.md#d24--chunked-flag-readback-rounds) covers reads split by maxObjectsInGet, round budgets and a missing or zero limit.
 
 [D25 One pause for the whole login](protocol-trials.md#d25--one-pause-for-the-whole-login) covers a server delay shared by sync, flag writes, flag checks and rediscovery.
+
+[D26 Retry-After dates](protocol-trials.md#d26--retry-after-dates) covers delays given as dates, measured from the server's own Date header, and the httpdate review.

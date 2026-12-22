@@ -606,20 +606,35 @@ async fn single(
     Ok(reply)
 }
 
+// The value of a header sent at most once.
+fn only(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Result<Option<&str>, Failure> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next().map(|value| value.to_str()).transpose();
+    match (value, values.next()) {
+        (Ok(value), None) => Ok(value),
+        _ => Err(Failure::UnsupportedDelay),
+    }
+}
+
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Result<Duration, Failure> {
-    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
-    let Some(value) = values.next() else {
+    let Some(value) = only(headers, reqwest::header::RETRY_AFTER)? else {
         return Ok(Duration::ZERO);
     };
-    // shortcut: pause on HTTP dates until a date parser and clock policy are reviewed.
-    let seconds = value.to_str().map_err(|_| Failure::UnsupportedDelay)?;
-    if values.next().is_some() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Failure::UnsupportedDelay);
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse()
+            .map(Duration::from_secs)
+            .map_err(|_| Failure::UnsupportedDelay);
     }
-    seconds
-        .parse()
-        .map(Duration::from_secs)
-        .map_err(|_| Failure::UnsupportedDelay)
+    // D26. Both dates come from the server, so a wrong local clock cannot shorten the wait.
+    // Without its Date there is nothing safe to measure from.
+    let date = |value| httpdate::parse_http_date(value).map_err(|_| Failure::UnsupportedDelay);
+    let sent = only(headers, reqwest::header::DATE)?.ok_or(Failure::UnsupportedDelay)?;
+    // A date that has already passed asks for no wait.
+    Ok(date(value)?.duration_since(date(sent)?).unwrap_or_default())
 }
 
 // A valid write receipt can still settle an intent when session metadata changes.

@@ -32,3 +32,5 @@ Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap set::checks::`
 D22 extends `set::checks::`. A JSON string models the saved episode record. The scripts restart the process, lock during a wait and during each read, and load damaged records. Spent reads and the remaining server wait must survive every reload. D23 saves the Email/set claim through a hook before the request leaves, so a lock mid-write reloads Unknown intents and allows only reads. D24 runs with maxObjectsInGet 1, so each round needs two Email/get requests. The scripts throttle and lock partway through a round and remove or zero the limit.
 
 D25 adds [`set::checks::throttle::`](tests/jmap/set/throttle.rs). One clock per login holds the server's pause. The scripts throttle sync, a flag write and session rediscovery in turn, and any connection during the pause fails the test.
+
+D26 extends the same tests with Retry-After dates, measured from the response's Date header with httpdate.
