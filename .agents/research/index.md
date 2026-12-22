@@ -42,3 +42,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D21 Bounded flag reconciliation](protocol-trials.md#d21--bounded-flag-reconciliation) covers rate limits, cancellation and review after three inconclusive reads.
 
 [D22 Reconciliation state across restart and lock](protocol-trials.md#d22--reconciliation-state-across-restart-and-lock) covers the saved read budget, server wait and review status.
+
+[D23 Saving the flag-write claim](protocol-trials.md#d23--saving-the-flag-write-claim) covers a lock during Email/set, a throttled write and a refused oversized request.

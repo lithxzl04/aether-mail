@@ -260,3 +260,21 @@ Mutation checks, each restored afterwards. Ignoring the saved wait on reload fai
 Limits. No file, fsync or process exit. A crash between receiving a reply and committing it is not modelled. That window can lose a server delay and allow one read earlier than requested, like the D14 gap after a final 250. The model trusts a well-formed record. A tampered record that turns Unknown into Ready would replay, so integrity must come from the encrypted store, which is untested here. Lock drops the future and in-memory state but closes no store and measures no latency. Lock writes nothing, so the saved wait restarts in full after unlock. The write path's claim is still not saved with the episode record. One account. No account-wide throttle shared with sync or writes, and no user action that starts a new episode after review. No result here authorizes automatic replay of a write or submission.
 
 Next candidate: commit the Email/set claim and the first episode record before the write leaves the process. Without it, a lock or crash during the write reloads Ready intents and could send the same uncertain write again.
+
+## D23 • Saving the flag-write claim
+
+2026-12-22 • [Two loopback trials](../../experiments/protocols/tests/jmap/set/checks.rs) extending 6893b26 with jmap-client 0.4.5. High confidence for these scripted exchanges in one synthetic account, using D22's in-memory record.
+
+D19 marks the sent intents Unknown before any I/O, but only in memory. A hook after that claim now replaces the record with the Unknown queue and a first episode due at once with no reads spent, before the request leaves the process. After the outcome the record carries the write's Retry-After as the first wait, or no wait. A refusal before any I/O, before or after the claim, restores the previous record.
+
+- **Lock during the write.** The server received Email/set and the write was dropped. Unlock loaded both intents Unknown with the first read due immediately. Another write attempt was refused without a connection. The single Email/get that followed confirmed both goals, and the record then loaded as confirmed with an empty queue.
+- **Throttled write.** A 429 with Retry-After 3 saved `[0,3000]` with both intents Unknown. Loading it gave a first read due at 3 s. A second write attempt was refused and left the record byte for byte.
+- **Oversized request.** With maxSizeRequest 1 the claim happened, the request was refused before sending and both intents returned to Ready. The record stayed empty, so no review status appeared for a write that never left.
+
+The first draft saved a new record after any claimed write, including the oversized case. A reload would then have shown “Read status still uncertain” for Ready intents. The third case guards that.
+
+Mutation checks, each restored afterwards. Without the save in the hook, unlock after a lock mid-write loaded both intents Ready, which would let the same Email/set go out again. Without restoring the previous record on refusal, the oversized write left an episode record holding Ready intents. The first draft's version of that fault also reset a saved 3 s delay to zero after a refused write.
+
+Limits. Same in-memory record as D22, with no fsync or process exit. A crash between receiving the write's 429 and saving it reloads the first read with no wait, so at most one read goes out earlier than the server asked. The hook rewrites the whole queue on every claim. One queue per record and one account. A real store would scope the record by account and protocol epoch. No result here authorizes automatic replay of a write or submission, and submission recovery stays separate ([D14](#d14--smtp-loopback-trials)).
+
+Next candidate: session limits that shrink across a restart. By reading the code (untested), a rediscovered maxObjectsInGet below the number of Unknown intents makes the read refuse before I/O, and checks stop with “Check account access”, which names the wrong cause. Decide whether reads split within the budget or the stop gets its own message.

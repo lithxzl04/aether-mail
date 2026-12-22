@@ -1,4 +1,4 @@
-//! D21–22. One reconciliation episode for the uncertain heads of one account.
+//! D21–23. One reconciliation episode for the uncertain heads of one account.
 use super::*;
 use std::cell::Cell;
 
@@ -564,4 +564,104 @@ fn damaged_records_never_grant_a_fresh_budget() {
         let (loaded, _) = load(&save(&stop, &uncertain(), now), now).unwrap();
         assert_eq!(loaded.status(), stop.status());
     }
+}
+
+// D23. The claim and the first episode record are saved before the write leaves the process.
+async fn write_saved(
+    session: &Session,
+    pending: &mut Pending,
+    base: &str,
+    store: &mut String,
+) -> Result<bool, Failure> {
+    let first = |delay, queue: &Pending| {
+        save(
+            &Checks::schedule(Duration::ZERO, delay, 0),
+            queue,
+            Duration::ZERO,
+        )
+    };
+    let before = store.clone();
+    let result = write_with(session, pending, base, |queue| {
+        *store = first(Duration::ZERO, queue);
+    })
+    .await;
+    *store = match &result {
+        // Refused before any I/O, with or without a claim. The record stays as it was.
+        Err(Failure::Unavailable) => before,
+        Err(Failure::Backoff(delay)) => first(*delay, pending),
+        _ => first(Duration::ZERO, pending),
+    };
+    result
+}
+
+#[tokio::test]
+async fn lock_during_a_flag_write_reloads_it_as_uncertain() {
+    let (client, listener) = session().await;
+    let session = client.session();
+    let mut pending = flags();
+    // The queued edits exist before the write, with no episode yet.
+    let mut store = save(&Checks::Confirmed, &pending, Duration::ZERO);
+    tokio::select! {
+        biased;
+        wire = serve_wire(&listener, "POST /api", "Content-Length: 20\r\n\r\n{", false) =>
+            assert_eq!(wire["methodCalls"][0][0],"Email/set"),
+        _ = write_saved(&session,&mut pending,"before",&mut store) => panic!("write finished before the lock"),
+    }
+
+    // Unlock. The write may have landed, so the only request allowed next is a read.
+    let clock = Cell::new(Duration::ZERO);
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    let first = Checks::Due {
+        at: Duration::ZERO,
+        reads: 0,
+    };
+    assert_eq!((&checks, &pending), (&first, &uncertain()));
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("resent an uncertain write"),
+        result = write_saved(&session,&mut pending,"before",&mut store) => assert_eq!(result, Err(Failure::Unavailable)),
+    }
+    let both = observed(json!([{"id":"A","keywords":{"$seen":true}},{"id":"B","keywords":{}}]));
+    let (wire, _) = tokio::join!(
+        serve(&listener, "POST /api", &both, false),
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
+    assert_eq!(wire["methodCalls"][0][0], "Email/get");
+    assert_eq!(
+        load(&store, clock.get()),
+        Some((Checks::Confirmed, Pending::new()))
+    );
+}
+
+#[tokio::test]
+async fn throttled_write_saves_its_delay_and_a_refused_write_keeps_the_record() {
+    // A request over maxSizeRequest is refused after the claim but never sent. No episode starts.
+    let (small, _) = session_with(|s| s["capabilities"][CORE]["maxSizeRequest"] = json!(1)).await;
+    let mut pending = flags();
+    let mut store = String::new();
+    assert_eq!(
+        write_saved(&small.session(), &mut pending, "before", &mut store).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!((store.as_str(), &pending), ("", &flags()));
+
+    let (client, listener) = session().await;
+    let session = client.session();
+    let (_, result) = tokio::join!(
+        status_reply(&listener, "429 Too Many Requests", "Retry-After: 3\r\n"),
+        write_saved(&session, &mut pending, "before", &mut store)
+    );
+    assert_eq!(result, Err(Failure::Backoff(Duration::from_secs(3))));
+    let saved = store.clone();
+    assert_eq!(
+        write_saved(&session, &mut pending, "before", &mut store).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(store, saved);
+    // After a restart the first read still waits for the write's delay.
+    let first = Checks::Due {
+        at: Duration::from_secs(3),
+        reads: 0,
+    };
+    assert_eq!(load(&store, Duration::ZERO), Some((first, uncertain())));
 }

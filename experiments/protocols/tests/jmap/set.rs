@@ -84,6 +84,16 @@ fn settle(pending: &mut Pending, sent: &Pending, base: &str, reply: TaggedMethod
 }
 
 async fn write(session: &Session, pending: &mut Pending, base: &str) -> Result<bool, Failure> {
+    write_with(session, pending, base, |_| {}).await
+}
+
+// `claimed` runs after the claim and before any I/O. D23 saves the record there.
+async fn write_with(
+    session: &Session,
+    pending: &mut Pending,
+    base: &str,
+    claimed: impl FnOnce(&Pending),
+) -> Result<bool, Failure> {
     let account = session.account("a").ok_or(Failure::Unavailable)?;
     let max = session
         .core_capabilities()
@@ -119,6 +129,7 @@ async fn write(session: &Session, pending: &mut Pending, base: &str) -> Result<b
     for change in pending.values_mut() {
         change.status = Status::Unknown;
     }
+    claimed(pending);
     let sent = pending.clone();
     match exchange(&transport(), session, bytes).await {
         Ok((reply, changed)) => {
