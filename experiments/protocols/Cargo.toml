@@ -10,6 +10,7 @@ publish = false
 debug = 0
 
 [dependencies]
+lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1"] }
 aether-core = { path = "../../crates/core" }
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }

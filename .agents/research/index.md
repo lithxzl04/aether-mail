@@ -22,3 +22,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D11 Concurrent UID fallback changes](protocol-trials.md#d11--concurrent-changes-during-uid-fallback) records sequence-number ambiguity and proposed recovery checks.
 
 [D12 Interrupted inventory and parser measurements](protocol-trials.md#d12--interrupted-inventory-and-parser-measurements) covers synthetic retry and stream RSS. [D13 SMTP recipient accounting](protocol-trials.md#d13--smtp-recipient-accounting-and-lock-timing) records Lettre 0.11.26 source findings and the proposed lock boundary.
+
+[D14 SMTP loopback trials](protocol-trials.md#d14--smtp-loopback-trials) covers partial recipients, cancellation, lost replies, crash recovery and bounded retries.

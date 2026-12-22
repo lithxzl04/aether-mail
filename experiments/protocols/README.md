@@ -13,4 +13,6 @@ cargo audit
 
 The first build downloads dependencies. Tests use synthetic data, in-memory scripts and a loopback-only HTTP server for stalled JMAP discovery. Set NO_PROXY=127.0.0.1 when using a proxy. Add --offline after fetching for isolated reruns. The Pimalaya watcher characterization describes behavior of a pinned version. A passing characterization can represent a reason to reject that behavior.
 
+Run `cargo test --locked --offline --test smtp` for the synthetic SMTP scripts. They bind IPv4 loopback on ephemeral ports. One child exits after a final 250 reply and leaves a synced three-recipient status record in a temporary directory for the parent to check and remove.
+
 See [evaluation and limitations](../../.agents/research/protocol-trials.md). The main application build excludes this workspace.

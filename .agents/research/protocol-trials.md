@@ -131,3 +131,23 @@ Full isolated protocol workspace verification also passed in nix develop . with 
 - The public message_iter method at lines 392–410 writes the terminator and reads the reply in one call. A trial using explicit MAIL, RCPT and DATA commands can persist the exact accepted subset after a 354 response and **before** calling message. Require the writer's durable acknowledgement before sending content. A lock or crash after that acknowledgement and before durable final status leaves those recipients uncertain. This conservative window includes some attempts where no bytes were sent. A single high-level send would require marking uncertainty even earlier.
 
 Proposed synthetic script: accept A, temporarily reject B (450), permanently reject C (550), then issue 354. Drop the final reply after receiving the terminator. On restart A must stay unknown, B alone can become eligible for bounded retry, and C needs correction. Repeat with a durable final 250 and with a crash between receiving 250 and committing it. Only the durable 250 case establishes server acceptance. A lock before the writer acknowledges must prevent entry into message, and a failed acknowledgement must be reconciled against durable state. Verify TLS, extension negotiation, command validation and error classification before considering a lower-level transport. [SMTP reply semantics](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.2.5) and [timeout after DATA](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.5.3.2.6).
+
+## D14 • SMTP loopback trials
+
+2026-12-22, base 40fe46e. [Synthetic scripts](../../experiments/protocols/tests/smtp.rs) use Lettre 0.11.26's async connection and explicit commands. SMTP transport and Tokio 1 features only, default features off. [Trial lockfile](../../experiments/protocols/Cargo.lock) adds Lettre (MIT), async-trait 0.1.92 and email_address 0.2.10 (both MIT OR Apache-2.0 per their package manifests). No additional native library required by this configuration. D13 explains the choice of explicit commands over partial-recipient mode.
+
+The peer accepts A, defers B with 450 and rejects C with 550. Once those three replies arrive, B remains retryable and C permanent in every case. The server checks the envelope, the dot-stuffed body and the terminator whenever content is sent.
+
+|Interruption or final response|Observed state for A|
+|---|---|
+|Disconnect before 354 or cancel while waiting for 354|Retryable|
+|Disconnect or cancel after the terminator while awaiting the final reply|Unknown|
+|Final 451|Retryable|
+|Final 250 recorded in memory|Accepted|
+|Child exits after receiving 250 before recording acceptance|Unknown in the synced file read by the parent|
+
+Both cancellation cases drop the pending future. The peer observes EOF. After a lost final reply and separately after a 250, three further connections each issue RCPT for B alone. All three get 450 and close without DATA. Delays of 10, 20 and 40 ms and the three-attempt limit are fixture choices. The model exercises filtering across retries. Production scheduling, jitter and persistent retry limits remain open.
+
+High confidence for those wire exchanges. Only the crash fixture syncs a file before sending content. The file contains synthetic outcomes alone. Process exit tests the gap between remote acceptance and local acknowledgement. It does not simulate power loss. The lock experiment models task cancellation, leaving integration with the actual daemon, encrypted writer and lock deadline open. No TLS, credentials, external delivery, or production adoption. A real adapter still needs capability negotiation, persistent attempt identity, durable recipient state and recovery after a failed write.
+
+An additional disconnect during the second RCPT, after A's positive reply, left all three recipients retryable. No content had been submitted. Verification from experiments/protocols in nix develop . passed cargo test --locked --offline -j 2 (16 passed, one manual IMAP measurement ignored), cargo test --locked --offline --test smtp after adding the early disconnect (3 passed), cargo fmt --all -- --check and cargo clippy --profile test --tests --locked --offline --no-deps -j 2 -- -D warnings. Cargo audit on the experiment lockfile exited successfully with the two existing unmaintained warnings for chrono and pin-utils.
