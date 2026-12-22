@@ -9,3 +9,5 @@
 [ADR-0004](ADR-0004-synthetic-daemon.md) defines the synthetic background service trial.
 
 [ADR-0005](ADR-0005-lock-and-cancellation.md) adds Tokio, cancellable providers and a separate lock path.
+
+[ADR-0006](ADR-0006-lock-follow-ups.md) disables core dumps, sets the submission-on-lock rule, defers D-Bus triggers, sets W9 conditions and pre-authorizes verified commits.
