@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "set/checks.rs"]
+mod checks;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Ready,
@@ -204,7 +207,16 @@ async fn read_flags(
     read.get_email()
         .ids(requested.keys().copied())
         .properties([Property::Id, Property::Keywords]);
-    single(&transport(), session, read).await
+    let reply = single(&transport(), session, read).await?;
+    if reply.is_error() {
+        return match reply.unwrap_method_response() {
+            MethodResponse::Error(e) if e.error() == &MethodErrorType::ServerUnavailable => {
+                Err(Failure::Backoff(Duration::ZERO))
+            }
+            _ => Err(Failure::UnexpectedResponse),
+        };
+    }
+    Ok(reply)
 }
 
 // A read confirms the requested revision's goal, never the cause of the flag change.

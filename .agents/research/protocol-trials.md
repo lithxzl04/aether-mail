@@ -226,3 +226,17 @@ After a truncated Email/set response, the trial queued opposite edits for A and 
 The model compares the current intent with the exact snapshot requested, including revision. Repeating a delayed result after two toggles cannot clear the later revision even when its desired value is identical. Wrong accounts, repeated or unexpected IDs, invalid keywords and notFound abort the entire staged read. The initial draft injected a late receipt after truncation. The verified script obtains evidence solely through subsequent reads.
 
 Limits include in-memory state, a fixed number of reads and no crash or simultaneous provider test. An unmet unknown head can remain unresolved indefinitely. A future adapter needs a bounded reconciliation schedule and user-visible resolution. This evidence applies to flag goals only. It cannot establish submission acceptance or justify automatic write replay.
+
+## D21 • Bounded flag reconciliation
+
+2026-12-22 • [Four loopback trials](../../experiments/protocols/tests/jmap/set/checks.rs) extending baf9e97 with jmap-client 0.4.5. High confidence for these scripted exchanges in one synthetic account. The read budget and delay limits are experimental.
+
+[HTTP 429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4) can include a retry delay. [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) allows an HTTP date or a number of seconds after receiving the response. On 429 or 503 the trial uses a single decimal value as a minimum wait. It pauses on duplicate, malformed or overflowing values and on dates, pending a date parser and clock policy. A wait over 60 seconds stops automatic checks to avoid retrying early. Missing or zero delays leave the local backoff in effect.
+
+[JMAP method errors](https://www.rfc-editor.org/rfc/rfc8620.html#section-3.6.2) distinguish serverUnavailable from other failures. The model retries reads after serverUnavailable, a transport interruption or an unmet goal, with at most three reads total. It uses equal jitter in the ranges 0.5–1 and 1–2 seconds, extended by any server minimum. The trials inject the clock and jitter inputs.
+
+- A 429 received at second 2 with a seven-second delay prevented another request until second 9. That read confirmed A. At second 11 only B was requested and confirmed.
+- After serverUnavailable, a 503 and a read that confirmed neither goal, the model reported “Read status still uncertain. Review pending changes.” Advancing the clock did not restart checks. Both intents stayed unknown and ineligible for dispatch.
+- A 403 or an unsupported delay stopped checks without discarding either edit. A throttled Email/set left both edits unknown. After the delay the only request was Email/get. Cancelling it before the response completed left checks stopped and both edits pending.
+
+The status text is a test result only. No production UI, real provider, session refresh or account-wide rate coordination was tested. State lives in memory, so a restart could reset the budget or shorten a wait. Evaluate that boundary before relying on these limits across sessions. No result here authorizes automatic replay of a write or submission.

@@ -38,3 +38,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D19 JMAP flag updates and partial results](protocol-trials.md#d19--jmap-flag-updates-and-partial-results) covers keyword removal, mixed receipts, stateMismatch and a lost reply.
 
 [D20 Flag readback after a lost reply](protocol-trials.md#d20--flag-readback-after-a-lost-reply) covers uncertain writes, queued edits and delayed responses.
+
+[D21 Bounded flag reconciliation](protocol-trials.md#d21--bounded-flag-reconciliation) covers rate limits, cancellation and review after three inconclusive reads.

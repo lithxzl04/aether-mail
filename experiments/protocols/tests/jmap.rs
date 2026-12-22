@@ -43,6 +43,16 @@ async fn serve_wire(
     response: &str,
     wait_for_close: bool,
 ) -> Value {
+    serve_status(listener, path, "200 OK", response, wait_for_close).await
+}
+
+async fn serve_status(
+    listener: &TcpListener,
+    path: &str,
+    status: &str,
+    response: &str,
+    wait_for_close: bool,
+) -> Value {
     timeout(Duration::from_secs(5), async {
         let (socket, _) = listener.accept().await.unwrap();
         let mut peer = BufReader::new(socket);
@@ -65,7 +75,7 @@ async fn serve_wire(
         assert!(size <= 8192);
         let mut request = vec![0; size];
         peer.read_exact(&mut request).await.unwrap();
-        peer.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{response}").as_bytes())
+        peer.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{response}").as_bytes())
             .await
             .unwrap();
         if wait_for_close {
@@ -340,6 +350,8 @@ async fn download_buffers_past_local_limit_even_without_content_length() {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
+    Backoff(Duration),
+    UnsupportedDelay,
     SessionChanged,
     Unavailable,
     UnexpectedResponse,
@@ -519,6 +531,22 @@ async fn single(
     Ok(reply)
 }
 
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Result<Duration, Failure> {
+    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let Some(value) = values.next() else {
+        return Ok(Duration::ZERO);
+    };
+    // shortcut: pause on HTTP dates until a date parser and clock policy are reviewed.
+    let seconds = value.to_str().map_err(|_| Failure::UnsupportedDelay)?;
+    if values.next().is_some() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Failure::UnsupportedDelay);
+    }
+    seconds
+        .parse()
+        .map(Duration::from_secs)
+        .map_err(|_| Failure::UnsupportedDelay)
+}
+
 // A valid write receipt can still settle an intent when session metadata changes.
 async fn exchange(
     http: &reqwest::Client,
@@ -539,6 +567,12 @@ async fn exchange(
         .send()
         .await
         .map_err(|_| Failure::Interrupted)?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return Err(Failure::Backoff(retry_after(response.headers())?));
+    }
     let (body, _) = bounded(response, 1024 * 1024, Vec::new()).await?;
     let decoded: jmap_client::core::response::Response<TaggedMethodResponse> =
         serde_json::from_slice(&body).map_err(|_| Failure::UnexpectedResponse)?;
