@@ -31,3 +31,5 @@
 [ADR-0015](ADR-0015-profile-recovery.md) gives the real profile its own folder and a recovery code that has to be typed back before the profile counts.
 
 [ADR-0016](ADR-0016-session-lock.md) locks Aether with every screen lock and before sleep, refuses to unlock without logind, and adds `dbus` with the system's `libdbus`.
+
+[ADR-0017](ADR-0017-user-interface.md) picks GTK4 without libadwaita for the window, and WebKitGTK for HTML mail with everything remote blocked and no network.

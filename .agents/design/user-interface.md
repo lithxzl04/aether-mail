@@ -1,6 +1,6 @@
-# The window and its toolkit • proposal • 2026-12-23
+# The window and its toolkit • approved • 2026-12-23
 
-Not approved. It would add a second program to the workspace, the GTK packages and later WebKitGTK. The daemon does not change yet.
+Approved in [ADR-0017](../decisions/ADR-0017-user-interface.md). It adds a second program to the workspace, the GTK packages and later WebKitGTK. Not built yet.
 
 ## Problem
 
