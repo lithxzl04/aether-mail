@@ -56,3 +56,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D28 JMAP in the daemon tests](protocol-trials.md#d28--jmap-in-the-daemon-tests) compares the trial HTTP stack with jmap-client and exercises the adapter through the daemon and encrypted store.
 
 [D29 JMAP submission](protocol-trials.md#d29--jmap-submission) checks frozen draft reuse, delivery versus filing, evidence after a lost reply and a shared pause across unlock.
+
+[D30 IMAP in the daemon tests](protocol-trials.md#d30--imap-in-the-daemon-tests) covers the imap-next adapter with and without QRESYNC, random faults over sockets, and what the library costs.

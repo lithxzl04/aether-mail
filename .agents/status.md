@@ -12,4 +12,8 @@ The daemon tests now also use a [JMAP adapter](design/provider-interface.md#jmap
 
 ## JMAP submission over loopback • 2026-12-22
 
-[F step 4](design/submission.md#step-4--loopback-jmap-submission) is implemented in daemon tests ([D29](research/protocol-trials.md#d29--jmap-submission), [T29](logs/index.md)). A shared login waits for its saved pause before claiming a send. No new packages or schema changes. The installed daemon still uses SMTP for stored accounts and has no Send command. The next protocol adapter is IMAP.
+[F step 4](design/submission.md#step-4--loopback-jmap-submission) is implemented in daemon tests ([D29](research/protocol-trials.md#d29--jmap-submission), [T29](logs/index.md)). A shared login waits for its saved pause before claiming a send. No new packages or schema changes. The installed daemon still uses SMTP for stored accounts and has no Send command.
+
+## IMAP over loopback • 2026-12-22
+
+The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-over-loopback), with and without QRESYNC ([D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). A change that cannot be sent no longer stops its folder, or the folders after it, from syncing. The installed daemon is unchanged apart from that fix. Backlog C has no adapter left to build. Production HTTP, TLS and login are open.

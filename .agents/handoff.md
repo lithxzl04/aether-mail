@@ -1,11 +1,5 @@
 # Handoff • 2026-12-22
 
-
-
-
-
-
-
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
 ## W9 implemented • 2026-12-22
@@ -92,4 +86,18 @@ Review follow-up for the general driver before backlog I. A persistent `NotSent(
 
 Sync and submission take turns behind one saved pause. A long sync can delay a send. After a lost receipt, only a matching final submission confirms acceptance. If a lock or crash cuts off the evidence check, the result stays unknown across restart. It never retries automatically. A failed move to Sent after acceptance still needs a user-visible repair path.
 
-Next is the [IMAP adapter](design/provider-interface.md#order-of-work). Review [imap-next](research/protocol-trials.md#d7--recovery-evidence-and-recommendation) and obtain dependency approval before adding it to the daemon. Production HTTP, TLS, authentication and live tests remain open.
+The [IMAP adapter](#loopback-imap--2026-12-22) followed. Production HTTP, TLS, authentication and live tests remain open.
+
+## Loopback IMAP • 2026-12-22
+
+The last step of the [order of work](design/provider-interface.md#order-of-work) is done in daemon tests ([design](design/provider-interface.md#imap-over-loopback), [D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). imap-next 0.3.4 is approved as a dev-dependency only. Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::imap` in the Nix shell.
+
+The driver follow-up from the JMAP review is fixed: a queued write that ends in `NotSent(Protocol)` or `NotSent(Expired)` no longer holds up every pull.
+
+Open, each needing the user's decision:
+- production HTTP, TLS and login for both adapters, and whether imap-next is good enough for production (its limits are listed in the design)
+- how to compare UIDs on large servers without QRESYNC, which needs a contract change
+- how an unreadable or very long server pause ends
+- who owns the OAuth registration (backlog H)
+
+The UI comparison (backlog G) depends on none of these. b2d0489 and later commits are not pushed.

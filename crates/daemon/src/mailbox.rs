@@ -295,11 +295,16 @@ async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
 async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
     let account = db.account;
     let mut lost = 0;
+    let mut broken = false;
     for folder in call(mailbox.folders()).await? {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
-        let done = match push(db, mailbox, &folder, scope).await {
-            Ok(()) => pull(db, mailbox, &folder, scope).await,
+        let queue = push(db, mailbox, &folder, scope).await;
+        let done = match queue {
+            // A change that cannot be sent must not stop new mail from arriving.
+            Ok(()) | Err(Stop::Server(Failure::Protocol)) => {
+                pull(db, mailbox, &folder, scope).await.and(queue)
+            }
             stopped => stopped,
         };
         match done {
@@ -308,8 +313,15 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
                 mailbox.disconnect();
                 lost += 1;
             }
+            Err(Stop::Server(Failure::Protocol)) => {
+                mailbox.disconnect();
+                broken = true;
+            }
             done => done?,
         }
+    }
+    if broken {
+        return Err(Failure::Protocol.into());
     }
     let summary = move |store: &mut Store| {
         let mut revision = 0;
@@ -458,7 +470,19 @@ async fn push<M: Mailbox>(
                     Written::Refused(why) => {
                         db.ask(move |store| store.refuse(scope, id, why)).await?;
                     }
+                    // Nothing in the queue can be sent from a void position. The reset blocks
+                    // it for the user, and the pull that follows scans again.
+                    Written::NotSent(Failure::Expired) => {
+                        mailbox.disconnect();
+                        let reset = move |store: &mut Store| {
+                            store.release(scope, id)?;
+                            let base = store.checkpoint(scope)?;
+                            store.apply(&base, Page::Reset, &[])
+                        };
+                        db.ask(reset).await?;
+                    }
                     Written::NotSent(failure) => {
+                        mailbox.disconnect();
                         db.ask(move |store| store.release(scope, id)).await?;
                         return Err(failure.into());
                     }
@@ -561,3 +585,6 @@ mod tests;
 
 #[cfg(test)]
 mod jmap;
+
+#[cfg(test)]
+mod imap;

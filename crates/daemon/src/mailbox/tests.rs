@@ -380,79 +380,91 @@ impl Mailbox for Model {
 
 #[test]
 fn both_protocol_shapes_converge_on_the_server_after_random_faults() {
-    let bench = Bench::new();
     let mut seen = [0; 3];
+    let bench = Bench::new();
     for account in 1..=60_u64 {
         let jmap = account % 2 == 0;
-        let case = format!("account {account} jmap {jmap}");
-        let server = Server::new(account.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let server = Arc::new(Mutex::new(server));
-        let mut dice = Random(account ^ 0x5555);
-        let mut mailbox = Model {
+        let model = |server| Model {
             jmap,
-            server: server.clone(),
+            server,
             rest: None,
         };
-        let db = bench.db(account);
-        run(async {
-            for _ in 0..40 {
-                match dice.below(20) {
-                    0 | 1 => server.lock().unwrap().forget(),
-                    2..=11 => {
-                        // Enough at once for reports of several pages.
-                        for _ in 0..=dice.below(8) {
-                            server.lock().unwrap().edit();
-                        }
-                    }
-                    _ => match round(&db, &mut mailbox).await {
-                        Ok(_) => {}
-                        // A folder may expire twice in a round while others keep changing it.
-                        Err(Stop::Server(Failure::Interrupted | Failure::Expired)) => {}
-                        Err(stop) => panic!("{case}: {stop:?}"),
-                    },
-                }
-            }
-            server.lock().unwrap().busy = false;
-            // A split report is as old as its first page, so poll once more after it.
-            for _ in 0..2 {
-                let quiet = timeout(Duration::from_secs(10), round(&db, &mut mailbox));
-                quiet.await.expect("no progress").unwrap();
-            }
-        });
-
-        let server = server.lock().unwrap();
-        for (sum, n) in seen.iter_mut().zip(server.seen) {
-            *sum += n;
-        }
         let join = if jmap { '-' } else { '/' };
-        let mut expected: Vec<_> = server
-            .mail
-            .iter()
-            .map(|(id, mail)| (format!("{}{join}{id}", server.epoch), mail.key, mail.seen))
-            .collect();
-        expected.sort_unstable();
-        let ids: Vec<_> = expected.iter().map(|(id, ..)| id.clone()).collect();
-        run(db.ask(move |store| {
-            let scope = store.bind(account, "INBOX")?;
-            let mut all = store.search(scope, "all")?;
-            all.sort_unstable();
-            assert_eq!(all, ids, "{case}");
-            for (id, key, seen) in expected {
-                assert_eq!(
-                    store.search(scope, &format!("k{key}"))?,
-                    [id.as_str()],
-                    "{case}"
-                );
-                let marks = store.marks(scope, &id)?.unwrap();
-                assert_eq!(marks.flags.contains("$seen"), seen, "{case}");
-            }
-            Ok(())
-        }))
-        .unwrap();
+        converge(&bench, account, join, &mut seen, model);
     }
     // The faults this test exists for did happen.
     println!("expired, lost, split: {seen:?}");
     assert!(seen[0] > 20 && seen[1] > 100 && seen[2] > 50, "{seen:?}");
+}
+
+/// Changes a mailbox while an account syncs it, then compares the store with the server.
+fn converge<M: Mailbox>(
+    bench: &Bench,
+    account: u64,
+    join: char,
+    seen: &mut [u32; 3],
+    connect: impl FnOnce(Arc<Mutex<Server>>) -> M,
+) {
+    let case = format!("account {account}");
+    let server = Server::new(account.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let server = Arc::new(Mutex::new(server));
+    let mut dice = Random(account ^ 0x5555);
+    let mut mailbox = connect(server.clone());
+    let db = bench.db(account);
+    run(async {
+        for _ in 0..40 {
+            match dice.below(20) {
+                0 | 1 => server.lock().unwrap().forget(),
+                2..=11 => {
+                    // Enough at once for reports of several pages.
+                    for _ in 0..=dice.below(8) {
+                        server.lock().unwrap().edit();
+                    }
+                }
+                _ => match round(&db, &mut mailbox).await {
+                    Ok(_) => {}
+                    // A folder may expire twice in a round while others keep changing it.
+                    Err(Stop::Server(Failure::Interrupted | Failure::Expired)) => {}
+                    Err(stop) => panic!("{case}: {stop:?}"),
+                },
+            }
+        }
+        server.lock().unwrap().busy = false;
+        // A split report is as old as its first page, so poll once more after it.
+        for _ in 0..2 {
+            let quiet = timeout(Duration::from_secs(10), round(&db, &mut mailbox));
+            quiet.await.expect("no progress").unwrap();
+        }
+    });
+
+    let server = server.lock().unwrap();
+    for (sum, n) in seen.iter_mut().zip(server.seen) {
+        *sum += n;
+    }
+    let mut expected: Vec<_> = server
+        .mail
+        .iter()
+        .map(|(id, mail)| (format!("{}{join}{id}", server.epoch), mail.key, mail.seen))
+        .collect();
+    expected.sort_unstable();
+    let ids: Vec<_> = expected.iter().map(|(id, ..)| id.clone()).collect();
+    run(db.ask(move |store| {
+        let scope = store.bind(account, "INBOX")?;
+        let mut all = store.search(scope, "all")?;
+        all.sort_unstable();
+        assert_eq!(all, ids, "{case}");
+        for (id, key, seen) in expected {
+            assert_eq!(
+                store.search(scope, &format!("k{key}"))?,
+                [id.as_str()],
+                "{case}"
+            );
+            let marks = store.marks(scope, &id)?.unwrap();
+            assert_eq!(marks.flags.contains("$seen"), seen, "{case}");
+        }
+        Ok(())
+    }))
+    .unwrap();
 }
 
 /// Answers from lists, and writes down every call that changes or checks a message.
@@ -535,7 +547,7 @@ async fn queue(db: &Db, payloads: &[&'static str]) -> Scope {
 
 #[test]
 fn what_is_known_about_a_write_decides_what_happens_to_it() {
-    use Failure::{Interrupted, Paused};
+    use Failure::{Expired, Interrupted, Paused};
     const SET: &str = "+$seen a";
     const CLEAR: &str = "-$seen b";
     let twice = Some(Duration::from_secs(9));
@@ -586,6 +598,16 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             &["write a", "write a", "write b"],
             Err(Stop::Server(Interrupted)),
             None,
+            &[],
+        ),
+        // The position is void, so the folder is scanned again. The queue waits for the user.
+        (
+            &[SET, CLEAR],
+            vec![Some(Written::NotSent(Expired))],
+            vec![],
+            &["write a"],
+            Ok("synced@3,review-2"),
+            Some((1, None)),
             &[],
         ),
         // Unknown, then found done.
@@ -772,6 +794,37 @@ fn unusable_pages_commit_nothing_and_never_loop() {
 }
 
 #[test]
+fn a_write_that_cannot_be_sent_does_not_stop_reading() {
+    let bench = Bench::new();
+    let db = bench.db(1);
+    let mut script = Script {
+        writes: [Some(Written::NotSent(Failure::Protocol))].into(),
+        pages: [page(
+            Coverage::Delta {
+                cursor: "s2".into(),
+                more: false,
+            },
+            vec![],
+        )]
+        .into(),
+        ..Script::default()
+    };
+    run(async {
+        let scope = queue(&db, &["+$seen a"]).await;
+        let result = round(&db, &mut script).await;
+        assert_eq!(result, Err(Stop::Server(Failure::Protocol)));
+        assert_eq!(*script.calls.lock().unwrap(), ["write a", "page"]);
+        let left = db.ask(move |store| {
+            let state = store.outstanding(scope)?.map(|(_, state)| state);
+            Ok((store.checkpoint(scope)?.revision(), state))
+        });
+        let (revision, state) = left.await.unwrap();
+        assert_eq!(revision, 2);
+        assert!(matches!(state, Some(OperationState::Pending)));
+    });
+}
+
+#[test]
 fn a_pause_holds_the_account_across_sessions() {
     let bench = Bench::new();
     let db = bench.db(1);
@@ -852,6 +905,45 @@ fn a_lost_folder_does_not_stop_the_others() {
 }
 
 #[test]
+fn a_folder_that_breaks_the_protocol_does_not_stop_the_others() {
+    struct Broken(Script);
+    impl Mailbox for Broken {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            Ok(vec!["Broken".into(), "INBOX".into()])
+        }
+        async fn page(
+            &mut self,
+            folder: &str,
+            from: Position<'_>,
+            n: usize,
+        ) -> Result<Batch, Failure> {
+            match folder {
+                "Broken" => Err(Failure::Protocol),
+                _ => self.0.page(folder, from, n).await,
+            }
+        }
+        async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
+            self.0.write(folder, change).await
+        }
+        async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure> {
+            self.0.observe(folder, id).await
+        }
+        fn disconnect(&mut self) {}
+    }
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let result = round(&db, &mut Broken(Script::default())).await;
+        assert_eq!(result, Err(Stop::Server(Failure::Protocol)));
+        let revision = db.ask(|store| {
+            let scope = store.bind(1, "INBOX")?;
+            Ok(store.checkpoint(scope)?.revision())
+        });
+        assert_eq!(revision.await.unwrap(), 1);
+    });
+}
+
+#[test]
 fn retries_grow_with_jitter_and_saturate() {
     for (attempt, max) in [(1, 1000), (2, 2000), (3, 4000), (u32::MAX, 60000)] {
         assert_eq!(backoff(attempt, 0).as_millis(), max / 2);
@@ -859,4 +951,5 @@ fn retries_grow_with_jitter_and_saturate() {
     }
 }
 
+mod imap;
 mod wire;

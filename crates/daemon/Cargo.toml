@@ -20,6 +20,8 @@ zeroize = "1.9"
 httpdate = "=1.0.4"
 reqwest = { version = "=0.13.5", default-features = false }
 serde_json = "=1.0.157"
+# Loopback IMAP only. Without the default features the adapter does its own socket I/O.
+imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
 # The TLS side of the loopback server, with the features lettre already enables.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tempfile = "3"

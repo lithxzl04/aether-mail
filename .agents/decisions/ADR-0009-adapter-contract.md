@@ -14,6 +14,6 @@
 - Supporting shared accounts later moves the pause to a login record, which is another schema change.
 - The first schema change after real mail exists must migrate. No migration has been tried yet.
 - Still undecided: how a pause ends when its delay is unreadable or far too long. This is needed before live accounts (backlog I).
-- Not covered: new dependencies for the adapters. httpdate is approved for the trials only (D26), and jmap-client and imap-next for the daemon need their own approval.
+- Not covered: new dependencies for the adapters. httpdate is approved for the trials only (D26), and jmap-client and imap-next for the daemon need their own approval. On 2026-12-22 the user approved imap-next 0.3.4 as a dev-dependency of the daemon, for its tests only. Production use stays open.
 
 Rollback: revert the schema and API change. v5 profiles are then refused.

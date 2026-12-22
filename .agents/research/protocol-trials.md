@@ -406,3 +406,16 @@ High confidence for these HTTP/1.1 scripts only. A byte limit on JSON input does
 The daemon serializes the two paths for a shared login. A scripted 503 during submission paused the account across lock and unlock. The first message stayed unknown and the next kept zero attempts. A JMAP rate limit uses the same backoff path. Only a specific rejection of the creation allows a retry. This avoids racing separate workers at the cost of delaying a send behind a long sync round.
 
 High confidence for scripted HTTP/1.1 only. No external provider or concurrent external draft editor was exercised. A normalized envelope can leave a successful send unknown. The one evidence check runs inside the original attempt. A lock or crash can end it before positive evidence arrives. See the [implementation limits](../design/submission.md#step-4--loopback-jmap-submission).
+
+## D30 • IMAP in the daemon tests
+
+2026-12-22 • [Adapter](../../crates/daemon/src/mailbox/imap.rs) and [loopback cases](../../crates/daemon/src/mailbox/tests/imap.rs) at base 4946653, with imap-next 0.3.4, imap-codec 2.0.0-alpha.10 and imap-types 2.0.0-alpha.8. Builds on D7 and D9 to D12.
+
+- **Library use.** Only the state machine is used, without its default `stream` feature, so the adapter reads the socket in 4 KiB pieces and TLS stays our choice. A response is capped at 1 MiB instead of the default 100 MiB. The library writes a range of one UID as `5`, not `5:5`.
+- **D9's cases pass.** A modseq announced before the connection ends is not used. A new UID outside the report is found through UIDNEXT. Another epoch expires the cursor and refuses to send an old intent. NOMODSEQ expires a QRESYNC cursor.
+- **Random faults.** 20 accounts per mode sync over real sockets, while a synthetic server changes messages during answers, cuts connections and changes epochs. With QRESYNC: 76 expired positions, 61 lost connections and 90 long reports. Without: 205 lost connections, with expired positions not counted. Every store matched its server at the end.
+- **Do the tests notice?** Three deliberate faults each failed a test: moving the cursor before a report ends, dating a scan from its end, and ignoring the digest. The first was caught only by the scripted case, not by the random one.
+
+Cost: 15 more packages in the lockfile, none in the installed daemon. cargo audit warns that chrono 0.4.46 is unmaintained ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)). It comes with imap-types. imap-next's last release was 2026-02-18 and its last repository push 2026-04-24, so check its maintenance again before production use.
+
+High confidence for the scripted wire cases. No real server was used. Speed, memory and large folders were not measured.

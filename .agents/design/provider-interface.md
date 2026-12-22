@@ -115,12 +115,34 @@ New messages index the subject and preview. Updates fetch only marks. A write pa
 
 Each JSON response is capped at 1 MiB before decoding. A page that repeats the anchor or claims changes without advancing its state fails. After 256 pages in one round the adapter reports an interruption, so even an alternating cursor cannot keep the driver busy forever. A large legitimate sync also pays this backoff and continues from the committed position. Test-only limits need measurement before live use.
 
+## IMAP over loopback
+
+[D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs) in daemon tests. Its only constructor takes a loopback port, and the server must greet with PREAUTH, so there is no login or TLS. Each folder that can be opened is a scope, named as the server writes it.
+
+Scan tokens and cursors are the same string: `UIDVALIDITY modseq next digest`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
+
+- **With QRESYNC,** SELECT reports flags and deletions. A report over one page keeps the old cursor until its last page (rule 2). It is held in memory and ends after at most 10,000 changes. A longer one expires the cursor. After the report only `next` moves, up to the UIDNEXT of that SELECT, so a round always ends.
+- **Without QRESYNC,** `digest` covers the UIDs and flags that were returned. Each poll reads all flags again and compares. New messages alone are a delta. Any other difference expires the cursor and scans again.
+
+Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter ignores its position and finds the deletion through the next report or digest instead. The scan is still published, and the deletion follows.
+
+A write counts as done only if the answer shows the flag on that UID, because OK alone also comes for a message that is gone. A NO without a specific code stays unknown. A UID from another epoch is never sent.
+
+The driver changed with it. `NotSent(Expired)` resets the folder, which blocks its queue for the user and scans again. `Protocol`, from a write or a page, no longer keeps the same folder's new mail or the other folders waiting. The round still ends with that error and backs off.
+
+Known limits, to settle before live accounts:
+
+- Without QRESYNC, one changed flag or deletion costs a full scan, and every poll reads all flags. A comparison with the stored UIDs needs a contract change. Gmail and other large servers without QRESYNC need it.
+- The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
+- One response that the library cannot parse stops its folder until the message is gone.
+- Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.
+
 ## Order of work
 
 1. Storage, schema v5 and v6: done.
 2. The trait in the daemon: done, still synthetic.
 3. JMAP sync and submission against loopback scripts are done ([T28 and T29](../logs/index.md)).
-4. The IMAP adapter. It needs a decision on imap-next (D7).
+4. The IMAP adapter against loopback scripts is done ([T30](../logs/index.md)), with imap-next as a dev-dependency.
 
 Live accounts remain backlog I.
 
