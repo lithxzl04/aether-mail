@@ -26,3 +26,15 @@ cargo audit
 ```
 
 The default build must link libsqlcipher. The negative control must link libsqlite3. Inspect each executable reported by Cargo with ldd. The plain build deliberately writes a disposable unguarded control before verifying that the guarded profile is never created. The encrypted build deliberately triggers page authentication errors with a wrong key and plaintext input. Only synthetic keys may be used here.
+
+## W9 inventory replacement
+
+[replace.rs](tests/replace.rs) compares full reindexing with retaining equal bodies, each with immediate or deferred deletion. The default feature uses SQLCipher. Run from experiments/storage with private synthetic fixtures in /var/tmp (override with REPLACE_DIR).
+
+```sh
+nix develop --impure --file shell.nix
+cargo test --locked --offline --test replace
+REPLACE_EXTERNAL_ONLY=1 REPLACE_N=5000 REPLACE_BATCH=25 cargo test --release --locked --offline --test replace measure -- --ignored --nocapture
+```
+
+Unset REPLACE_EXTERNAL_ONLY to include contentless FTS. REPLACE_TEXT=uniform selects T13 text. Scan pages contain 125 messages. REPLACE_BATCH controls cleanup only. After case, index, reuse and deletion mode, columns give scan total, slowest page, publish, cleanup total, slowest cleanup batch and median search before and after cleanup (ms), then final main file size (MiB). See the [proposal](../../.agents/design/inventory-replacement.md).
