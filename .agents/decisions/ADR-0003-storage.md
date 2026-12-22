@@ -6,4 +6,4 @@
 
 Use exclusive process ownership and SQLite transactions. Separate cursor invalidation from incremental changes and complete inventory publication. Preserve unknown remote outcomes across restarts. Keep protocol payloads opaque. See [implementation](../design/encrypted-storage.md) and [verification](../logs/index.md).
 
-Schema v1 is the first version. Reject unknown versions. No downgrade or destructive migration. A future change requires a verified backup, migration and restore trial. Review performance, security and retention before real mail.
+Schema v1 is the first version. Reject unknown versions. No downgrade or destructive migration. A future change requires a verified backup, migration and restore trial. Exception in [ADR-0006](ADR-0006-lock-follow-ups.md): disposable synthetic v1 profiles may be refused instead, until any profile can hold real mail. Review performance, security and retention before real mail.
