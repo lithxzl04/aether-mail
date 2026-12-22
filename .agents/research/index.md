@@ -58,3 +58,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D29 JMAP submission](protocol-trials.md#d29--jmap-submission) checks frozen draft reuse, delivery versus filing, evidence after a lost reply and a shared pause across unlock.
 
 [D30 IMAP in the daemon tests](protocol-trials.md#d30--imap-in-the-daemon-tests) covers the imap-next adapter with and without QRESYNC, random faults over sockets, and what the library costs.
+
+[D31 Login and discovery on public servers](protocol-trials.md#d31--login-and-discovery-on-public-servers) records what eight IMAP servers and Fastmail's JMAP offer before login, and how imap-next handles a password.

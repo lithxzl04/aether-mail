@@ -419,3 +419,25 @@ High confidence for scripted HTTP/1.1 only. No external provider or concurrent e
 Cost: 15 more packages in the lockfile, none in the installed daemon. cargo audit warns that chrono 0.4.46 is unmaintained ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)). It comes with imap-types. imap-next's last release was 2026-02-18 and its last repository push 2026-04-24, so check its maintenance again before production use.
 
 High confidence for the scripted wire cases. No real server was used. Speed, memory and large folders were not measured.
+
+## D31 • Login and discovery on public servers
+
+2026-12-22 • For the [connection proposal](../design/connections.md). Read from public servers before any login, with certificate checks on. No real name or credential was sent. One request per server from one place, so another region or account may differ. High confidence for what was read, none for what follows a login.
+
+**IMAP on port 993.** All eight answered with TLS 1.3 and an OK greeting.
+
+|Server|Password login|SASL-IR|QRESYNC or CONDSTORE listed|
+|---|---|---|---|
+|imap.mail.me.com (iCloud)|PLAIN|yes|neither|
+|imap.fastmail.com|PLAIN, LOGIN|yes|both|
+|imap.gmail.com|PLAIN|yes|neither|
+|imap.mail.yahoo.com|PLAIN|yes|neither, but its own XYMHIGHESTMODSEQ, UIDONLY and PARTIAL|
+|imap.gmx.com|PLAIN, LOGIN|yes|neither|
+|imap.mailbox.org, posteo.de (Dovecot)|PLAIN, LOGIN|yes|neither. The reply says that more is listed after login|
+|outlook.office365.com|none, LOGINDISABLED, XOAUTH2 only|yes|neither|
+
+**JMAP.** `api.fastmail.com/.well-known/jmap` answers 302 to `/jmap/session` on the same host. That address answers 401 with `WWW-Authenticate: Bearer` without credentials, with an invalid token and with Basic. `fastmail.com/.well-known/jmap` leads to a 404 on www.fastmail.com, so the mail domain alone does not find the server. Its SRV record names api.fastmail.com. A [report from a live account](https://github.com/huacnlee/omamail/issues/37) has `apiUrl` on phl.api.fastmail.com.
+
+**Login through imap-next 0.3.4.** A scratch program without a network drove AUTHENTICATE PLAIN. With an initial response it is one line, without one the library asks for the data after the server's `+`. OK, NO with a known code and NO with an unknown code all arrive as the same typed event with the code. The event also carries the command, password included. If a server answers an initial response with another `+`, the library asks for data again, and the adapter must not answer with the password a second time. `write_fragment` sends each written line to `tracing` at trace level, secrets included.
+
+**From documents, not tested.** RFC 8314 (TLS from the first byte), RFC 9051 §6.1.1 (PLAIN is mandatory for servers), RFC 3501 §6.2.3 (LOGIN as a last resort), RFC 5530 §3 (login codes), RFC 8620 §2.2 (discovery follows redirects, with no rule found about credentials). [iCloud](https://support.apple.com/en-us/102525): IMAP user name is the part before the @, SMTP takes the full address on port 587. [Microsoft](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-basic-authentication-exchange-online): no password login for IMAP. James and Stalwart accept Basic and Bearer for JMAP, and Cyrus documents Basic. Cyrus sends a relative `apiUrl` unless `jmap_base_url` is set.

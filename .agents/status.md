@@ -16,4 +16,4 @@ The daemon tests now also use a [JMAP adapter](design/provider-interface.md#jmap
 
 ## IMAP over loopback • 2026-12-22
 
-The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-over-loopback), with and without QRESYNC ([D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). A change that cannot be sent no longer stops its folder, or the folders after it, from syncing. The installed daemon is unchanged apart from that fix. Backlog C has no adapter left to build. Production HTTP, TLS and login are open.
+The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-over-loopback), with and without QRESYNC ([D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). A change that cannot be sent no longer stops its folder, or the folders after it, from syncing. The installed daemon is unchanged apart from that fix. Backlog C has no adapter left to build. Production TLS and login are [proposed](design/connections.md), not approved.

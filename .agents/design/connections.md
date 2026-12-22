@@ -1,0 +1,137 @@
+# Production connections: TLS, login and server pauses • proposal • 2026-12-22
+
+Not approved. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+
+Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
+
+## Decisions for the user
+
+|#|Question|Recommendation|
+|---|---|---|
+|1|Which libraries go into the installed daemon?|The ones the tests already use: imap-next, reqwest, tokio-rustls, httpdate and serde_json. Accept the chrono warning for now|
+|2|Which ways to connect to IMAP?|TLS from the first byte only, with AUTHENTICATE PLAIN. No STARTTLS and no LOGIN command|
+|3|Which hosts may receive a JMAP token or password?|The host in the account and its subdomains, over HTTPS on the same port|
+|4|How does a pause end when the delay is unreadable or very long?|Unreadable counts as 15 minutes. Longer than 24 hours counts as 24 hours. Then one normal request is made|
+|5|Accounts need more fields. Migrate the v6 schema or refuse it?|Migrate. It is the first migration, and no profile holds real mail yet|
+
+## One TLS policy
+
+One function builds one rustls configuration at unlock, for IMAP and JMAP: aws-lc-rs, TLS 1.2 and 1.3, and the system's certificate authorities through rustls-native-certs. That is what lettre builds for SMTP. lettre cannot take a finished configuration, so SMTP keeps its own copy of the same policy.
+
+- There is no plaintext constructor, in tests either. The loopback tests get TLS with the certificate the SMTP tests use, so tests and production take the same path.
+- There is no option to skip verification. A private authority belongs in the system's store.
+- Without any authority in the store every connection fails, and the account says so.
+- Revoked certificates are not detected. That is already true for SMTP, and rustls-platform-verifier would not change it on Linux.
+
+Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. The first command on a connection kept from the last round also gets 30 seconds instead of 5 minutes, because a connection that died during suspend gives no other sign.
+
+## IMAP login
+
+1. Greeting: OK goes on, BYE is `Interrupted`, and PREAUTH is `Protocol`. No account asks for a login by other means.
+2. CAPABILITY. Without `AUTH=PLAIN` the login is refused. This is what Microsoft's servers will give, because they only accept OAuth.
+3. AUTHENTICATE PLAIN, in one step if the server offers SASL-IR and in two otherwise.
+4. CAPABILITY again, because the list changes with the login. Then ENABLE QRESYNC as today.
+
+|Answer to the login|Result|
+|---|---|
+|NO with UNAVAILABLE, INUSE, LIMIT or SERVERBUG, BYE, or a lost connection|`Interrupted`, retried with backoff|
+|Any other NO, with or without a code, or BAD|`LoginRefused`, no further try until the next unlock|
+
+A server with a passing fault and no code therefore stops the account until the next unlock. The other choice is to repeat a wrong password, which can lock the account at the provider. The account shows `login-refused` either way.
+
+**Why no STARTTLS.** RFC 8314 prefers TLS from the first byte. All eight public servers in D31 offer it on port 993. STARTTLS in mail clients has a history of [injection bugs](https://nostarttls.secvuln.info/), and a PREAUTH greeting can prevent it. RFC 9051 asks clients to support both, so this is a deliberate deviation. SMTP keeps STARTTLS, because iCloud needs it.
+
+**Why no LOGIN.** RFC 3501 calls it a last resort, it is unclear for passwords outside ASCII, and every server in D31 that takes passwords offers PLAIN.
+
+## JMAP discovery and login
+
+1. The user enters the host, such as `api.fastmail.com`. There is no DNS SRV lookup: it needs a resolver library, and unauthenticated DNS would then choose who gets the secret.
+2. GET `/.well-known/jmap` with the credentials, following at most three redirects by hand.
+3. Take the account from `primaryAccounts` for mail. Today the tests pass a fixed one.
+4. Resolve `apiUrl` and `uploadUrl` against the address of the session, because Cyrus sends a relative one by default.
+
+A token is sent as `Bearer` and a password as `Basic`. Which one it is comes from the account, since Fastmail takes only tokens and self-hosted servers often take passwords.
+
+**Where the secret may go.** A redirect, `apiUrl` or `uploadUrl` must be HTTPS, without user info, on the account's port, and on its host or a subdomain. Anything else is `Protocol` and nothing is sent. The adapter's present rule, the same origin, is too strict: a Fastmail account was reported with its API on `phl.api.fastmail.com`. Downloads come from another domain there and need their own rule when message bodies are designed.
+
+The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects or retries. A user who needs a proxy cannot connect yet.
+
+## Secrets
+
+- The password or token stays in a wiped buffer for as long as the session is unlocked, because every reconnect needs it.
+- imap-next and reqwest make copies that are freed without wiping, like lettre. Core dumps are off and other processes cannot attach, which limits this but does not remove it.
+- **imap-next writes every line to its trace log, passwords included.** Nothing reads that log today. The daemon therefore depends on `tracing` with `max_level_off`, which removes all logging through it at compile time, and a test checks that level.
+
+## Failures the user can see
+
+One new failure, `Untrusted`: the certificate is invalid, expired or for another name. It is retried with backoff, because a hotel network causes it too, and shown as `untrusted-certificate`. Today a bad certificate looks like a lost connection. The same state should go to SMTP, which has the [same gap](submission.md).
+
+## How a pause ends
+
+- **Unreadable:** 15 minutes.
+- **Longer than 24 hours:** 24 hours.
+- After that the next request goes out as normal. If the server still refuses, a new pause starts. The worst case is one request per 15 minutes or per day.
+
+This removes `Pause::Unreadable` and the state that nothing could end. For comparison, urllib3 cuts a delay at 6 hours, and go-retryablehttp falls back to its own backoff if it cannot read one.
+
+**A flaw to fix with it.** A saved pause starts again in full at every unlock, because D22 trusts no clock across a restart. Someone who locks Aether every evening would never reach the end of a 24-hour pause. So save the end as wall-clock time together with the length, and wait for whichever is shorter. A clock set back cannot make the wait longer than the server asked, and a clock set forward costs one early request. The outbox already uses the wall clock for its retries.
+
+## Accounts, schema v7
+
+An account now has one SMTP server. It needs an IMAP server beside it, or a JMAP server that does both jobs:
+
+```sql
+CREATE TABLE server (
+    account INTEGER NOT NULL REFERENCES account(id),
+    protocol TEXT NOT NULL CHECK(protocol IN ('imap','smtp','jmap')),
+    host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+    starttls INTEGER NOT NULL CHECK(starttls IN (0,1)),
+    user TEXT NOT NULL,
+    PRIMARY KEY(account, protocol)
+) STRICT;
+```
+
+- Allowed sets: `smtp`, `imap` with `smtp`, or `jmap` alone. `starttls` is only allowed for `smtp`.
+- The user name belongs to the server. iCloud wants the part before the @ for IMAP and the full address for SMTP.
+- `account` keeps the address and one secret, and gains whether that is a password or a token.
+- `pause` gets the end of the pause.
+- Removing an account must also delete its synced mail, which it does not do yet.
+
+**Migration.** Existing SMTP settings move to `server` in one transaction. ADR-0003 asks for a verified backup, a migration and a restore trial, so the closed profile is copied first and the copy is opened before anything changes. The other choice, refusing v6 as every version did so far, saves that work once. But backlog I needs a tested migration anyway, and it is safest to try with synthetic data.
+
+## Libraries
+
+Third-party packages built into the daemon on Linux, counted with cargo tree:
+
+|Added|Packages|
+|---|---:|
+|Today (lettre and tokio)|63|
+|reqwest with TLS and serde_json|+25|
+|imap-next and tokio-rustls|+16|
+|All of it, with httpdate and tracing|104|
+
+`ring` stays out of the build. The lockfile also gains 14 packages, mostly for Android, which are never built here. All direct ones are MIT or Apache-2.0.
+
+- **imap-next** has had no commit since 2026-02-18, but the parser below it, imap-codec, is active (last release 2026-11-02). If imap-next is abandoned, its client part is about 1,500 lines that we could take over, and the adapter hides it from the daemon.
+- **chrono** is unmaintained but has no known vulnerability. The parser uses it for message dates, which the adapter does not request. [Removing it](https://github.com/duesee/imap-codec/pull/755) is proposed upstream.
+- **async-imap** is used by Delta Chat, but has no QRESYNC, and an [open bug](https://github.com/chatmail/async-imap/issues/151) lets a failed or cut-off answer look complete. For sync that means lost mail. Rejected.
+- **io-imap** shares the parser and has QRESYNC, but is young and mostly used by its own authors. Second choice.
+- **Plain hyper instead of reqwest** would save 13 packages and all the Android ones, but means writing connection handling again under two tested adapters. Worth another look if reqwest gets in the way.
+
+## Order of work
+
+Each step ends with the usual checks, and only uses loopback servers and synthetic secrets.
+
+1. **Storage:** schema v7, the migration with its restore trial, pause ends, and deleting synced mail with an account.
+2. **TLS and pauses:** the shared configuration, `Untrusted`, and the pause rule in the driver.
+3. **IMAP:** TLS and login. Tests: wrong certificate, wrong name, expired, no authorities, each login answer above, PREAUTH, no `AUTH=PLAIN`, login without SASL-IR, and no secret sent before the certificate is checked.
+4. **JMAP:** TLS, discovery and login. Tests: redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session.
+5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.
+
+The installed daemon still syncs no stored account after step 5. That starts with a real profile in backlog I.
+
+## Still open before a real account
+
+- **iCloud probably has no QRESYNC.** It does not list it before login, and only a login can tell for sure. Then every changed flag costs a full scan of its folder. This is the main reason to have IMAP at all, so the UID comparison (a contract change) should come right after this work.
+- **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
+- The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

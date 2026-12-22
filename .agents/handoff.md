@@ -95,9 +95,8 @@ The last step of the [order of work](design/provider-interface.md#order-of-work)
 The driver follow-up from the JMAP review is fixed: a queued write that ends in `NotSent(Protocol)` or `NotSent(Expired)` no longer holds up every pull.
 
 Open, each needing the user's decision:
-- production HTTP, TLS and login for both adapters, and whether imap-next is good enough for production (its limits are listed in the design)
+- the [connection proposal](design/connections.md), with five decisions: libraries, IMAP login, where a JMAP secret may go, how a pause ends, and migrating to schema v7
 - how to compare UIDs on large servers without QRESYNC, which needs a contract change
-- how an unreadable or very long server pause ends
 - who owns the OAuth registration (backlog H)
 
-The UI comparison (backlog G) depends on none of these. b2d0489 and later commits are not pushed.
+The UI comparison (backlog G) depends on none of these. f0578e2 and earlier are pushed.

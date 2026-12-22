@@ -11,7 +11,7 @@ All application work requires explicit implementation approval. IDs refer to pre
 |E service|C,D, [ADR-0004](decisions/ADR-0004-synthetic-daemon.md)|Synthetic daemon and lock controls implemented. Real adapters, GUI and session lifecycle remain open. [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) lock path and cancellation implemented. [W9](findings/daemon-review.md) inventory replacement fixed in schema v2 ([T17](logs/index.md)).|
 |F submission|D, SMTP review|Partial recipients and unknown outcomes never duplicate automatically. [ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved. Steps 1 (storage, T19), 2 (daemon, T21), 3 (SMTP, T23) and 4 ([loopback JMAP](design/submission.md#step-4--loopback-jmap-submission), T29) are done for synthetic accounts. Live validation remains in I.|
 |G UI comparison|B|equivalent keyboard, accessibility and hardware measurements|
-|H provider onboarding|A, registration owner|document consent and release eligibility per account. Password accounts are done ([ADR-0008](decisions/ADR-0008-account-passwords.md), T24). OAuth accounts wait for the registration owner.|
+|H provider onboarding|A, registration owner|document consent and release eligibility per account. Password accounts are done ([ADR-0008](decisions/ADR-0008-account-passwords.md), T24). Connecting and logging in to IMAP and JMAP is [proposed](design/connections.md). OAuth accounts wait for the registration owner.|
 |I live adapters|E,F,H, synthetic contracts|opt-in test accounts pass matrix|
 |J inbox and compose|E,F,G, rendering review|R1/R5 with editor crash recovery|
 |K calendar|D,H|R3 including recurrence conflicts and scheduling|
