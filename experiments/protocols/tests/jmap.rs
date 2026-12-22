@@ -6,6 +6,7 @@ use jmap_client::{
     core::{
         error::MethodErrorType,
         response::{EmailChangesResponse, MethodResponse, TaggedMethodResponse},
+        session::Session,
     },
     email::Property,
 };
@@ -82,10 +83,8 @@ async fn session() -> (Client, TcpListener) {
     session_with(|_| {}).await
 }
 
-async fn session_with(configure: impl FnOnce(&mut Value)) -> (Client, TcpListener) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let mut session = json!({
+fn session_document(url: &str) -> Value {
+    json!({
         "capabilities": {(CORE): {"maxSizeUpload":4096,"maxConcurrentUpload":1,
             "maxSizeRequest":8192,"maxConcurrentRequests":1,"maxCallsInRequest":3,
             "maxObjectsInGet":125,"maxObjectsInSet":125,"collationAlgorithms":[]}, (MAIL):{}},
@@ -97,7 +96,13 @@ async fn session_with(configure: impl FnOnce(&mut Value)) -> (Client, TcpListene
         "primaryAccounts":{(MAIL):"a"}, "username":"synthetic", "state":"session",
         "apiUrl":format!("{url}/api"), "downloadUrl":format!("{url}/blob/{{accountId}}/{{blobId}}"),
         "uploadUrl":format!("{url}/upload/{{accountId}}"), "eventSourceUrl":format!("{url}/events")
-    });
+    })
+}
+
+async fn session_with(configure: impl FnOnce(&mut Value)) -> (Client, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut session = session_document(&url);
     configure(&mut session);
     let session = session.to_string();
     let connect = Client::new()
@@ -332,6 +337,8 @@ async fn download_buffers_past_local_limit_even_without_content_length() {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
+    SessionChanged,
+    Unavailable,
     UnexpectedResponse,
     TooLarge,
     Interrupted,
@@ -494,19 +501,18 @@ async fn json_requires_complete_bounded_body_before_decoding() {
 // D17 fallback for servers that cannot fit D15's three calls in a request.
 async fn single(
     http: &reqwest::Client,
-    client: &Client,
+    session: &Session,
     mut request: jmap_client::core::request::Request<'_>,
-) -> Option<TaggedMethodResponse> {
-    let session = client.session();
-    let core = session.core_capabilities()?;
+) -> Result<TaggedMethodResponse, Failure> {
+    let core = session.core_capabilities().ok_or(Failure::Unavailable)?;
     request.using = vec![URI::Core, URI::Mail];
-    let bytes = serde_json::to_vec(&request).ok()?;
+    let bytes = serde_json::to_vec(&request).map_err(|_| Failure::UnexpectedResponse)?;
     if request.method_calls.len() != 1
         || core.max_calls_in_request() == 0
         || core.max_concurrent_requests() == 0
         || bytes.len() > core.max_size_request()
     {
-        return None;
+        return Err(Failure::Unavailable);
     }
     let response = http
         .post(session.api_url())
@@ -514,42 +520,57 @@ async fn single(
         .body(bytes)
         .send()
         .await
-        .ok()?;
-    let (body, _) = bounded(response, 1024 * 1024, Vec::new()).await.ok()?;
+        .map_err(|_| Failure::Interrupted)?;
+    let (body, _) = bounded(response, 1024 * 1024, Vec::new()).await?;
     let decoded: jmap_client::core::response::Response<TaggedMethodResponse> =
-        serde_json::from_slice(&body).ok()?;
-    if decoded.session_state() != session.state() {
-        return None;
+        serde_json::from_slice(&body).map_err(|_| Failure::UnexpectedResponse)?;
+    let changed = decoded.session_state() != session.state();
+    let [reply]: [_; 1] = decoded
+        .unwrap_method_responses()
+        .try_into()
+        .map_err(|_| Failure::UnexpectedResponse)?;
+    if reply.call_id() != "s0" {
+        return Err(Failure::UnexpectedResponse);
     }
-    let [reply]: [_; 1] = decoded.unwrap_method_responses().try_into().ok()?;
-    (reply.call_id() == "s0").then_some(reply)
+    if changed {
+        return Err(Failure::SessionChanged);
+    }
+    Ok(reply)
 }
 
-async fn split_page(client: &Client, current: &View) -> Option<View> {
+async fn split_page(client: &Client, session: &Session, current: &View) -> Result<View, Failure> {
     // Saved local bindings in this fixture. Missing accounts never fall back to a primary.
     let account = match current.checkpoint.scope().account {
         1 => "a",
         2 => "shared",
-        _ => return None,
+        _ => return Err(Failure::Unavailable),
     };
-    let session = client.session();
-    if !session.has_capability(MAIL) || session.account(account)?.capability(MAIL).is_none() {
-        return None;
+    if !session.has_capability(MAIL)
+        || session
+            .account(account)
+            .and_then(|a| a.capability(MAIL))
+            .is_none()
+    {
+        return Err(Failure::Unavailable);
     }
-    let limit = session.core_capabilities()?.max_objects_in_get().min(125);
+    let limit = session
+        .core_capabilities()
+        .ok_or(Failure::Unavailable)?
+        .max_objects_in_get()
+        .min(125);
     if limit == 0 {
-        return None;
+        return Err(Failure::Unavailable);
     }
     let http = transport();
     let mut request = client.build().account_id(account);
-    let before = current.checkpoint.cursor()?;
+    let before = current.checkpoint.cursor().ok_or(Failure::Unavailable)?;
     request.changes_email(before).max_changes(limit);
-    let page = single(&http, client, request)
+    let page = single(&http, session, request)
         .await?
         .unwrap_changes_email()
-        .ok()?;
+        .map_err(|_| Failure::UnexpectedResponse)?;
     if page.account_id() != account || page.old_state() != before || page.total_changes() > limit {
-        return None;
+        return Err(Failure::UnexpectedResponse);
     }
     let mut inbox = current.inbox.clone();
     let mut ids = page.created().to_vec();
@@ -561,10 +582,11 @@ async fn split_page(client: &Client, current: &View) -> Option<View> {
         get.get_email()
             .ids(&ids)
             .properties([Property::Id, Property::MailboxIds]);
-        let reply = single(&http, client, get).await?;
-        merge_get(&mut inbox, account, reply, &ids, page.destroyed())?;
+        let reply = single(&http, session, get).await?;
+        merge_get(&mut inbox, account, reply, &ids, page.destroyed())
+            .ok_or(Failure::UnexpectedResponse)?;
     }
-    finish_page(current, &current.checkpoint, &page, inbox)
+    finish_page(current, &current.checkpoint, &page, inbox).ok_or(Failure::UnexpectedResponse)
 }
 
 fn shared_view() -> View {
@@ -632,9 +654,9 @@ async fn shared_mail_uses_its_own_account_on_both_requests() {
                 }
             }
         };
-        let (_, result) = tokio::join!(server, split_page(&client, &current));
+        let (_, result) = tokio::join!(server, split_page(&client, &session, &current));
         if source == "a" {
-            assert!(result.is_none());
+            assert!(matches!(result, Err(Failure::UnexpectedResponse)));
         } else {
             let next = result.unwrap();
             assert_eq!(next.inbox, BTreeSet::from(["A".into()]));
@@ -675,10 +697,11 @@ async fn unavailable_mail_or_impossible_limits_send_no_request() {
             }
         })
         .await;
+        let session = client.session();
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("unexpected request for {key}"),
-            result = split_page(&client, &current) => assert!(result.is_none(),"{key}"),
+            result = split_page(&client, &session, &current) => assert!(matches!(result, Err(Failure::Unavailable)), "{key}"),
         }
     }
 }
@@ -687,10 +710,18 @@ async fn unavailable_mail_or_impossible_limits_send_no_request() {
 async fn invalid_changes_never_trigger_a_followup_get() {
     let (client, listener) = session_with(small_server).await;
     let current = shared_view();
-    for (path, bad) in [
-        ("/sessionState", json!("changed")),
-        ("/methodResponses/0/1/accountId", json!("a")),
-        ("/methodResponses/0/1/created", json!(["A", "B", "C"])),
+    for (path, bad, expected) in [
+        ("/sessionState", json!("changed"), Failure::SessionChanged),
+        (
+            "/methodResponses/0/1/accountId",
+            json!("a"),
+            Failure::UnexpectedResponse,
+        ),
+        (
+            "/methodResponses/0/1/created",
+            json!(["A", "B", "C"]),
+            Failure::UnexpectedResponse,
+        ),
     ] {
         let mut reply = json!({"sessionState":"session","methodResponses":[["Email/changes",{
             "accountId":"shared","oldState":"before","newState":"page","hasMoreChanges":false,
@@ -700,10 +731,149 @@ async fn invalid_changes_never_trigger_a_followup_get() {
             serve(&listener, "POST /api", &reply.to_string(), false).await;
             listener.accept().await.unwrap();
         };
+        let session = client.session();
         tokio::select! {
             biased;
             _ = server => panic!("unexpected followup for {path}"),
-            result = split_page(&client, &current) => assert!(result.is_none(),"{path}"),
+            result = split_page(&client, &session, &current) => assert_eq!(result.err(), Some(expected), "{path}"),
         }
+    }
+}
+
+// D18 retries only a read and only once. Keep discovery separate from the client's cached URLs.
+async fn recover_page(
+    client: &Client,
+    session: &mut Session,
+    current: &View,
+) -> Result<View, Failure> {
+    match split_page(client, session, current).await {
+        Err(Failure::SessionChanged) => {}
+        result => return result,
+    }
+    let response = transport()
+        .get(client.session_url())
+        .send()
+        .await
+        .map_err(|_| Failure::Interrupted)?;
+    let (bytes, _) = bounded(response, 1024 * 1024, Vec::new()).await?;
+    let fresh: Session = serde_json::from_slice(&bytes).map_err(|_| Failure::UnexpectedResponse)?;
+    if fresh.state() == session.state()
+        || fresh.api_url() != session.api_url()
+        || fresh.username() != session.username()
+    {
+        return Err(Failure::UnexpectedResponse);
+    }
+    *session = fresh;
+    split_page(client, session, current).await
+}
+
+async fn changes_reply(listener: &TcpListener, state: &str, limit: usize, id: &str) {
+    let body = json!({"sessionState":state,"methodResponses":[["Email/changes",{
+        "accountId":"shared","oldState":"before","newState":id,"hasMoreChanges":false,
+        "created":[id],"updated":[],"destroyed":[]},"s0"]]})
+    .to_string();
+    let wire = serve(listener, "POST /api", &body, false).await;
+    assert_eq!(
+        wire["methodCalls"],
+        json!([["Email/changes",
+        {"accountId":"shared","sinceState":"before","maxChanges":limit},"s0"]])
+    );
+}
+
+async fn get_reply(listener: &TcpListener, id: &str) {
+    let body = json!({"sessionState":"fresh","methodResponses":[["Email/get",{
+        "accountId":"shared","state":"later","list":[{"id":id,"mailboxIds":{"inbox":true}}],
+        "notFound":[]},"s0"]]})
+    .to_string();
+    let wire = serve(listener, "POST /api", &body, false).await;
+    let call = &wire["methodCalls"][0];
+    assert_eq!(call[0], "Email/get");
+    assert_eq!(call[1]["accountId"], "shared");
+    assert_eq!(call[1]["ids"], json!([id]));
+}
+
+fn refreshed_document(listener: &TcpListener) -> Value {
+    let mut doc = session_document(&format!("http://{}", listener.local_addr().unwrap()));
+    small_server(&mut doc);
+    doc["state"] = json!("fresh");
+    doc["capabilities"][CORE]["maxObjectsInGet"] = json!(1);
+    doc
+}
+
+#[tokio::test]
+async fn changed_session_during_get_restarts_from_the_original_cursor() {
+    let (client, listener) = session_with(small_server).await;
+    let mut session = (*client.session()).clone();
+    let current = shared_view();
+    let server = async {
+        changes_reply(&listener, "session", 2, "discarded").await;
+        get_reply(&listener, "discarded").await;
+        let fresh = refreshed_document(&listener).to_string();
+        serve(&listener, "GET /.well-known/jmap", &fresh, true).await;
+        changes_reply(&listener, "fresh", 1, "kept").await;
+        get_reply(&listener, "kept").await;
+    };
+    let (_, result) = tokio::join!(server, recover_page(&client, &mut session, &current));
+    let next = result.unwrap();
+    assert_eq!(next.inbox, BTreeSet::from(["B".into(), "kept".into()]));
+    assert_eq!(next.checkpoint.cursor(), Some("kept"));
+    assert_eq!(
+        next.checkpoint.revision(),
+        current.checkpoint.revision() + 1
+    );
+    assert_eq!(session.state(), "fresh");
+}
+
+#[tokio::test]
+async fn rediscovery_rechecks_access_and_stops_after_one_replay() {
+    let (client, listener) = session_with(small_server).await;
+    let current = shared_view();
+    for (case, expected) in [
+        ("removed", Failure::Unavailable),
+        ("revoked", Failure::Unavailable),
+        ("tooSmall", Failure::Unavailable),
+        ("endpoint", Failure::UnexpectedResponse),
+        ("identity", Failure::UnexpectedResponse),
+        ("unchanged", Failure::UnexpectedResponse),
+        ("oversized", Failure::TooLarge),
+        ("truncated", Failure::Interrupted),
+        ("changedAgain", Failure::SessionChanged),
+    ] {
+        let mut session = (*client.session()).clone();
+        let server = async {
+            changes_reply(&listener, "fresh", 2, "discarded").await;
+            let mut doc = refreshed_document(&listener);
+            match case {
+                "removed" => {
+                    doc["accounts"].as_object_mut().unwrap().remove("shared");
+                }
+                "revoked" => doc["accounts"]["shared"]["accountCapabilities"] = json!({}),
+                "tooSmall" => doc["capabilities"][CORE]["maxSizeRequest"] = json!(1),
+                "endpoint" => {
+                    doc["apiUrl"] =
+                        json!(format!("http://{}/other", listener.local_addr().unwrap()))
+                }
+                "identity" => doc["username"] = json!("other"),
+                "unchanged" => doc["state"] = json!("session"),
+                "oversized" | "truncated" => {
+                    let length = if case == "oversized" {
+                        1024 * 1024 + 1
+                    } else {
+                        256
+                    };
+                    let wire = format!("Content-Length: {length}\r\n\r\n{{");
+                    serve_wire(&listener, "GET /.well-known/jmap", &wire, false).await;
+                    return;
+                }
+                "changedAgain" => {}
+                _ => unreachable!(),
+            }
+            serve(&listener, "GET /.well-known/jmap", &doc.to_string(), false).await;
+            if case == "changedAgain" {
+                changes_reply(&listener, "newer", 1, "alsoDiscarded").await;
+            }
+        };
+        let (_, result) = tokio::join!(server, recover_page(&client, &mut session, &current));
+        assert_eq!(result.err(), Some(expected), "{case}");
     }
 }

@@ -186,3 +186,15 @@ High confidence for these fixtures. Prefer evaluating this reader with typed res
 **Compatibility finding.** [RFC 8621 §1.3.1](https://www.rfc-editor.org/rfc/rfc8621.html#section-1.3.1) permits null maxMailboxDepth for unlimited depth. [MailCapabilities](https://docs.rs/crate/jmap-client/0.4.5/source/src/email/mod.rs) expects an integer. The [untagged enum](https://docs.rs/crate/jmap-client/0.4.5/source/src/core/session.rs) decoded the numeric fixture as Mail and the null variant as Empty. The key survived, but typed permissions and limits disappeared. The trial uses key presence for reads. Validate the raw capability object before relying on those settings for writes.
 
 No automatic session refresh, request subdivision for long IDs, production error classification or durable commit in this trial. A changed session needs rediscovery and account revalidation before replay. Test account removal and changed limits during refresh next.
+
+## D18 • JMAP session rediscovery
+
+2026-12-22 • [Loopback tests](../../experiments/protocols/tests/jmap.rs) extending D17 at c526b1e, jmap-client 0.4.5. [RFC 8620 §3.4](https://www.rfc-editor.org/rfc/rfc8620.html#section-3.4) uses sessionState to signal changes to discovery metadata. Email/changes newState tracks a different resource. Never substitute one for the other.
+
+The pinned [Client::refresh_session](https://docs.rs/crate/jmap-client/0.4.5/source/src/client.rs) collects the response before deserialization. It replaces the session object while Client::send still reads a separately cached API URL. The trial uses the initial client's request builder with explicit account IDs and D16's bounded HTTP reader for API calls and rediscovery. The fixture pins the initial API URL and username and rejects any change to either as a conservative trial policy. Username comparison alone cannot authenticate an identity.
+
+A change observed during Email/get invalidates the entire in-memory page. Refetch from the original discovery URL with redirects disabled, check the saved account and Mail access again, recompute the page limit and restart Email/changes at the last committed cursor. Allow one replay of these reads. There is no replay policy here for writes or submissions.
+
+The tests check that reducing maxObjectsInGet from two to one changes the replay request. Only the replacement result reached the inbox and the checkpoint revision increased once. Negative fixtures cover a removed shared account, revoked Mail, insufficient request bytes, changed API path or username, unchanged discovery state, oversized or truncated discovery and another session change during replay.
+
+Limited to synthetic HTTP/1.1 and an in-memory checkpoint. The initial client discovery still uses the pinned helper. Live TLS, credential binding, endpoint changes, concurrent refresh, persistent recovery and account-level failure reporting remain open.

@@ -31,3 +31,5 @@ Page caps (125 changes or 1 MiB) are a written contract only. Never use real mai
 [D16 bounded reads](research/protocol-trials.md#d16--bounded-jmap-response-bodies) reused the existing reqwest package in the isolated tests. All 21 automated protocol tests passed.
 
 [D17 shared accounts](research/protocol-trials.md#d17--shared-accounts-and-small-jmap-limits) tested one-method requests and cross-account rejection. All 24 automated protocol tests passed. Null maxMailboxDepth loses typed Mail settings in jmap-client 0.4.5. Next candidate is session rediscovery with account removal and smaller limits before replay. Production integration, encrypted blob staging and new packages remain outside this trial.
+
+[D18 session rediscovery](research/protocol-trials.md#d18--jmap-session-rediscovery) completed the D17 follow-up. The read model refetches once, checks access again and replays from the original cursor under the new limits. All 26 automated protocol tests passed. Next candidate for backlog C is partial Email/set results and stateMismatch recovery with synthetic pending intent. D18 replay applies only to reads.

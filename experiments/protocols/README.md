@@ -20,3 +20,5 @@ Run `cargo test --locked --offline --test smtp` for the synthetic SMTP scripts. 
 See [evaluation and limitations](../../.agents/research/protocol-trials.md). The main application build excludes this workspace.
 
 D17 runs in the same JMAP test target. It exercises a read-only shared account with one method per request. A passing characterization also confirms that jmap-client 0.4.5 loses typed Mail details for a null mailbox depth.
+
+D18 uses the same target. The server changes session state between Email/changes and Email/get. The reader discards that page, fetches the session again and gets one chance to replay with tighter limits. Other scripts cover account removal, lost Mail access, unusable settings, incomplete discovery and repeated changes.

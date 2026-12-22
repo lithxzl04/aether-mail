@@ -32,3 +32,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D16 Bounded JMAP response bodies](protocol-trials.md#d16--bounded-jmap-response-bodies) tests early rejection, interruption and staging failure.
 
 [D17 Shared accounts and small JMAP limits](protocol-trials.md#d17--shared-accounts-and-small-jmap-limits) covers split requests, account checks and nullable Mail capability loss.
+
+[D18 JMAP session rediscovery](protocol-trials.md#d18--jmap-session-rediscovery) covers read replay after a limit change and rejection after access loss.
