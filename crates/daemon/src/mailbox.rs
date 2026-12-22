@@ -77,6 +77,7 @@ pub enum Failure {
 /// What is known about a change that was asked for. There is no plain error, because it would
 /// not say whether the change may have happened.
 #[cfg_attr(not(test), expect(dead_code, reason = "made by real adapters"))]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum Written {
     /// The server confirmed this exact change.
     Done,
@@ -534,3 +535,6 @@ pub fn synthetic() -> Vec<(u64, Synthetic)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod jmap;

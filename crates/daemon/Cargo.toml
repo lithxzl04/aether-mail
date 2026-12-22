@@ -16,6 +16,10 @@ tokio = { version = "1.55", default-features = false, features = ["rt", "sync", 
 zeroize = "1.9"
 
 [dev-dependencies]
+# Loopback JMAP only. Keep HTTP retries, redirects, proxies and TLS out of the fixture.
+httpdate = "=1.0.4"
+reqwest = { version = "=0.13.5", default-features = false }
+serde_json = "=1.0.157"
 # The TLS side of the loopback server, with the features lettre already enables.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tempfile = "3"

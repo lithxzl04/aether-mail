@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md). The storage half exists (schema v5, [T26](../logs/index.md)). The trait and the sync task are in the daemon ([T27](../logs/index.md)), with a synthetic adapter only. [ADR-0010](../decisions/ADR-0010-refused-changes.md) amended it. It replaces the short proposal that stood here. Evidence: protocol trials [D9 to D27](../research/protocol-trials.md), [provider study](../research/providers.md) and the [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). It covers mail over JMAP and IMAP. Gmail and Graph are expected to fit but are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The installed daemon uses synthetic mailboxes. Its tests also exercise [JMAP over loopback](#jmap-over-loopback). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -105,11 +105,21 @@ Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 
 Attachments and message bodies on demand need their own design before `content` is built.
 
+## JMAP over loopback
+
+[D28](../research/protocol-trials.md#d28--jmap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/jmap.rs) in daemon tests. Its only constructor accepts a loopback port and a fixed JMAP account ID. Discovery must return that same account with Mail capability and an API URL on the same origin. The single scope is the account's Email collection. IDs are stored as `accountId/emailId` and membership lives in `Marks`, so a move is one update.
+
+The first empty Email/get captures the Email state. Email/query sorts by receivedAt and continues from `anchor:state`. Only a complete scan publishes the state. A short page respects a server-clamped limit. Email/changes requests at most the smaller of the driver limit and maxObjectsInGet. Each call has a single method. A change in session state discards the uncommitted read page and allows one replay from its original position under fresh limits. A changed session never triggers a write replay.
+
+New messages index the subject and preview. Updates fetch only marks. A write patches one lowercase keyword, clearing with null. A lost or ambiguous reply leaves the claim uncertain for a separate observation. The driver owns cancellation, durability, backoff and the saved server pause.
+
+Each JSON response is capped at 1 MiB before decoding. A page that repeats the anchor or claims changes without advancing its state fails. After 256 pages in one round the adapter reports an interruption, so even an alternating cursor cannot keep the driver busy forever. A large legitimate sync also pays this backoff and continues from the committed position. Test-only limits need measurement before live use.
+
 ## Order of work
 
 1. Storage, schema v5 and v6: done.
 2. The trait in the daemon: done, still synthetic.
-3. The JMAP adapter against the loopback scripts, then F step 4.
+3. The JMAP adapter against the loopback scripts is done ([T28](../logs/index.md)). Next is F step 4, JMAP submission.
 4. The IMAP adapter. It needs a decision on imap-next (D7).
 
 Live accounts remain backlog I.

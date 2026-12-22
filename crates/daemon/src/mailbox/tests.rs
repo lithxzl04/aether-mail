@@ -854,3 +854,5 @@ fn retries_grow_with_jitter_and_saturate() {
         assert_eq!(backoff(attempt, max as u64 / 2).as_millis(), max);
     }
 }
+
+mod wire;

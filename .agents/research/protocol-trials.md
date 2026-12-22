@@ -371,3 +371,26 @@ Mutation checks, in scratch copies. Each failed the trial: the new IMAP cursor o
 **Update, schema v5 ([T26](../logs/index.md)).** The trial now keeps the read flag in marks instead of the text, and deltas send marks alone for messages that existed at the cursor. No page was refused for marking an unknown message, so both cursors kept rule 2. The store can now release a claimed intent, and the test of that gap became a test of the release.
 
 Limits. No async, cancellation, network or timing. Writes, content download and scope discovery are written in the contract but not exercised here. The JMAP model returns changes oldest first, although servers may start with the newest. IMAP servers without QRESYNC, and `EXPUNGE` during a scan (D11), are not modelled. Bodies are one short line, and the 1 MiB cap is checked but not tested.
+
+## D28 • JMAP in the daemon tests
+
+2026-12-22 • [Adapter](../../crates/daemon/src/mailbox/jmap.rs) and [HTTP scripts](../../crates/daemon/src/mailbox/tests/wire.rs) on b2d0489. The user directed the dependency review and JMAP adapter work. Scope is the loopback step of [ADR-0009](../decisions/ADR-0009-adapter-contract.md). All three dependencies are for tests only. Live transport, credentials and production library adoption remain open.
+
+### Dependency review
+
+Checked the unpacked crates, local crates.io index, both lockfiles and RustSec. Dates below are the pinned releases' publication dates. All four direct candidates declare MIT OR Apache-2.0 and the index showed none yanked.
+
+|Candidate|Decision for this step|
+|---|---|
+|[jmap-client 0.4.5](https://github.com/stalwartlabs/jmap-client), Nov 29|Keep in the isolated trials. Typed replies are useful but its `src/client.rs` collects discovery and API bodies before parsing, too late for the D16 limit. D17 and D19 also found nullable capability loss and a false keyword removal value. Depends on [unmaintained chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) and enables TLS and HTTP/2 on reqwest.|
+|[reqwest 0.13.5](https://github.com/seanmonstar/reqwest), Sep 8|Use the underlying async client directly, defaults off. [Read chunks](https://docs.rs/reqwest/latest/reqwest/struct.Response.html#method.chunk) before appending and [disable retries](https://docs.rs/reqwest/latest/reqwest/retry/fn.never.html). No proxy, redirects or TLS on this loopback-only port. Avoids writing an HTTP parser.|
+|[serde_json 1.0.157](https://github.com/serde-rs/json), Dec 7|Decode the bounded input and check the fields used by each method. Includes fixes for [0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) and [0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html). Dynamic values require manual validation and collapse repeated object keys. Revisit strict decoding before live use.|
+|[httpdate 1.0.4](https://docs.rs/httpdate/1.0.4/httpdate/), Dec 14|Retain D26's parser and server-clock rule. No runtime dependencies. Its previous release was in 2023.|
+
+The root lockfile adds 32 packages. Each version and checksum already appeared in experiments/protocols. All added manifests declare MIT, Apache-2.0 or a choice of both. The only new `links` key is in wasm-bindgen-shared for a different target. No added Linux native library. The direct versions compiled on the pinned toolchain. Recheck the advisories, licenses, feature graph and native TLS costs before promotion to runtime dependencies.
+
+### Evidence and gaps
+
+The [driver](../../crates/daemon/src/mailbox.rs) now runs the wire adapter against the real encrypted store in tests. A partial scan stays hidden after interruption. A wrong-account hydration reply preserves the old cursor and the message that a pending deletion would remove. The retry advances through an intermediate cursor. A lost flag-write reply triggers rediscovery and readback before a later edit. The scripts also check [overlapping change lists](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.2), [anchor paging](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.5), [keyword syntax](https://www.rfc-editor.org/rfc/rfc8621.html#section-4), changed sessions, account removal, ambiguous receipts, pauses and a valid chunked response at 1 MiB and one byte over it.
+
+High confidence for these HTTP/1.1 scripts only. A byte limit on JSON input does not measure peak memory or bound total cached mail. No live authentication, TLS, provider interoperability, shared accounts, full bodies, attachments or JMAP submission in this step.

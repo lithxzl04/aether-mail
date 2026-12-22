@@ -1,0 +1,505 @@
+//! JMAP Mail over loopback only. One Email state per account, with mailbox membership in
+//! Marks. See ADR-0009 and trials D15–27. No credentials or provider URLs in this trial.
+use super::{
+    Batch, Coverage, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES, Position, Refusal,
+    Written,
+};
+use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol};
+use reqwest::{Client, RequestBuilder, Url, header, redirect, retry};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, time::Duration};
+
+const CORE: &str = "urn:ietf:params:jmap:core";
+const MAIL: &str = "urn:ietf:params:jmap:mail";
+// Even a server cycling through distinct anchors must eventually yield to the driver.
+pub(super) const PAGES_PER_ROUND: usize = 256;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+pub(super) struct Jmap {
+    port: u16,
+    account: String,
+    session: Option<Session>,
+    pages_left: usize,
+}
+
+struct Session {
+    http: Client,
+    api: Url,
+    account: String,
+    state: String,
+    stale: bool,
+    max_get: usize,
+    max_request: usize,
+    writable: bool,
+}
+
+fn id(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn keyword(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase() && !b"(){]%*\"\\".contains(&b))
+}
+
+fn string(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Protocol)
+}
+
+fn ids(value: &Value, limit: usize) -> Result<Vec<&str>> {
+    let list = value
+        .as_array()
+        .filter(|l| l.len() <= limit)
+        .ok_or(Protocol)?;
+    let mut seen = BTreeSet::new();
+    list.iter()
+        .map(|v| {
+            let key = string(v)?;
+            (id(key) && seen.insert(key)).then_some(key).ok_or(Protocol)
+        })
+        .collect()
+}
+
+fn marks(email: &Value) -> Result<Marks> {
+    let names = |field: &str, valid: fn(&str) -> bool| -> Result<BTreeSet<String>> {
+        let map = email[field].as_object().ok_or(Protocol)?;
+        if map.iter().any(|(key, value)| !valid(key) || value != true) {
+            return Err(Protocol);
+        }
+        Ok(map.keys().cloned().collect())
+    };
+    let mailboxes = names("mailboxIds", id)?;
+    if mailboxes.is_empty() {
+        return Err(Protocol);
+    }
+    Ok(Marks {
+        mailboxes,
+        flags: names("keywords", keyword)?,
+    })
+}
+
+// D26. Measure both dates on the server clock and reject ambiguous headers.
+fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let one = |name| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    if !headers.contains_key(header::RETRY_AFTER) {
+        return Some(Duration::ZERO);
+    }
+    let value = one(header::RETRY_AFTER)?;
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        let wait = Duration::from_secs(value.parse().ok()?);
+        return (wait.as_millis() <= i64::MAX as u128).then_some(wait);
+    }
+    let sent = httpdate::parse_http_date(one(header::DATE)?).ok()?;
+    let until = httpdate::parse_http_date(value).ok()?;
+    Some(until.duration_since(sent).unwrap_or_default())
+}
+
+async fn exchange(request: RequestBuilder) -> Result<Value> {
+    let mut response = request.send().await.map_err(|_| Interrupted)?;
+    match response.status().as_u16() {
+        200 => {}
+        401 => return Err(LoginRefused),
+        403 => return Err(AccessLost),
+        429 | 503 => return Err(Paused(retry_after(response.headers()))),
+        500..=599 => return Err(Interrupted),
+        _ => return Err(Protocol),
+    }
+    let headers = response.headers();
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || response
+            .content_length()
+            .is_some_and(|len| len > PAGE_BYTES as u64)
+        || (response.content_length().is_none() && !headers.contains_key(header::TRANSFER_ENCODING))
+    {
+        return Err(Protocol);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Interrupted)? {
+        if chunk.len() > PAGE_BYTES - bytes.len() {
+            return Err(Protocol);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Protocol)
+}
+
+impl Jmap {
+    pub(super) fn loopback(port: u16, account: &str) -> Self {
+        Self {
+            port,
+            account: account.to_owned(),
+            session: None,
+            pages_left: PAGES_PER_ROUND,
+        }
+    }
+
+    async fn connect(&mut self, folder: &str) -> Result<&mut Session> {
+        if folder != self.account || !id(folder) {
+            return Err(AccessLost);
+        }
+        if self.session.as_ref().is_none_or(|s| s.stale) {
+            self.session = Some(Session::discover(self.port, folder).await?);
+        }
+        self.session.as_mut().ok_or(Interrupted)
+    }
+}
+
+impl Session {
+    async fn discover(port: u16, account: &str) -> Result<Self> {
+        let http = Client::builder()
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .retry(retry::never())
+            .timeout(super::CALL_LIMIT)
+            .build()
+            .map_err(|_| Interrupted)?;
+        let origin = Url::parse(&format!("http://127.0.0.1:{port}/.well-known/jmap"))
+            .map_err(|_| Protocol)?;
+        let doc = exchange(http.get(origin.clone())).await?;
+        let api = Url::parse(string(&doc["apiUrl"])?).map_err(|_| Protocol)?;
+        if api.origin() != origin.origin()
+            || !api.username().is_empty()
+            || api.password().is_some()
+            || api.fragment().is_some()
+        {
+            return Err(Protocol);
+        }
+        let remote = &doc["accounts"][account];
+        if !doc["capabilities"][MAIL].is_object()
+            || !remote["accountCapabilities"][MAIL].is_object()
+        {
+            return Err(AccessLost);
+        }
+        let core = &doc["capabilities"][CORE];
+        let positive = |key: &str| core[key].as_u64().filter(|n| *n > 0).ok_or(Protocol);
+        positive("maxConcurrentRequests")?;
+        positive("maxCallsInRequest")?;
+        positive("maxObjectsInSet")?;
+        Ok(Self {
+            http,
+            api,
+            account: account.to_owned(),
+            state: string(&doc["state"])?.to_owned(),
+            stale: false,
+            max_get: positive("maxObjectsInGet")? as usize,
+            max_request: positive("maxSizeRequest")? as usize,
+            writable: !remote["isReadOnly"].as_bool().ok_or(Protocol)?,
+        })
+    }
+
+    fn request(&self, method: &str, mut args: Value) -> Result<RequestBuilder> {
+        args["accountId"] = json!(self.account);
+        let body = json!({"using":[CORE, MAIL], "methodCalls":[[method,args,"0"]]}).to_string();
+        if body.len() > self.max_request.min(PAGE_BYTES) {
+            return Err(Protocol);
+        }
+        Ok(self
+            .http
+            .post(self.api.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body))
+    }
+
+    // A changed session invalidates a read. A valid write receipt still counts (D18, D19).
+    fn unpack(&mut self, mut envelope: Value, method: &str) -> Result<(bool, Value)> {
+        self.stale = string(&envelope["sessionState"])? != self.state;
+        let [response] = envelope["methodResponses"]
+            .as_array_mut()
+            .ok_or(Protocol)?
+            .as_mut_slice()
+        else {
+            return Err(Protocol);
+        };
+        let [name, args, tag] = response.as_array_mut().ok_or(Protocol)?.as_mut_slice() else {
+            return Err(Protocol);
+        };
+        if tag != "0" || !args.is_object() {
+            return Err(Protocol);
+        }
+        if name == "error" {
+            return Ok((true, args.take()));
+        }
+        if name != method || args["accountId"] != self.account {
+            return Err(Protocol);
+        }
+        Ok((false, args.take()))
+    }
+
+    async fn read(&mut self, method: &str, args: Value) -> Result<Value> {
+        let envelope = exchange(self.request(method, args)?).await?;
+        let (error, reply) = self.unpack(envelope, method)?;
+        if self.stale {
+            return Err(Interrupted);
+        }
+        if error {
+            return Err(match string(&reply["type"])? {
+                "cannotCalculateChanges" | "anchorNotFound" => Expired,
+                "accountNotFound" | "accountNotSupportedByMethod" | "forbidden" => AccessLost,
+                "serverUnavailable" | "serverFail" => Interrupted,
+                _ => Protocol,
+            });
+        }
+        Ok(reply)
+    }
+
+    // Require exactly one answer per requested id, including notFound (ADR-0009).
+    async fn get(&mut self, wanted: &[&str], text: bool) -> Result<Vec<(String, Item)>> {
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut properties = vec!["id", "keywords", "mailboxIds"];
+        if text {
+            properties.extend(["subject", "preview"]);
+        }
+        let reply = self
+            .read("Email/get", json!({"ids":wanted,"properties":properties}))
+            .await?;
+        string(&reply["state"])?;
+        let mut missing: BTreeSet<_> = wanted.iter().copied().collect();
+        let mut changes = Vec::with_capacity(wanted.len());
+        for email in reply["list"].as_array().ok_or(Protocol)? {
+            let key = string(&email["id"])?;
+            if !missing.remove(key) {
+                return Err(Protocol);
+            }
+            let marks = marks(email)?;
+            let item = if text {
+                let subject = match email.get("subject").ok_or(Protocol)? {
+                    Value::Null => "",
+                    value => string(value)?,
+                };
+                Item::Put(format!("{subject}\n{}", string(&email["preview"])?), marks)
+            } else {
+                Item::Mark(marks)
+            };
+            changes.push((key.to_owned(), item));
+        }
+        for key in ids(&reply["notFound"], wanted.len())? {
+            if !missing.remove(key) {
+                return Err(Protocol);
+            }
+            changes.push((key.to_owned(), Item::Gone));
+        }
+        if !missing.is_empty() {
+            return Err(Protocol);
+        }
+        Ok(changes)
+    }
+
+    async fn scan(&mut self, token: Option<&str>, limit: usize) -> Result<Batch> {
+        let mut query =
+            json!({"limit":limit, "sort":[{"property":"receivedAt","isAscending":false}]});
+        let (anchor, state) = if let Some(token) = token {
+            let (anchor, state) = token
+                .split_once(':')
+                .filter(|(a, _)| id(a))
+                .ok_or(Expired)?;
+            query["anchor"] = json!(anchor);
+            query["anchorOffset"] = json!(1);
+            (Some(anchor), state.to_owned())
+        } else {
+            // queryState tracks order, not Email changes. Capture the Email state before
+            // the first query so the first delta covers edits made during the scan.
+            let get = self
+                .read("Email/get", json!({"ids":[],"properties":["id"]}))
+                .await?;
+            if get["list"] != json!([]) || get["notFound"] != json!([]) {
+                return Err(Protocol);
+            }
+            (None, string(&get["state"])?.to_owned())
+        };
+        let reply = self.read("Email/query", query).await?;
+        let effective = match reply.get("limit") {
+            None => limit,
+            Some(n) => n
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= limit as u64)
+                .ok_or(Protocol)? as usize,
+        };
+        let keys = ids(&reply["ids"], effective)?;
+        let position = reply["position"].as_u64().ok_or(Protocol)?;
+        if anchor.is_some_and(|a| keys.contains(&a)) || (anchor.is_none() && position != 0) {
+            return Err(Protocol);
+        }
+        let coverage = if keys.len() == effective {
+            Coverage::Part(format!("{}:{state}", keys.last().ok_or(Protocol)?))
+        } else {
+            Coverage::Full(state)
+        };
+        Ok(Batch {
+            coverage,
+            changes: self.get(&keys, true).await?,
+        })
+    }
+
+    async fn delta(&mut self, since: &str, limit: usize) -> Result<Batch> {
+        let reply = self
+            .read(
+                "Email/changes",
+                json!({"sinceState":since,"maxChanges":limit}),
+            )
+            .await?;
+        let cursor = string(&reply["newState"])?;
+        let more = reply["hasMoreChanges"].as_bool().ok_or(Protocol)?;
+        let mut created = ids(&reply["created"], limit)?;
+        let mut updated = ids(&reply["updated"], limit - created.len())?;
+        let destroyed = ids(&reply["destroyed"], limit - created.len() - updated.len())?;
+        if reply["oldState"] != since
+            || (since == cursor
+                && (more || !created.is_empty() || !updated.is_empty() || !destroyed.is_empty()))
+        {
+            return Err(Protocol);
+        }
+        // RFC 8620 §5.2 permits overlap. Delete wins over create, create over update.
+        created.retain(|key| !destroyed.contains(key));
+        updated.retain(|key| !destroyed.contains(key) && !created.contains(key));
+        let mut changes = self.get(&created, true).await?;
+        changes.extend(self.get(&updated, false).await?);
+        changes.extend(
+            destroyed
+                .into_iter()
+                .map(|key| (key.to_owned(), Item::Gone)),
+        );
+        Ok(Batch {
+            coverage: Coverage::Delta {
+                cursor: cursor.to_owned(),
+                more,
+            },
+            changes,
+        })
+    }
+
+    async fn set(&mut self, key: &str, change: &Mutation) -> Written {
+        if !self.writable {
+            return Written::Refused(Refusal::Forbidden);
+        }
+        let escaped = change.flag.replace('~', "~0").replace('/', "~1");
+        let path = format!("keywords/{escaped}");
+        // PatchObject removes a keyword with null. False is not a valid keyword value.
+        let args = json!({"update":{(key):{(path):change.on.then_some(true)}}});
+        let Ok(request) = self.request("Email/set", args) else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        let envelope = match exchange(request).await {
+            Ok(reply) => reply,
+            Err(failure @ (Paused(_) | LoginRefused | AccessLost)) => {
+                return Written::NotSent(failure);
+            }
+            Err(_) => return Written::Unknown,
+        };
+        let Ok((error, reply)) = self.unpack(envelope, "Email/set") else {
+            return Written::Unknown;
+        };
+        if error {
+            return match reply["type"].as_str() {
+                Some("stateMismatch") => Written::Refused(Refusal::Conflict),
+                Some("accountReadOnly" | "forbidden") => Written::Refused(Refusal::Forbidden),
+                Some("accountNotFound" | "accountNotSupportedByMethod") => {
+                    Written::NotSent(AccessLost)
+                }
+                Some("invalidArguments") => Written::Refused(Refusal::Invalid),
+                Some("unknownMethod") => Written::Refused(Refusal::Unsupported),
+                _ => Written::Unknown,
+            };
+        }
+        receipt(&reply, key)
+    }
+}
+
+fn receipt(reply: &Value, key: &str) -> Written {
+    let only = |name: &str| {
+        reply[name]
+            .as_object()
+            .filter(|map| map.len() == 1)
+            .and_then(|map| map.get(key))
+    };
+    let empty = |name: &str| reply[name].is_null() || reply[name] == json!({});
+    if !reply["newState"].is_string() {
+        return Written::Unknown;
+    }
+    if empty("notUpdated") && only("updated").is_some_and(|v| v.is_null() || v.is_object()) {
+        return Written::Done;
+    }
+    if empty("updated")
+        && let Some(error) = only("notUpdated")
+    {
+        return match error["type"].as_str() {
+            Some("notFound") => Written::Refused(Refusal::Gone),
+            Some("forbidden") => Written::Refused(Refusal::Forbidden),
+            Some("invalidPatch" | "invalidProperties") => Written::Refused(Refusal::Invalid),
+            _ => Written::Unknown,
+        };
+    }
+    Written::Unknown
+}
+
+fn email_id<'a>(folder: &str, remote: &'a str) -> Option<&'a str> {
+    let (account, key) = remote.split_once('/')?;
+    (account == folder && id(key)).then_some(key)
+}
+
+impl Mailbox for Jmap {
+    async fn folders(&mut self) -> Result<Vec<String>> {
+        let account = self.account.clone();
+        self.connect(&account).await?;
+        self.pages_left = PAGES_PER_ROUND;
+        Ok(vec![account])
+    }
+
+    async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
+        if limit == 0 {
+            return Err(Protocol);
+        }
+        self.pages_left = self.pages_left.checked_sub(1).ok_or(Interrupted)?;
+        for attempt in 0..2 {
+            let session = self.connect(folder).await?;
+            let size = limit.min(session.max_get);
+            let page = match from {
+                Position::Start => session.scan(None, size).await,
+                Position::Resume(token) => session.scan(Some(token), size).await,
+                Position::Since(state) => session.delta(state, size).await,
+            };
+            if attempt == 0 && session.stale && matches!(page, Err(Interrupted)) {
+                continue;
+            }
+            let mut batch = page?;
+            for (key, _) in &mut batch.changes {
+                *key = format!("{folder}/{key}");
+            }
+            return Ok(batch);
+        }
+        Err(Interrupted)
+    }
+
+    async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
+        let Some(key) = email_id(folder, &change.id).filter(|_| keyword(&change.flag)) else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        match self.connect(folder).await {
+            Ok(session) => session.set(key, change).await,
+            Err(error) => Written::NotSent(error),
+        }
+    }
+
+    async fn observe(&mut self, folder: &str, remote: &str) -> Result<Option<Marks>> {
+        let key = email_id(folder, remote).ok_or(Protocol)?;
+        let session = self.connect(folder).await?;
+        match session.get(&[key], false).await?.pop() {
+            Some((_, Item::Mark(marks))) => Ok(Some(marks)),
+            Some((_, Item::Gone)) => Ok(None),
+            _ => Err(Protocol),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.session = None;
+    }
+}

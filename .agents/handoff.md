@@ -77,3 +77,11 @@ The user approved the [adapter contract](design/provider-interface.md), schema v
 Next is step 3 of the [order of work](design/provider-interface.md#order-of-work): the JMAP adapter against the loopback scripts. It needs approval for jmap-client and httpdate in the daemon, which only the trials may use so far. The step's known limits are listed at the end of the contract. How an unreadable or very long server pause ends stays open.
 
 30847bc and earlier are pushed.
+
+## Loopback JMAP • 2026-12-22
+
+4a7db49 was reviewed and pushed to origin/master. [Step 3](design/provider-interface.md#jmap-over-loopback) now runs in daemon tests. The adapter uses the HTTP and JSON libraries already in the protocol trials plus httpdate, all as dev-dependencies. [D28](research/protocol-trials.md#d28--jmap-in-the-daemon-tests) explains why the adapter does its own bounded reads. [T28](logs/index.md) covers verification. Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::wire` in the existing Nix shell. No live account or credentials.
+
+Next is [F step 4](design/provider-interface.md#submission-f-step-4). Review JMAP submission separately under ADR-0007. Check the pause before claiming any submission and require positive, specific evidence after a lost reply. IMAP follows. Before live use, review production HTTP, TLS and login choices, strict response decoding, oversized pages, and how to resume an unreadable pause. The current adapter only accepts a loopback port.
+
+Review follow-up for the general driver before backlog I. A persistent `NotSent(Protocol)` or `NotSent(Expired)` can keep a queued write ahead of every pull. Neither is a post-send result in this adapter. A check that has started spends a read even on cancellation, as intended in D22. JMAP bounds a round and rejects stalled positions. A future IMAP adapter needs its own progress check because a split report may legitimately repeat the cursor.
