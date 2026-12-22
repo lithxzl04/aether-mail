@@ -26,4 +26,6 @@ The second step is done too ([T32](logs/index.md)): one TLS configuration for IM
 
 The third step is done ([T33](logs/index.md)): the IMAP adapter connects with TLS and logs in with a password. It passes its tests and worked against a local Dovecot ([D32](research/protocol-trials.md#d32--the-imap-adapter-against-dovecot)). It is still built for tests only.
 
-The fourth step is done ([T34](logs/index.md)): the JMAP adapter finds its session over TLS and logs in with a password or a token. A run against a local Stalwart ([D33](research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)) found and fixed a bug that kept it from sending there. It is also built for tests only. Using both adapters for stored accounts is next.
+The fourth step is done ([T34](logs/index.md)): the JMAP adapter finds its session over TLS and logs in with a password or a token. A run against a local Stalwart ([D33](research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)) found and fixed a bug that kept it from sending there. It was also built for tests only.
+
+The fifth and last step is done ([T35](logs/index.md)): the daemon makes its adapters from the stored accounts, and `aetherd account add` takes IMAP and JMAP servers. It contacts them only as `aetherd serve --sync`, for test accounts. The real program synced with a local Dovecot and a local Stalwart in one session ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)). No hosted server was ever used.

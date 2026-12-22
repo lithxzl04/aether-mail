@@ -1,6 +1,6 @@
 # Aether
 
-Linux email and calendar client in early development. The Rust sync core, encrypted profile store and local daemon run against synthetic data. There is no GUI or live mailbox access yet.
+Linux email and calendar client in early development. The Rust sync core, encrypted profile store and local daemon run against synthetic data. There is no GUI yet, and real accounts are not supported. `aetherd serve --sync` contacts the IMAP and JMAP servers of [test accounts](.agents/design/ipc.md).
 
 ## Development on x86_64 Linux
 

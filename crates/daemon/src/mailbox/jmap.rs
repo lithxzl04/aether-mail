@@ -23,7 +23,7 @@ const REDIRECTS: usize = 3;
 
 type Result<T> = std::result::Result<T, Failure>;
 
-pub(super) struct Jmap {
+pub struct Jmap {
     tls: Arc<ClientConfig>,
     login: Arc<Login>,
     session: Option<Session>,
@@ -171,7 +171,7 @@ async fn decode(mut response: Response) -> Result<Value> {
 
 impl Jmap {
     /// Opens no connection. `token` says that the secret is an access token.
-    pub(super) fn new(
+    pub fn new(
         tls: Arc<ClientConfig>,
         server: Server,
         secret: Zeroizing<String>,
@@ -184,6 +184,17 @@ impl Jmap {
                 secret,
                 token,
             }),
+            session: None,
+            pages_left: PAGES_PER_ROUND,
+            failure: None,
+        }
+    }
+
+    /// The same login for sending. It keeps no session between two messages.
+    pub fn sender(&self) -> Self {
+        Self {
+            tls: self.tls.clone(),
+            login: self.login.clone(),
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,

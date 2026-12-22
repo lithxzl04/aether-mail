@@ -2,18 +2,19 @@
 
 ## Start here
 
-Step 4 of 5 of the [connection design](design/connections.md#order-of-work) is done. No work is half done and nothing is claimed.
+All 5 steps of the [connection design](design/connections.md#order-of-work) are done. No work is half done and nothing is claimed.
 
-**Not pushed:** the commit of step 4. origin/master is at 835e878, pushed with the user's yes. Ask again for this one. A normal push is enough.
+**Not pushed:** the commit of step 5. origin/master is at cb77fda, pushed with the user's yes. Ask again for this one. A normal push is enough.
 
-**Step 5, the session,** builds the adapters from the stored accounts and extends `aetherd account add`. It moves imap-next, tracing and the JMAP libraries out of the dev-dependencies and removes `#[cfg(test)]` from the adapters. What helps:
-- `Imap::new` and `Jmap::new` take what `Store::accounts` returns. A JMAP account needs two `Jmap` values, one that syncs and one that sends, and `Server` cannot be cloned yet.
-- `Transport::SHARED_LOGIN` is one constant for a whole session, but an SMTP account and a JMAP account need different values in the same session.
-- `tls::trust` reads files, so call it before the network runtime starts.
+**What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
-**Needs the user's decision before real accounts:** what happens to a JMAP send that was interrupted after its draft was stored ([open points](design/connections.md#still-open-before-a-real-account)).
+**Next, all before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)):
+1. The user's decision: what happens to a JMAP send that was interrupted after its draft was stored. Recommended: store a second draft.
+2. Comparing UIDs without QRESYNC. This changes the adapter contract, so it needs approval.
+3. Stepping over a message that the parser rejects, and showing it.
+4. A rule for `profile.v6.db`, and the rest of backlog I.
 
-**After step 5,** and before real accounts: comparing UIDs without QRESYNC (a contract change), stepping over a message that the parser rejects, a rule for `profile.v6.db`, and the rest of backlog I.
+A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 
 When checking with Nix, confirm that the log is new and that the built source equals the tree. In steps 2 and 4 an old log looked like a new one, because zsh does not overwrite files with `>`.
 
@@ -119,7 +120,7 @@ The UI comparison (backlog G) depends on none of these. What is pushed is listed
 
 ## Connections to real servers • 2026-12-22
 
-[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Steps 1 to 4 of its [order of work](design/connections.md#order-of-work) are done ([T31 to T34](logs/index.md)). Next is step 5, see the [start](#start-here).
+[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). All steps of its [order of work](design/connections.md#order-of-work) are done ([T31 to T35](logs/index.md)). For what comes next, see the [start](#start-here).
 
 Good to know:
 - The migration leaves `profile.v6.db` beside the profile, with old passwords in it. [Going back](design/encrypted-storage.md#migration-from-v6) can send mail twice.

@@ -14,6 +14,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+pub mod imap;
+pub mod jmap;
+
 /// Time between looks at an account that is up to date.
 // shortcut: no command queues changes yet. Wake the task from it once one does.
 const POLL: Duration = Duration::from_secs(30);
@@ -31,7 +34,6 @@ const CHECKS: u32 = 3;
 
 /// Where the committed state of a folder says to continue.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code, reason = "read by real adapters"))]
 pub enum Position<'a> {
     Start,
     Resume(&'a str),
@@ -39,7 +41,6 @@ pub enum Position<'a> {
 }
 
 /// What a page covers. The strings mean nothing outside the adapter.
-#[cfg_attr(not(test), expect(dead_code, reason = "made by real adapters"))]
 pub enum Coverage {
     /// Part of a full scan, continuing at the token.
     Part(String),
@@ -51,7 +52,6 @@ pub enum Coverage {
     Delta { cursor: String, more: bool },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "made by real adapters"))]
 pub enum Item {
     Put(String, Marks),
     /// Only in a delta, for a message that existed at the cursor.
@@ -66,7 +66,6 @@ pub struct Batch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "made by real adapters"))]
 pub enum Failure {
     /// The connection failed, or the server is briefly unavailable without naming a delay.
     Interrupted,
@@ -86,7 +85,6 @@ pub enum Failure {
 
 /// What is known about a change that was asked for. There is no plain error, because it would
 /// not say whether the change may have happened.
-#[cfg_attr(not(test), expect(dead_code, reason = "made by real adapters"))]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum Written {
     /// The server confirmed this exact change.
@@ -590,9 +588,3 @@ pub fn synthetic() -> Vec<(u64, Synthetic)> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod jmap;
-
-#[cfg(test)]
-mod imap;

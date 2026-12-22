@@ -4,7 +4,7 @@ use crate::{
     outbox::{Opened, Replies, Transport},
     tls::{CONNECT_LIMIT, untrusted},
 };
-use aether_storage::{Account, Attempt, Reply, Server, Servers};
+use aether_storage::{Attempt, Reply, Server};
 use lettre::{
     Address,
     transport::smtp::{
@@ -60,34 +60,21 @@ pub struct Smtp {
     tls: TlsParameters,
 }
 
-/// A transport for every stored account with an SMTP server. Blocks on files, and opens no
-/// connection.
-pub fn connect(accounts: Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, Smtp)>> {
-    let transport = |(id, account): (u64, Account)| {
-        let Server {
-            host,
-            port,
-            starttls,
-            user,
-        } = match account.servers {
-            Servers::Smtp(smtp) | Servers::Imap { smtp, .. } => smtp,
-            Servers::Jmap(_) => return None,
-        };
-        let security = match starttls {
+impl Smtp {
+    /// For the SMTP server of a stored account. Blocks on files, and opens no connection.
+    pub fn stored(server: Server, password: Zeroizing<String>) -> aether_storage::Result<Self> {
+        let security = match server.starttls {
             true => Security::StartTls,
             false => Security::Implicit,
         };
         // Storage refuses a token for these accounts.
-        let smtp = Smtp::new(host, port, security, user, Secret::Password(account.secret));
+        let secret = Secret::Password(password);
         // Only a TLS library without any protocol version fails here. A missing certificate
         // store does not. It makes every connection fail.
-        let failed = aether_storage::Error::Io(std::io::ErrorKind::Other);
-        Some(smtp.map(|smtp| (id, smtp)).map_err(|_| failed))
-    };
-    accounts.into_iter().filter_map(transport).collect()
-}
+        Self::new(server.host, server.port, security, server.user, secret)
+            .map_err(|_| aether_storage::Error::Io(std::io::ErrorKind::Other))
+    }
 
-impl Smtp {
     /// Trusts the system's certificate authorities, which are read here. Blocks on files.
     pub fn new(
         host: String,
@@ -359,10 +346,9 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mailbox::synthetic;
     use crate::session::{
         Closed, Session,
-        tests::{PASS, pass, profile},
+        tests::{PASS, pass, profile, sending},
     };
     use crate::tls::tests::{CERTIFICATE, Stream, encrypt};
     use aether_storage::{Outgoing, RecipientState, Store};
@@ -771,8 +757,7 @@ mod tests {
         transports.push((100, untrusting.unwrap()));
         drop(store);
 
-        let session =
-            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
+        let session = Session::unlock(dir.clone(), pass(), sending(transports)).unwrap();
         thread::sleep(Duration::from_secs(2));
         // The server for another name is the fifth.
         let problems = " outbox=5:untrusted-certificate,100:untrusted-certificate";
@@ -837,8 +822,7 @@ mod tests {
             servers.push(server);
         }
         drop(store);
-        let session =
-            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
+        let session = Session::unlock(dir.clone(), pass(), sending(transports)).unwrap();
         thread::sleep(Duration::from_millis(1500));
         let problems = "outbox=1:login-refused,2:login-refused,3:login-refused";
         assert!(session.status().get().ends_with(problems));
@@ -855,31 +839,16 @@ mod tests {
     }
 
     #[test]
-    fn stored_accounts_become_transports() {
-        let server = |host: &str, starttls| Server {
-            host: host.into(),
-            port: 2525,
-            starttls,
-            user: "me".into(),
-        };
-        let account = |servers| Account {
-            address: "me@example.test".into(),
-            secret: Zeroizing::new("synthetic password".into()),
-            token: false,
-            servers,
-        };
-        let smtp = Servers::Smtp(server("smtp.example.test", false));
-        let imap = Servers::Imap {
-            imap: server("imap.example.test", false),
-            smtp: server("smtp.example.test", true),
-        };
-        let jmap = Servers::Jmap(server("jmap.example.test", false));
-        // JMAP sends through its own connection.
-        let accounts = vec![(3, account(smtp)), (4, account(imap)), (5, account(jmap))];
-        let transports = connect(accounts).unwrap();
-        let expected = [(3, Security::Implicit), (4, Security::StartTls)];
-        for ((id, smtp), (account, security)) in transports.iter().zip(expected) {
-            assert!(*id == account && smtp.security == security);
+    fn a_stored_server_keeps_its_settings() {
+        for (starttls, security) in [(false, Security::Implicit), (true, Security::StartTls)] {
+            let server = Server {
+                host: "smtp.example.test".into(),
+                port: 2525,
+                starttls,
+                user: "me".into(),
+            };
+            let smtp = Smtp::stored(server, Zeroizing::new("synthetic password".into())).unwrap();
+            assert!(smtp.security == security);
             assert_eq!(
                 (&*smtp.host, smtp.port, &*smtp.user),
                 ("smtp.example.test", 2525, "me")
@@ -889,7 +858,6 @@ mod tests {
             };
             assert_eq!(password.as_str(), "synthetic password");
         }
-        assert_eq!(transports.len(), 2);
     }
 
     /// The real limits are minutes, so this calls `deliver` with short ones.

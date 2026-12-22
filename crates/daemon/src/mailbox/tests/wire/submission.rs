@@ -380,8 +380,11 @@ fn a_submission_pause_survives_restart_and_holds_sync_before_the_next_claim() {
         tokio::task::spawn_blocking(move || {
             for _ in 0..2 {
                 let adapter = || jmap("localhost", port, false);
-                let session = Session::unlock(dir.clone(), pass(), vec![(1, adapter())], |_| {
-                    Ok(vec![(1, adapter())])
+                let session = Session::unlock(dir.clone(), pass(), |_, tasks| {
+                    let mailbox = adapter();
+                    let sender = mailbox.sender();
+                    tasks.share(1, mailbox, sender);
+                    Ok(())
                 })
                 .unwrap();
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);

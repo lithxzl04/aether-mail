@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The installed daemon uses synthetic mailboxes. Its tests also exercise [JMAP over loopback](#jmap-over-loopback). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -108,7 +108,7 @@ Attachments and message bodies on demand need their own design before `content` 
 
 ## JMAP over loopback
 
-[D28](../research/protocol-trials.md#d28--jmap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/jmap.rs) in daemon tests. Since step 4 of the [connection design](connections.md#jmap-discovery-and-login) it connects with TLS, logs in with a password or a token and takes the primary mail account from discovery, also in the tests. [D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) tried it against Stalwart. The account needs the Mail capability. The single scope is the account's Email collection. IDs are stored as `accountId/emailId` and membership lives in `Marks`, so a move is one update.
+[D28](../research/protocol-trials.md#d28--jmap-in-the-daemon-tests) implemented the [Mailbox adapter](../../crates/daemon/src/mailbox/jmap.rs), at first in daemon tests. Since step 4 of the [connection design](connections.md#jmap-discovery-and-login) it connects with TLS, logs in with a password or a token and takes the primary mail account from discovery, also in the tests. [D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) tried it against Stalwart. The account needs the Mail capability. The single scope is the account's Email collection. IDs are stored as `accountId/emailId` and membership lives in `Marks`, so a move is one update.
 
 The first empty Email/get captures the Email state. Email/query sorts by receivedAt and continues from `anchor:state`. Only a complete scan publishes the state. A short page respects a server-clamped limit. Email/changes requests at most the smaller of the driver limit and maxObjectsInGet. Each call has a single method. A change in session state discards the uncommitted read page and allows one replay from its original position under fresh limits. A changed session never triggers a write replay.
 
@@ -118,7 +118,7 @@ Each JSON response is capped at 1 MiB before decoding. A page that repeats the a
 
 ## IMAP over loopback
 
-[D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs) in daemon tests. Since step 3 of the [connection design](connections.md#imap-login) it connects with TLS and logs in with a password, also in the tests. [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) tried it against Dovecot. Each folder that can be opened is a scope, named as the server writes it.
+[D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implemented the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs), at first in daemon tests. Since step 3 of the [connection design](connections.md#imap-login) it connects with TLS and logs in with a password, also in the tests. [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) tried it against Dovecot. Each folder that can be opened is a scope, named as the server writes it.
 
 Scan tokens and cursors are the same string: `UIDVALIDITY modseq next digest`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
 
@@ -141,9 +141,10 @@ Known limits, to settle before live accounts:
 ## Order of work
 
 1. Storage, schema v5 to v7: done.
-2. The trait in the daemon: done, still synthetic.
+2. The trait in the daemon: done.
 3. JMAP sync and submission against loopback scripts are done ([T28 and T29](../logs/index.md)).
-4. The IMAP adapter against loopback scripts is done ([T30](../logs/index.md)), with imap-next as a dev-dependency.
+4. The IMAP adapter against loopback scripts is done ([T30](../logs/index.md)).
+5. Both connect to the servers of stored accounts ([T35](../logs/index.md)), only with `aetherd serve --sync`.
 
 Live accounts remain backlog I.
 

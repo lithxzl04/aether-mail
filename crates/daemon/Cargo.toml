@@ -8,25 +8,24 @@ publish = false
 aether-core = { path = "../core" }
 aether-storage = { path = "../storage" }
 getrandom = "0.4"
+# JMAP (ADR-0011). The adapter brings its own TLS configuration, so reqwest gets no crypto
+# provider and never asks its platform verifier.
+httpdate = "=1.0.4"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+serde_json = "=1.0.157"
+# IMAP (ADR-0011). Without the default features the adapter does its own socket I/O. It logs
+# passwords through tracing, which is switched off.
+imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
+tracing = { version = "0.1", default-features = false, features = ["max_level_off"] }
 # See ADR-0007 for the TLS choices. Without the default features there is no builder,
 # native-tls, connection pool or lookup of the host name.
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 rustix = { version = "1.1", features = ["net", "process"] }
 # TLS for IMAP and JMAP (ADR-0011), with the features lettre already enables.
 rustls-native-certs = "0.8"
-tokio = { version = "1.55", default-features = false, features = ["net", "rt", "sync", "time"] }
+tokio = { version = "1.55", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 zeroize = "1.9"
 
 [dev-dependencies]
-# JMAP, in tests only until accounts use it (ADR-0011). The adapter brings its own TLS
-# configuration, so reqwest gets no crypto provider and never asks its platform verifier.
-httpdate = "=1.0.4"
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
-serde_json = "=1.0.157"
-# IMAP, in tests only until accounts use it (ADR-0011). Without the default features the
-# adapter does its own socket I/O. It logs passwords through tracing, which is switched off.
-imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
-tracing = { version = "0.1", default-features = false, features = ["max_level_off"] }
 tempfile = "3"
-tokio = { version = "1.55", default-features = false, features = ["io-util"] }

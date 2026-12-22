@@ -12,6 +12,17 @@ One request per stream. Four header bytes encode version 1, command (1 status, 2
 
 init runs locally and creates a fresh aether-synthetic-v1 profile under XDG_DATA_HOME or ~/.local/share. It never overwrites a profile. This fixture intentionally drops the recovery code. init and unlock accept one piped line, never a password argument.
 
-`aetherd account list|add|password|remove` also runs locally, on a locked profile, and fails with "profile in use" otherwise ([ADR-0008](../decisions/ADR-0008-account-passwords.md)). It reads the passphrase from the first piped line, and `add` and `password` read the account's password from the second. Changes apply at the next unlock. `list` never shows passwords. `remove` also deletes the synced mail, but not the copy that a [migration](encrypted-storage.md#migration-from-v6) kept. Do not type secrets into the shell command itself, because the shell history keeps them. Use `read -rs` or a password manager. No screen-lock listener. Lock closes storage and releases the profile lock, then cancels network tasks, and replies `locked` only once both are done.
+`aetherd account list|add|password|remove` also runs locally, on a locked profile, and fails with "profile in use" otherwise ([ADR-0008](../decisions/ADR-0008-account-passwords.md)). It reads the passphrase from the first piped line, and `add` and `password` read the account's password or token from the second. Changes apply at the next unlock. `list` never shows passwords. `remove` also deletes the synced mail, but not the copy that a [migration](encrypted-storage.md#migration-from-v6) kept. Do not type secrets into the shell command itself, because the shell history keeps them. Use `read -rs` or a password manager. No screen-lock listener. Lock closes storage and releases the profile lock, then cancels network tasks, and replies `locked` only once both are done.
+
+`add` takes one of these after the address:
+
+|Servers|Arguments|
+|---|---|
+|SMTP only|`HOST PORT tls\|starttls [USER]`|
+|IMAP and SMTP|`imap HOST PORT smtp HOST PORT tls\|starttls [IMAP_USER [SMTP_USER]]`|
+|JMAP with a password|`jmap HOST PORT password [USER]`|
+|JMAP with an access token|`jmap HOST PORT token`|
+
+A user name that is left out is the address. IMAP and JMAP always use TLS from the first byte. `aetherd serve` contacts neither. `aetherd serve --sync` does, for test accounts, and then they show in the status like the synthetic ones ([why](connections.md#accounts-in-a-session)).
 
 lock.sock sits beside control.sock with the same mode and peer checks. Connecting is the whole request, and the daemon never reads from it, so stalled control clients cannot delay a lock. `aetherd lock` uses it. Command 3 on control.sock still works. If network work outlives the two-second deadline the reply is `error stuck`, and unlock is refused until it exits. A lock that arrives during an unlock makes that unlock fail. A killed process can leave a socket, handled at next startup.

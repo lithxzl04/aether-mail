@@ -1,14 +1,17 @@
 //! One unlocked profile: a storage thread plus a network runtime thread.
 //! See ADR-0005 for lock ordering and cancellation.
 use crate::{
-    mailbox::{self, Job, Mailbox},
+    mailbox::{self, Job, Mailbox, imap::Imap, jmap::Jmap, synthetic},
     outbox::{self, Outbox, Queue, Transport},
+    smtp::Smtp,
 };
-use aether_storage::{Account, Error, Interrupter, Store};
+use aether_storage::{Account, Error, Interrupter, Servers, Store};
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +27,7 @@ use tokio::{
     },
     task::JoinSet,
 };
+use tokio_rustls::rustls::ClientConfig;
 use zeroize::Zeroizing;
 
 /// Dead rows removed per turn between events. Rows do not bound the time of a turn, because
@@ -49,8 +53,8 @@ fn write_events(
     mut rx: mpsc::Receiver<Event>,
     mut outbox: Queue,
     lock: &AtomicBool,
-    mut states: BTreeMap<u64, String>,
 ) {
+    let mut states: BTreeMap<u64, String> = BTreeMap::new();
     // A crash or an earlier lock can leave dead rows, so clean once after unlock.
     let mut dirty = true;
     while !lock.load(Ordering::Acquire) {
@@ -128,6 +132,75 @@ impl StatusHandle {
     }
 }
 
+/// The network tasks of a session. None runs before all are made.
+pub struct Tasks {
+    outbox: Outbox,
+    tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Tasks {
+    /// Keeps an account in step with its server.
+    pub fn sync(&mut self, account: u64, mailbox: impl Mailbox) {
+        self.start(account, mailbox, None::<(Smtp, Outbox)>);
+    }
+
+    /// Sends an account's mail over a login of its own.
+    pub fn send(&mut self, account: u64, transport: impl Transport) {
+        let task = outbox::submit(account, transport, self.outbox.clone());
+        self.tasks.push(Box::pin(task));
+    }
+
+    /// Syncs and sends in turns over one login, so a pause that the server asks for holds both.
+    pub fn share(&mut self, account: u64, mailbox: impl Mailbox, transport: impl Transport) {
+        let outbox = self.outbox.clone();
+        self.start(account, mailbox, Some((transport, outbox)));
+    }
+
+    fn start<T: Transport>(
+        &mut self,
+        account: u64,
+        mailbox: impl Mailbox,
+        submission: Option<(T, Outbox)>,
+    ) {
+        let events = self.outbox.events.clone();
+        // Fails only if the storage thread is gone, which the first status reports.
+        let _ = events.blocking_send(Event::State(account, "starting".into()));
+        let task = mailbox::sync(account, mailbox, events, submission);
+        self.tasks.push(Box::pin(task));
+    }
+}
+
+/// Makes the tasks of the two fixture accounts and of the stored accounts, which never have the
+/// same ids. Opens no connection. Without `tls` no IMAP or JMAP server is ever contacted.
+pub fn connect(
+    accounts: Vec<(u64, Account)>,
+    tasks: &mut Tasks,
+    tls: Option<Arc<ClientConfig>>,
+) -> aether_storage::Result<()> {
+    for (id, mailbox) in synthetic() {
+        tasks.sync(id, mailbox);
+    }
+    for (id, account) in accounts {
+        let Account { secret, token, .. } = account;
+        match (account.servers, &tls) {
+            (Servers::Imap { imap, smtp }, Some(tls)) => {
+                tasks.sync(id, Imap::new(tls.clone(), imap, secret.clone()));
+                tasks.send(id, Smtp::stored(smtp, secret)?);
+            }
+            (Servers::Jmap(server), Some(tls)) => {
+                let mailbox = Jmap::new(tls.clone(), server, secret, token);
+                let sender = mailbox.sender();
+                tasks.share(id, mailbox, sender);
+            }
+            (Servers::Smtp(smtp) | Servers::Imap { smtp, .. }, _) => {
+                tasks.send(id, Smtp::stored(smtp, secret)?);
+            }
+            (Servers::Jmap(_), None) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Dropping a session locks it like [`Session::lock`], detaching stuck tasks.
 pub struct Session {
     events: mpsc::Sender<Event>,
@@ -142,12 +215,11 @@ pub struct Session {
 
 impl Session {
     /// Blocks for the passphrase KDF. Call outside any async runtime. `connect` gets the
-    /// profile's accounts and returns a transport for each account that sends mail.
-    pub fn unlock<M: Mailbox, T: Transport>(
+    /// profile's accounts and makes the tasks for them.
+    pub fn unlock(
         path: PathBuf,
         pass: Zeroizing<String>,
-        mailboxes: Vec<(u64, M)>,
-        connect: impl FnOnce(Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, T)>>,
+        connect: impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()>,
     ) -> aether_storage::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -159,11 +231,6 @@ impl Session {
         let (ready, opened) = std_mpsc::sync_channel(0);
         let lock_requested = Arc::new(AtomicBool::new(false));
         let flag = lock_requested.clone();
-        let starting = |(account, _): &(u64, M)| (*account, "starting".to_owned());
-        let states: BTreeMap<_, _> = mailboxes.iter().map(starting).collect();
-        if states.len() != mailboxes.len() {
-            return Err(Error::InvalidInput);
-        }
         let writer = thread::Builder::new()
             .name("storage".into())
             .spawn(move || {
@@ -172,7 +239,7 @@ impl Session {
                 match result.and_then(|store| Ok((store.accounts()?, store))) {
                     Ok((accounts, store)) => {
                         if ready.send(Ok((store.interrupter(), accounts))).is_ok() {
-                            write_events(store, rx, queue, &flag, states);
+                            write_events(store, rx, queue, &flag);
                         }
                     }
                     Err(error) => {
@@ -193,48 +260,22 @@ impl Session {
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
-        let mut transports = BTreeMap::new();
-        for (account, transport) in connect(accounts)? {
-            if transports.insert(account, transport).is_some() {
-                return Err(Error::InvalidInput);
-            }
-        }
-        // A shared login must never fall through to a separate, unpaused sender.
-        if T::SHARED_LOGIN
-            && transports
-                .keys()
-                .any(|id| !mailboxes.iter().any(|(owner, _)| owner == id))
-        {
-            return Err(Error::InvalidInput);
-        }
+        let events = session.events.clone();
+        let mut tasks = Tasks {
+            outbox: Outbox { requests, events },
+            tasks: Vec::new(),
+        };
+        connect(accounts, &mut tasks)?;
 
         let (cancel, cancelled) = oneshot::channel();
         let (done, finished) = std_mpsc::channel();
-        let sender = session.events.clone();
-        let outbox = Outbox {
-            requests,
-            events: sender.clone(),
-        };
         let network = thread::Builder::new()
             .name("network".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    let mut tasks = JoinSet::new();
-                    for (account, mailbox) in mailboxes {
-                        let paired = if T::SHARED_LOGIN {
-                            transports
-                                .remove(&account)
-                                .map(|transport| (transport, outbox.clone()))
-                        } else {
-                            None
-                        };
-                        tasks.spawn(mailbox::sync(account, mailbox, sender.clone(), paired));
-                    }
-                    for (account, transport) in transports {
-                        tasks.spawn(outbox::submit(account, transport, outbox.clone()));
-                    }
+                    let mut running: JoinSet<()> = tasks.tasks.into_iter().collect();
                     let _ = cancelled.await;
-                    tasks.shutdown().await;
+                    running.shutdown().await;
                 });
                 // Never wait here for blocking tasks such as DNS lookups.
                 runtime.shutdown_background();
@@ -293,9 +334,8 @@ impl Drop for Session {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        mailbox::{Batch, Failure, Mutation, Position, Written, synthetic},
+        mailbox::{Batch, Failure, Mutation, Position, Written},
         outbox::Request,
-        smtp,
     };
     use aether_storage::{Change, Marks, Outgoing, Page, Reply};
     use std::{io::Read, net::TcpListener, time::Instant};
@@ -312,6 +352,36 @@ pub(crate) mod tests {
         let dir = tmp.path().join("profile");
         Store::create(&dir, PASS).unwrap();
         (tmp, dir, pass())
+    }
+
+    /// Like the daemon without `--sync`.
+    pub(crate) fn offline(
+        accounts: Vec<(u64, Account)>,
+        tasks: &mut Tasks,
+    ) -> aether_storage::Result<()> {
+        connect(accounts, tasks, None)
+    }
+
+    /// The fixture accounts, and a separate login for each transport.
+    pub(crate) fn sending<T: Transport>(
+        transports: Vec<(u64, T)>,
+    ) -> impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()> {
+        |_, tasks| {
+            for (account, transport) in transports {
+                tasks.send(account, transport);
+            }
+            connect(Vec::new(), tasks, None)
+        }
+    }
+
+    /// The only account syncs with this server.
+    pub(crate) fn stuck(
+        server: Stuck,
+    ) -> impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()> {
+        |_, tasks| {
+            tasks.sync(1, server);
+            Ok(())
+        }
     }
 
     /// A server that is never past its first answer.
@@ -347,15 +417,10 @@ pub(crate) mod tests {
     #[test]
     fn drop_releases_profile_and_unlock_reports_cause() {
         let (_tmp, dir, _) = profile();
-        let wrong = Session::unlock(
-            dir.clone(),
-            Zeroizing::new("wrong".into()),
-            synthetic(),
-            smtp::connect,
-        );
+        let wrong = Session::unlock(dir.clone(), Zeroizing::new("wrong".into()), offline);
         assert_eq!(wrong.err(), Some(Error::Unreadable));
-        let session = Session::unlock(dir.clone(), pass(), synthetic(), smtp::connect).unwrap();
-        let busy = Session::unlock(dir.clone(), pass(), synthetic(), smtp::connect);
+        let session = Session::unlock(dir.clone(), pass(), offline).unwrap();
+        let busy = Session::unlock(dir.clone(), pass(), offline);
         assert_eq!(busy.err(), Some(Error::Busy));
         drop(session);
         assert!(Store::unlock(&dir, PASS).is_ok());
@@ -366,8 +431,8 @@ pub(crate) mod tests {
         let (_tmp, dir, pass) = profile();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let mailboxes = vec![(1, Stuck::Hanging(address))];
-        let session = Session::unlock(dir.clone(), pass, mailboxes, smtp::connect).unwrap();
+        let connect = stuck(Stuck::Hanging(address));
+        let session = Session::unlock(dir.clone(), pass, connect).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(LOCK_DEADLINE)).unwrap();
         let start = Instant::now();
@@ -406,8 +471,7 @@ pub(crate) mod tests {
         drop(store);
 
         // The first snapshot publishes at once and leaves 1000 indexed rows to clean up.
-        let session =
-            Session::unlock(dir.clone(), pass.clone(), synthetic(), smtp::connect).unwrap();
+        let session = Session::unlock(dir.clone(), pass.clone(), offline).unwrap();
         thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
@@ -427,8 +491,7 @@ pub(crate) mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let session =
-                Session::unlock(dir.clone(), pass.clone(), synthetic(), smtp::connect).unwrap();
+            let session = Session::unlock(dir.clone(), pass.clone(), offline).unwrap();
             thread::sleep(Duration::from_secs(2));
             assert!(matches!(session.lock().unwrap(), Closed::Locked));
             if !Store::unlock(&dir, PASS).unwrap().clean(1).unwrap() {
@@ -441,8 +504,8 @@ pub(crate) mod tests {
     #[test]
     fn blocked_network_thread_cannot_keep_the_store_open() {
         let (_tmp, dir, pass) = profile();
-        let stuck = Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2));
-        let session = Session::unlock(dir.clone(), pass, vec![(1, stuck)], smtp::connect).unwrap();
+        let connect = stuck(Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2)));
+        let session = Session::unlock(dir.clone(), pass, connect).unwrap();
         thread::sleep(Duration::from_millis(50));
         let Closed::Stuck(draining) = session.lock().unwrap() else {
             panic!("expected a stuck network thread");
@@ -472,7 +535,7 @@ pub(crate) mod tests {
         requests.send(Request::Claim(1, claim)).unwrap();
         let writer = thread::spawn(move || {
             let queue = Queue::new(submissions, Arc::default());
-            write_events(store, rx, queue, &AtomicBool::new(false), BTreeMap::new());
+            write_events(store, rx, queue, &AtomicBool::new(false));
         });
         let attempt = claimed.blocking_recv().unwrap().unwrap();
         assert!(!statuses.recv().unwrap().contains("outbox"));

@@ -64,3 +64,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D32 The IMAP adapter against Dovecot](protocol-trials.md#d32--the-imap-adapter-against-dovecot) is the first run against a real server, on loopback, with and without QRESYNC.
 
 [D33 The JMAP adapter against Stalwart](protocol-trials.md#d33--the-jmap-adapter-against-stalwart) is its first run against a real server, on loopback, with sync, flag changes and two sends.
+
+[D34 The daemon against Dovecot and Stalwart](protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart) runs the real program with stored accounts at two real servers at once, on loopback.

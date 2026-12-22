@@ -20,7 +20,6 @@ pub const CONNECT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else
 
 /// TLS 1.2 and 1.3 with the system's certificate authorities, which are read here. Blocks on
 /// files. Without any authority, every connection fails as [`Failure::Untrusted`].
-#[cfg_attr(not(test), expect(dead_code, reason = "used by real adapters"))]
 pub fn trust() -> Result<Arc<ClientConfig>, rustls::Error> {
     let mut roots = RootCertStore::empty();
     // Skips what cannot be read, like lettre.
@@ -38,7 +37,6 @@ fn config(roots: RootCertStore) -> Result<Arc<ClientConfig>, rustls::Error> {
 
 /// Connects with TLS from the first byte. Nothing can be sent before the certificate has been
 /// checked for `host`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by real adapters"))]
 pub async fn connect(
     config: &Arc<ClientConfig>,
     host: &str,

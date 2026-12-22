@@ -16,6 +16,10 @@
 - The migration keeps a checked copy of the old profile as `profile.v6.db`. Nothing deletes it. **It holds the passwords and mail of that time, also after an account is removed.** When it may go has to be decided before real accounts (backlog I).
 - Removing an account also deletes its synced mail, the words of that mail in the search index, and flag changes that were not sent yet. Unfinished outgoing mail still prevents removal.
 
+## Syncing is off by default
+
+Settled with the user while building step 5: `aetherd serve` contacts no IMAP or JMAP server, and `aetherd serve --sync` does. The other choices were to sync every stored account from the next unlock on, or to leave it to tests. The switch goes away with backlog I.
+
 ## Consequences
 
 - No approval of real accounts, OAuth, push or message bodies.

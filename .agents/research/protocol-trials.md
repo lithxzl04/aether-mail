@@ -472,3 +472,23 @@ Not covered: large folders, a long report, a lost connection, SASL without an in
 **Setting it up:** the user needs an address in a domain with a real ending. The server rejects an identity for `example.test`, and it makes none by itself. Without a matching identity the adapter does not send.
 
 Not covered: a token, relative addresses and subdomains (scripted only), a server that pauses, large mailboxes, and any hosted provider.
+
+## D34 • The daemon against Dovecot and Stalwart
+
+2026-12-22 • First run of the `aetherd` program itself with [stored accounts](../design/connections.md#accounts-in-a-session) at servers that are not ours: Dovecot 2.4.5 and Stalwart 0.15.5, set up as in D32 and D33, together in a network namespace with nothing but loopback. High confidence for this setup, none for other servers. Everything went through the commands a user has. `SSL_CERT_FILE` made the daemon trust the test certificate. The scripts are not kept.
+
+Three accounts were added with `aetherd account add`: IMAP, JMAP with a password, and JMAP with a wrong password. Each mailbox had three messages.
+
+|Run|Status of the three accounts|
+|---|---|
+|`serve`|not listed, and no login in Dovecot's log|
+|`serve --sync`, certificate not trusted|`untrusted-certificate` three times|
+|`serve --sync`, trusted|`synced@1`, `synced@1`, `login-refused`|
+|32 seconds after a second client added a message to both|`synced@2`, `synced@2`, `login-refused`|
+|after a lock, a stop and a new start|the same, so nothing was stored twice|
+
+A lock took 11 to 16 ms with the connections open.
+
+The status shows only a revision, and no command shows mail yet. What was stored was therefore not compared here. D32 and D33 did that for each adapter.
+
+Not covered: sending from the program (no command queues mail), a token, a server that goes away during a session, more than one folder with mail, and any hosted provider.

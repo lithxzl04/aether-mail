@@ -51,8 +51,6 @@ pub enum Opened<D> {
 /// Sends one attempt over a new connection. Futures are dropped at an await point when the
 /// session locks, and must never block the runtime thread.
 pub trait Transport: Send + 'static {
-    /// A shared login runs on the sync task, behind its persisted account pause.
-    const SHARED_LOGIN: bool = false;
     /// An account failure reported by the last attempt, separate from its delivery outcome.
     fn take_failure(&mut self) -> Option<Failure> {
         None
@@ -319,10 +317,9 @@ fn retry_at(attempt: &Attempt) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mailbox::synthetic;
     use crate::session::{
         Closed, Session,
-        tests::{PASS, pass, profile},
+        tests::{PASS, pass, profile, sending},
     };
     use aether_storage::{Outgoing, RecipientState, RecipientStatus, Resolution};
     use std::{
@@ -510,7 +507,7 @@ mod tests {
     }
 
     fn unlock(dir: &Path, transports: Vec<(u64, Smtp)>) -> Session {
-        Session::unlock(dir.into(), pass(), synthetic(), |_| Ok(transports)).unwrap()
+        Session::unlock(dir.into(), pass(), sending(transports)).unwrap()
     }
 
     fn recipients(store: &Store, account: u64) -> Vec<RecipientStatus> {
@@ -802,8 +799,7 @@ mod tests {
             (1, Certificates(vec![false, true])),
             (2, Certificates(vec![true, false])),
         ];
-        let session =
-            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
+        let session = Session::unlock(dir.clone(), pass(), sending(transports)).unwrap();
         thread::sleep(Duration::from_millis(1000));
         let status = session.status().get();
         assert!(

@@ -142,6 +142,29 @@ fn lock_disconnect_retry_and_restart() {
     assert!(Store::unlock(&profile, PASS).is_ok());
 }
 
+/// Reads the start of a TLS handshake that names the server.
+fn expect_hello(mut stream: TcpStream) {
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[..2], [0x16, 0x03]);
+    let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+    stream.read_exact(&mut hello).unwrap();
+    let name = b"localhost";
+    assert!(hello.windows(name.len()).any(|part| part == name));
+}
+
+/// The output of `aetherd account` on success, or the reason for a failure.
+fn account(root: &Path, args: &str, secrets: &[&str]) -> Result<String, String> {
+    let mut cmd = command(root, "account");
+    cmd.args(args.split_whitespace());
+    let output = run(cmd, secrets);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match output.status.success() {
+        true => Ok(text(&output.stdout)),
+        false => Err(text(&output.stderr)),
+    }
+}
+
 /// A connection from the daemon. Fails instead of waiting forever.
 fn accept(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
@@ -166,17 +189,7 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let profile = root.join("aether-synthetic-v1");
     assert!(input(root, "init", PASS).status.success());
-    // The reply on success, or the reason for a failure.
-    let account = |args: &str, secrets: &[&str]| -> Result<String, String> {
-        let mut cmd = command(root, "account");
-        cmd.args(args.split_whitespace());
-        let output = run(cmd, secrets);
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        match output.status.success() {
-            true => Ok(text(&output.stdout)),
-            false => Err(text(&output.stderr)),
-        }
-    };
+    let account = |args: &str, secrets: &[&str]| account(root, args, secrets);
     let refused = |args: &str, secrets: &[&str], reason: &str| {
         let error = account(args, secrets).unwrap_err();
         assert!(error.contains(reason), "{args}: {error}");
@@ -246,18 +259,11 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     assert!(input(root, "unlock", PASS).status.success());
     refused("list", &[PASS], "aetherd lock first");
     // TLS from the first byte: a handshake record that names the server.
-    let mut stream = accept(&implicit);
-    let mut header = [0; 5];
-    stream.read_exact(&mut header).unwrap();
-    assert_eq!(header[..2], [0x16, 0x03]);
-    let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
-    stream.read_exact(&mut hello).unwrap();
-    let name = b"localhost";
-    assert!(hello.windows(name.len()).any(|part| part == name));
-    drop(stream);
+    expect_hello(accept(&implicit));
     // Without STARTTLS on offer, the client leaves before it logs in.
     let mut stream = accept(&starttls);
     stream.write_all(b"220 synthetic\r\n").unwrap();
+    let mut hello = [0; 512];
     let n = stream.read(&mut hello).unwrap();
     assert_eq!(hello[..n], *b"EHLO [127.0.0.1]\r\n");
     stream.write_all(b"250 AUTH PLAIN\r\n").unwrap();
@@ -274,6 +280,98 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
         assert_eq!(recipient.state, RecipientState::Deferred);
         assert_eq!((recipient.attempts, recipient.code), (1, None));
     }
+}
+
+#[test]
+fn stored_accounts_sync_only_when_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(input(root, "init", PASS).status.success());
+    let [imap, jmap, token] = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let secrets = [PASS, "synthetic mail password"];
+    let imap_at = format!("imap localhost {}", port(&imap));
+    for (args, reason) in [
+        (format!("a@example.test {imap_at}"), "usage"),
+        (
+            format!("a@example.test {imap_at} smtp localhost 465"),
+            "usage",
+        ),
+        (
+            format!("a@example.test {imap_at} smtp localhost 465 tls x y z"),
+            "usage",
+        ),
+        ("a@example.test jmap localhost 443".into(), "usage"),
+        ("a@example.test jmap localhost 443 tls".into(), "usage"),
+        // A token has no user name.
+        ("a@example.test jmap localhost 443 token me".into(), "usage"),
+        (
+            "a@example.test jmap localhost 0 token".into(),
+            "invalid address",
+        ),
+        (
+            "a@example.test imap localhost x smtp localhost 465 tls".into(),
+            "invalid address",
+        ),
+    ] {
+        let error = account(root, &format!("add {args}"), &secrets).unwrap_err();
+        assert!(error.contains(reason), "{args}: {error}");
+    }
+    for (n, args) in (3..).zip([
+        format!("a@example.test {imap_at} smtp localhost 587 starttls bee"),
+        format!("b@example.test {imap_at} smtp localhost 465 tls bee sea"),
+        format!("c@example.test jmap localhost {} password", port(&jmap)),
+        format!("d@example.test jmap localhost {} token", port(&token)),
+    ]) {
+        let added = account(root, &format!("add {args}"), &secrets).unwrap();
+        assert!(added.starts_with(&format!("added account {n}")), "{added}");
+        assert!(added.contains("serve --sync"), "{added}");
+    }
+    let [i, j, t] = [&imap, &jmap, &token].map(port);
+    let expected = format!(
+        "3 a@example.test imap localhost:{i} bee smtp localhost:587 starttls a@example.test\n\
+        4 b@example.test imap localhost:{i} bee smtp localhost:465 tls sea\n\
+        5 c@example.test jmap localhost:{j} password c@example.test\n\
+        6 d@example.test jmap localhost:{t} token\n"
+    );
+    assert_eq!(account(root, "list", &[PASS]).unwrap(), expected);
+
+    let mut service = Daemon(command(root, "serve").spawn().unwrap());
+    wait_status(root, "locked");
+    assert!(input(root, "unlock", PASS).status.success());
+    // The second fixture account answers after more than a second.
+    wait_status(root, "unlocked 1=synced@1 2=synced@1");
+    let status = command(root, "status").output().unwrap().stdout;
+    assert_eq!(status, b"unlocked 1=synced@1 2=synced@1\n");
+    for listener in [&imap, &jmap, &token] {
+        listener.set_nonblocking(true).unwrap();
+        let error = listener.accept().map(drop).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    assert!(command(root, "stop").output().unwrap().status.success());
+    assert!(service.0.wait().unwrap().success());
+
+    assert!(
+        !command(root, "serve")
+            .arg("--other")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let _service = Daemon(command(root, "serve").arg("--sync").spawn().unwrap());
+    wait_status(root, "locked");
+    assert!(input(root, "unlock", PASS).status.success());
+    for listener in [&imap, &imap, &jmap, &token] {
+        expect_hello(accept(listener));
+    }
+    let status = command(root, "status").output().unwrap().stdout;
+    let status = String::from_utf8(status).unwrap();
+    for account in 3..=6 {
+        assert!(status.contains(&format!(" {account}=")), "{status}");
+    }
+    assert!(command(root, "lock").output().unwrap().status.success());
 }
 
 #[test]

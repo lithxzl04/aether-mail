@@ -1,5 +1,5 @@
-//! Daemon and control client for Aether's synthetic fixture profile. It connects to a server
-//! only when an account has queued mail.
+//! Daemon and control client for Aether's synthetic fixture profile. It connects to an SMTP
+//! server when an account has queued mail, and to IMAP and JMAP servers only with `--sync`.
 #![forbid(unsafe_code)]
 mod accounts;
 mod mailbox;
@@ -8,14 +8,13 @@ mod session;
 mod smtp;
 mod tls;
 
-use aether_storage::{Error, Store};
-use mailbox::{Mailbox, synthetic};
+use aether_storage::{Account, Error, Store};
 use rustix::{
     io::Errno,
     net::sockopt::socket_peercred,
     process::{DumpableBehavior, Resource, Rlimit, geteuid, set_dumpable_behavior, setrlimit},
 };
-use session::{Closed, Draining, Session};
+use session::{Closed, Draining, Session, Tasks};
 use std::{
     env,
     fs::{self, File},
@@ -196,12 +195,12 @@ impl Vault {
     }
 
     /// `epoch` is read when the request arrives. Any later lock request wins.
-    fn unlock<M: Mailbox>(
+    fn unlock(
         &self,
         epoch: u64,
         path: PathBuf,
         pass: Zeroizing<String>,
-        mailboxes: Vec<(u64, M)>,
+        connect: impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()>,
     ) -> &'static str {
         let _transition = hold(&self.transition);
         match &*hold(&self.state) {
@@ -211,7 +210,7 @@ impl Vault {
             }
             _ => {}
         }
-        let session = match Session::unlock(path, pass, mailboxes, smtp::connect) {
+        let session = match Session::unlock(path, pass, connect) {
             Ok(session) => session,
             Err(error) => return unlock_error(&error),
         };
@@ -290,8 +289,16 @@ fn serve_lock(listener: &UnixListener, vault: &Vault) {
     std::process::exit(1);
 }
 
-fn serve(path: &Path) -> io::Result<()> {
+/// `sync` lets stored accounts contact their IMAP or JMAP server. It is off by default until
+/// real accounts are supported (ADR-0011).
+fn serve(path: &Path, sync: bool) -> io::Result<()> {
     let profile = profile()?;
+    let connect = |accounts: Vec<_>, tasks: &mut Tasks| {
+        // Reads the system's certificate authorities.
+        let tls = sync.then(tls::trust).transpose();
+        let tls = tls.map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        session::connect(accounts, tasks, tls)
+    };
     let guard = File::open(path.parent().ok_or_else(invalid)?)?;
     guard
         .try_lock()
@@ -312,7 +319,7 @@ fn serve(path: &Path) -> io::Result<()> {
         let response = match cmd {
             STATUS => vault.status(),
             UNLOCK => vault
-                .unlock(vault.epoch(), profile.clone(), pass, synthetic())
+                .unlock(vault.epoch(), profile.clone(), pass, connect)
                 .into(),
             LOCK | STOP => vault.lock().into(),
             _ => unreachable!(),
@@ -366,11 +373,12 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match args[..] {
         ["account", ref rest @ ..] => return accounts::run(&profile()?, rest),
+        ["serve"] => return serve(&endpoint()?, false),
+        ["serve", "--sync"] => return serve(&endpoint()?, true),
         [action] => action,
         _ => "",
     };
     let cmd = match action {
-        "serve" => return serve(&endpoint()?),
         "init" => {
             let path = profile()?;
             let [pass] = secrets()?;
@@ -389,7 +397,7 @@ fn main() -> io::Result<()> {
         "stop" => STOP,
         _ => {
             return Err(io::Error::other(
-                "usage: aetherd init|serve|status|unlock|lock|stop|account",
+                "usage: aetherd init|serve [--sync]|status|unlock|lock|stop|account",
             ));
         }
     };
@@ -430,7 +438,7 @@ mod tests {
     use super::*;
     use session::{
         LOCK_DEADLINE,
-        tests::{Stuck, profile},
+        tests::{Stuck, offline, profile, stuck},
     };
 
     #[test]
@@ -439,7 +447,7 @@ mod tests {
         let vault = Vault::new();
         let requested = vault.epoch();
         assert_eq!(vault.lock(), "locked");
-        let reply = vault.unlock(requested, dir.clone(), pass.clone(), synthetic());
+        let reply = vault.unlock(requested, dir.clone(), pass.clone(), offline);
         assert_eq!(reply, "error locked during unlock");
         assert_eq!(vault.status(), "locked");
         assert!(Store::unlock(&dir, &pass).is_ok());
@@ -452,7 +460,7 @@ mod tests {
         thread::scope(|scope| {
             let (vault, dir, key) = (&vault, dir.clone(), pass.clone());
             let requested = vault.epoch();
-            scope.spawn(move || vault.unlock(requested, dir, key, synthetic()));
+            scope.spawn(move || vault.unlock(requested, dir, key, offline));
             thread::sleep(Duration::from_millis(50));
             assert_eq!(vault.lock(), "locked");
             assert_eq!(vault.status(), "locked");
@@ -466,8 +474,8 @@ mod tests {
     fn stuck_session_blocks_unlock_until_it_exits() {
         let (_tmp, dir, pass) = profile();
         let vault = Vault::new();
-        let mailboxes = vec![(1, Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2)))];
-        let reply = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), mailboxes);
+        let connect = stuck(Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2)));
+        let reply = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), connect);
         assert_eq!(reply, "unlocked");
         thread::sleep(Duration::from_millis(50));
         thread::scope(|scope| {
@@ -477,7 +485,7 @@ mod tests {
             assert_eq!(lock.join().unwrap(), "error stuck");
         });
         assert_eq!(vault.status(), "stuck");
-        let retry = || vault.unlock(vault.epoch(), dir.clone(), pass.clone(), synthetic());
+        let retry = || vault.unlock(vault.epoch(), dir.clone(), pass.clone(), offline);
         assert_eq!(retry(), "error previous session still closing");
         let until = Instant::now() + Duration::from_secs(10);
         while vault.status() == "stuck" {

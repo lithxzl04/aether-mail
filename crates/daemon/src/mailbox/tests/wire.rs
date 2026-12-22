@@ -31,7 +31,7 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 /// The user `me` with the password `synthetic password`.
-const BASIC: &str = "Basic bWU6c3ludGhldGljIHBhc3N3b3Jk";
+pub(super) const BASIC: &str = "Basic bWU6c3ludGhldGljIHBhc3N3b3Jk";
 const DISCOVER: &str = "GET /.well-known/jmap";
 
 /// The test certificate is for localhost only.
@@ -46,7 +46,7 @@ fn jmap(host: &str, port: u16, token: bool) -> Jmap {
     Jmap::new(trusting(), server, secret, token)
 }
 
-fn session(limit: usize) -> Value {
+pub(super) fn session(limit: usize) -> Value {
     json!({"state":"session","apiUrl":"/api","capabilities":{
         (CORE):{"maxSizeRequest":8192,"maxObjectsInGet":limit,"maxObjectsInSet":1,
         "maxConcurrentRequests":1,"maxCallsInRequest":1}, (MAIL):{}},
@@ -62,21 +62,27 @@ fn redirect(to: &str) -> Value {
 
 const REFUSED: &str = "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n";
 
-fn reply(name: &str, mut args: Value) -> Value {
+pub(super) fn reply(name: &str, mut args: Value) -> Value {
     if name != "error" {
         args["accountId"] = json!("a");
     }
     json!({"sessionState":"session","methodResponses":[[name,args,"0"]]})
 }
 
-fn get(list: Value) -> Value {
+pub(super) fn get(list: Value) -> Value {
     reply(
         "Email/get",
         json!({"state":"later","list":list,"notFound":[]}),
     )
 }
 
-fn delta(old: &str, new: &str, created: &[&str], updated: &[&str], destroyed: &[&str]) -> Value {
+pub(super) fn delta(
+    old: &str,
+    new: &str,
+    created: &[&str],
+    updated: &[&str],
+    destroyed: &[&str],
+) -> Value {
     reply(
         "Email/changes",
         json!({"oldState":old,"newState":new,"hasMoreChanges":false,
@@ -86,21 +92,21 @@ fn delta(old: &str, new: &str, created: &[&str], updated: &[&str], destroyed: &[
 
 type Connection = BufReader<TlsStream<TcpStream>>;
 
-async fn accept(listener: &TcpListener) -> Connection {
+pub(super) async fn accept(listener: &TcpListener) -> Connection {
     let (socket, _) = listener.accept().await.unwrap();
     BufReader::new(TlsAcceptor::from(serving()).accept(socket).await.unwrap())
 }
 
-struct Request {
+pub(super) struct Request {
     /// Method and path.
     line: String,
-    login: String,
+    pub(super) login: String,
     mime: bool,
     body: Vec<u8>,
 }
 
 /// `None` once the client has closed the connection.
-async fn receive(conn: &mut Connection) -> Option<Request> {
+pub(super) async fn receive(conn: &mut Connection) -> Option<Request> {
     let mut line = String::new();
     // Dropping the client ends the connection without a TLS goodbye.
     if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -131,7 +137,7 @@ async fn receive(conn: &mut Connection) -> Option<Request> {
     Some(request)
 }
 
-async fn answer(conn: &mut Connection, answer: Value, close: bool) {
+pub(super) async fn answer(conn: &mut Connection, answer: Value, close: bool) {
     let raw = match answer {
         Value::String(raw) => raw,
         _ => {
@@ -154,15 +160,22 @@ async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
 }
 
 async fn serve(script: Vec<Value>) -> (u16, JoinHandle<Vec<Value>>) {
+    serve_as(BASIC, script).await
+}
+
+pub(super) async fn serve_as(
+    login: &'static str,
+    script: Vec<Value>,
+) -> (u16, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(30), async {
             let mut calls = vec![];
             for response in script {
                 let mut conn = accept(&listener).await;
                 let request = receive(&mut conn).await.unwrap();
-                assert_eq!(request.login, BASIC);
+                assert_eq!(request.login, login);
                 match request.line.as_str() {
                     DISCOVER => {}
                     "POST /upload/a" => {
@@ -198,7 +211,7 @@ async fn serve(script: Vec<Value>) -> (u16, JoinHandle<Vec<Value>>) {
     (port, server)
 }
 
-fn mail(key: &str) -> Value {
+pub(super) fn mail(key: &str) -> Value {
     json!({"id":key,"subject":"synthetic","preview":key,"keywords":{},"mailboxIds":{"inbox":true}})
 }
 

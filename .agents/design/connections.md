@@ -1,6 +1,6 @@
 # Production connections: TLS, login and server pauses • approved • 2026-12-22
 
-Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 to 4 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+Approved in [ADR-0011](../decisions/ADR-0011-connections.md). All five steps of the [order of work](#order-of-work) are built. It turned the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settled how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
 Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
 
@@ -29,7 +29,7 @@ Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. **JM
 
 ## IMAP login
 
-Built in step 3 ([imap.rs](../../crates/daemon/src/mailbox/imap.rs)), in daemon tests only until step 5.
+Built in step 3 ([imap.rs](../../crates/daemon/src/mailbox/imap.rs)).
 
 1. Greeting: OK goes on, BYE is `Interrupted`, and PREAUTH is `Protocol`. No account asks for a login by other means.
 2. CAPABILITY. Without `AUTH=PLAIN` the login is refused. This is what Microsoft's servers will give, because they only accept OAuth.
@@ -50,7 +50,7 @@ A server with a passing fault and no code therefore stops the account until the 
 
 ## JMAP discovery and login
 
-Built in step 4 ([jmap.rs](../../crates/daemon/src/mailbox/jmap.rs)), in daemon tests only until step 5.
+Built in step 4 ([jmap.rs](../../crates/daemon/src/mailbox/jmap.rs)).
 
 1. The user enters the host, such as `api.fastmail.com`. There is no DNS SRV lookup: it needs a resolver library, and unauthenticated DNS would then choose who gets the secret.
 2. GET `/.well-known/jmap` with the credentials, following at most three redirects by hand.
@@ -66,6 +66,22 @@ The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects
 **A session kept from the last round** may sit on a connection that died. Its first read gets 30 seconds. A flag change never goes first on it but starts a new session, because a round sends nothing before the change. A change lost that way would stay unknown, and the user might have to settle it. IMAP needs no such rule, since every round starts with LIST.
 
 **After a lost reply to a send,** the evidence check only counts if the new session has the same account.
+
+## Accounts in a session
+
+Built in step 5 ([session.rs](../../crates/daemon/src/session.rs)). At unlock, one function makes the network tasks of every account:
+
+|Account|Tasks|
+|---|---|
+|SMTP|one that sends|
+|IMAP with SMTP|one that syncs and one that sends, each with its own login|
+|JMAP|one that does both in turns, so a pause that the server asks for holds both|
+
+One session can hold all three kinds. Before, the kind of login was fixed for a whole session.
+
+**Off by default.** IMAP and JMAP servers are only contacted by `aetherd serve --sync`. The user chose this on 2026-12-22 over syncing every stored account. It is meant for test accounts, and goes away with backlog I. Without it an IMAP account can still send through SMTP, and a JMAP account does nothing. `aetherd account add` says so when it stores such an account.
+
+The certificate authorities are read at every unlock, so a change in the system's store counts from the next unlock.
 
 ## Secrets
 
@@ -114,7 +130,7 @@ CREATE TABLE server (
 
 ## Libraries
 
-Third-party packages built into the daemon on Linux, counted with cargo tree:
+Third-party packages built into the daemon on Linux, counted with cargo tree before the work began:
 
 |Added|Packages|
 |---|---:|
@@ -122,6 +138,8 @@ Third-party packages built into the daemon on Linux, counted with cargo tree:
 |reqwest with TLS and serde_json|+25|
 |imap-next and tokio-rustls|+16|
 |All of it, with httpdate and tracing|104|
+
+Step 5 added 41 as expected. The count used since step 2 starts at 71, so the daemon now has 112.
 
 `ring` stays out of the build. The lockfile also gains 14 packages, mostly for Android, which are never built here. All direct ones are MIT or Apache-2.0.
 
@@ -139,9 +157,9 @@ Each step ends with the usual checks, and only uses loopback servers and synthet
 2. **TLS:** done ([T32](../logs/index.md)). The shared configuration, connecting with it, and `Untrusted` for IMAP, JMAP and SMTP.
 3. **IMAP:** done ([T33](../logs/index.md)). TLS and login, tested with every answer above, and tried by hand against a [real server](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) on loopback.
 4. **JMAP:** done ([T34](../logs/index.md)). TLS, discovery and login, tested with redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session. Tried by hand against a [real server](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) on loopback, which found a bug in sending.
-5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.
+5. **Session:** done ([T35](../logs/index.md)). Each account's adapters are made from its stored servers, `aetherd account add` takes IMAP and JMAP servers, and the daemon [syncs them on request](#accounts-in-a-session). Tried by hand with the real program against [two real servers](../research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart) on loopback.
 
-The installed daemon still syncs no stored account after step 5. That starts with a real profile in backlog I.
+Real accounts still wait for a real profile in backlog I.
 
 ## Still open before a real account
 

@@ -143,3 +143,17 @@ T34 • 2026-12-22 • JMAP over TLS with discovery and login ([design](../desig
 **Real server.** [D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart): Stalwart 0.15.5 on loopback. It found that no message could be sent there, which is fixed.
 
 Not tested: a hosted provider, a token at a real server, a host with several addresses, and a suspended computer (only a silent server).
+
+T35 • 2026-12-22 • Stored accounts sync over IMAP and JMAP, on request ([design](../design/connections.md#accounts-in-a-session)), at base cb77fda. `nix flake check --cores 2 --no-write-lock-file` passed, and its build ran 104 tests (8 core, 25 storage, 71 daemon, one storage measurement ignored) → ajsrfvmhngfd7gwb6mfs1qq9df90xj56-aetherd, on the remote builder. The built source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 104 tests in `nix develop` passed. A fresh `cargo audit` found no vulnerabilities in 172 packages and the known chrono warning. The lockfile did not change. The daemon went from 71 to 112 third-party packages, the 41 that the design expected, without ring. `max_level_off` is still set for tracing. The program grew from 6.6 to 9.7 MB.
+
+**Tests.** One session now holds an IMAP, two JMAP and an SMTP account beside the synthetic ones, made by the same function as in the daemon. It checks that both kinds sync, that a token stays a token, that an IMAP account sends through its own login, and that a pause during a JMAP send holds the sync too. A process test adds such accounts, checks what `account add` refuses and how `list` shows them, and then that `serve` contacts neither server while `serve --sync` contacts both.
+
+**Removed:** the checks that no account is given twice and that a shared login has a mailbox. Account ids are the table's key and the synthetic ones are reserved, and a shared login can no longer be made without its mailbox.
+
+**Deliberate faults** in a scratch copy each failed a test: a separate login for sending over JMAP, a token used as a password, an IMAP account that cannot send, a session without the synthetic accounts, syncing without being asked, and the two user names swapped.
+
+**A test that failed on a busy computer.** The first version of the session test failed in one of two full local runs. Its scripted server gave up after 10 seconds, and deriving the profile's keys took 14 to 18 seconds under load, while the sync itself needs 0.2. The profile is now prepared first and the test waits longer. It failed three times out of three under that load before, and passed four out of four after. The limits of the daemon did not change.
+
+**Real servers.** [D34](../research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart): the program itself against Dovecot and Stalwart on loopback.
+
+Not tested: a hosted provider, a token at a real server, many accounts at once, and memory use with the new libraries.

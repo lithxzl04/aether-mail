@@ -4,7 +4,7 @@ use super::*;
 use crate::outbox::{Opened, Transport};
 use aether_storage::{Attempt, Reply};
 
-pub(crate) struct Prepared {
+pub struct Prepared {
     session: Session,
     request: RequestBuilder,
     submission: Value,
@@ -280,7 +280,6 @@ impl Jmap {
 }
 
 impl Transport for Jmap {
-    const SHARED_LOGIN: bool = true;
     type Data = Prepared;
 
     fn take_failure(&mut self) -> Option<Failure> {

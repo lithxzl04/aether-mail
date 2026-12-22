@@ -56,7 +56,7 @@ const SYSTEM: [(&str, Flag<'static>); 4] = [
 
 type Result<T> = std::result::Result<T, Failure>;
 
-pub(super) struct Imap {
+pub struct Imap {
     tls: Arc<ClientConfig>,
     server: Server,
     /// Every new connection needs it.
@@ -726,7 +726,7 @@ fn uid(id: &str) -> Option<[u32; 2]> {
 
 impl Imap {
     /// Opens no connection.
-    pub(super) fn new(tls: Arc<ClientConfig>, server: Server, password: Zeroizing<String>) -> Self {
+    pub fn new(tls: Arc<ClientConfig>, server: Server, password: Zeroizing<String>) -> Self {
         Self {
             tls,
             server,

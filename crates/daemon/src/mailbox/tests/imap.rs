@@ -21,9 +21,9 @@ use zeroize::Zeroizing;
 
 /// Commands without their tag, and the answers. `TAG` stands for the tag. A line that has none
 /// belongs to the command before it. After `END` the client must not send anything.
-type Script = Vec<(&'static str, String)>;
+pub(super) type Script = Vec<(&'static str, String)>;
 
-const END: &str = "END";
+pub(super) const END: &str = "END";
 /// The user `me` with the password `synthetic password`.
 const LOGIN: &str = "AUTHENTICATE PLAIN AG1lAHN5bnRoZXRpYyBwYXNzd29yZA==";
 
@@ -41,6 +41,11 @@ fn imap(host: &str, port: u16) -> Imap {
 
 /// One script per connection. A connection closes after its last answer.
 fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
+    let (port, server) = serve_text(scripts);
+    (imap("localhost", port), server)
+}
+
+pub(super) fn serve_text(scripts: Vec<Script>) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -69,11 +74,11 @@ fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
             }
         }
     });
-    (imap("localhost", port), server)
+    (port, server)
 }
 
 /// The start of a connection, with or without QRESYNC. It is only listed after the login.
-fn hello(qresync: bool) -> Script {
+pub(super) fn hello(qresync: bool) -> Script {
     let offer = "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR\r\nTAG OK done\r\n";
     let mut script = vec![
         ("", "* OK ready\r\n".to_owned()),
@@ -94,7 +99,7 @@ fn hello(qresync: bool) -> Script {
     script
 }
 
-fn selected(epoch: u32, next: u32, modseq: Option<u32>, report: &str) -> String {
+pub(super) fn selected(epoch: u32, next: u32, modseq: Option<u32>, report: &str) -> String {
     let modseq = modseq.map_or("NOMODSEQ".into(), |n| format!("HIGHESTMODSEQ {n}"));
     format!(
         "* 3 EXISTS\r\n* OK [UIDVALIDITY {epoch}] a\r\n* OK [UIDNEXT {next}] b\r\n\
@@ -102,7 +107,7 @@ fn selected(epoch: u32, next: u32, modseq: Option<u32>, report: &str) -> String 
     )
 }
 
-fn mail(uid: u32, flags: &str, subject: &str) -> String {
+pub(super) fn mail(uid: u32, flags: &str, subject: &str) -> String {
     format!(
         "* 1 FETCH (UID {uid} FLAGS ({flags}) \
         ENVELOPE (NIL {subject} NIL NIL NIL NIL NIL NIL NIL NIL))\r\n"
@@ -125,7 +130,7 @@ fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure>
     Ok((coverage, changes.into_iter().map(change).collect()))
 }
 
-const SELECT: &str = "SELECT INBOX";
+pub(super) const SELECT: &str = "SELECT INBOX";
 const SINCE_9: &str = "SELECT INBOX (QRESYNC (42 9))";
 
 #[test]
