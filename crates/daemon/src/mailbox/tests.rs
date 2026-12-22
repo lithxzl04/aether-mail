@@ -249,6 +249,7 @@ fn jmap(server: &mut Server, from: Position<'_>) -> Result<Batch, Failure> {
             return jmap_scan(server, n[0], Some(n[1] as u32));
         }
         Position::Since(cursor) => cursor.parse().unwrap(),
+        Position::Compare { .. } => unreachable!(),
     };
     if since < server.oldest {
         return Err(Failure::Expired);
@@ -283,6 +284,7 @@ fn imap(
     let scan = match from {
         Position::Start => [server.epoch.into(), server.state, 1, server.next.into()],
         Position::Resume(token) => numbers(token).try_into().unwrap(),
+        Position::Compare { .. } => unreachable!(),
         Position::Since(cursor) => {
             let n = numbers(cursor);
             if n[0] != u64::from(server.epoch) {
@@ -295,7 +297,7 @@ fn imap(
                 uids.dedup();
                 let item = |uid| {
                     let text = server.created_since(n[1], uid);
-                    (format!("{}/{uid}", n[0]), server.message(uid, text))
+                    (format!("{}/{uid:010}", n[0]), server.message(uid, text))
                 };
                 let report = uids.into_iter().map(item).collect();
                 (report, format!("{} {}", n[0], server.state))
@@ -320,7 +322,10 @@ fn imap(
     let stop = end.min(first + PAGE as u64);
     let changes = (first..stop)
         .filter(|uid| server.mail.contains_key(&(*uid as u32)))
-        .map(|uid| (format!("{epoch}/{uid}"), server.message(uid as u32, true)))
+        .map(|uid| {
+            let id = format!("{epoch}/{uid:010}");
+            (id, server.message(uid as u32, true))
+        })
         .collect();
     let coverage = if stop < end {
         Coverage::Part(format!("{epoch} {modseq} {stop} {end}"))
@@ -444,7 +449,13 @@ fn converge<M: Mailbox>(
     let mut expected: Vec<_> = server
         .mail
         .iter()
-        .map(|(id, mail)| (format!("{}{join}{id}", server.epoch), mail.key, mail.seen))
+        .map(|(id, mail)| {
+            let id = match join {
+                '/' => format!("{}/{id:010}", server.epoch),
+                _ => format!("{}{join}{id}", server.epoch),
+            };
+            (id, mail.key, mail.seen)
+        })
         .collect();
     expected.sort_unstable();
     let ids: Vec<_> = expected.iter().map(|(id, ..)| id.clone()).collect();
@@ -726,6 +737,10 @@ fn unusable_pages_commit_nothing_and_never_loop() {
         cursor: cursor.into(),
         more,
     };
+    let compare = |after: &str| Coverage::Compare {
+        cursor: "s1".into(),
+        after: after.into(),
+    };
     let put = |n: usize, body: &str| (n.to_string(), Item::Put(body.into(), Marks::default()));
     let mark = || vec![("9".to_owned(), Item::Mark(Marks::default()))];
     let huge = "x".repeat(PAGE_BYTES);
@@ -763,6 +778,26 @@ fn unusable_pages_commit_nothing_and_never_loop() {
             vec![page(delta("s2", false), mark())],
             Ok("synced@3".to_owned()),
             3,
+        ),
+        // A comparison that stands still. What it returned before that is kept.
+        (
+            vec![
+                page(compare(""), vec![]),
+                page(compare("5"), vec![put(1, "x")]),
+                page(compare("5"), vec![put(2, "x")]),
+                page(delta("s2", false), vec![]),
+            ],
+            Err(Stop::Server(Failure::Protocol)),
+            3,
+        ),
+        (
+            vec![
+                page(compare(""), vec![]),
+                page(compare("5"), vec![]),
+                page(delta("s2", false), vec![]),
+            ],
+            Ok("synced@2".to_owned()),
+            2,
         ),
         // Every position expires. Only the first is answered with a new scan.
         (

@@ -49,7 +49,7 @@ fn one_session_holds_every_kind_of_account() {
     let mut store = Store::unlock(&dir, PASS).unwrap();
     let mut script = hello(false);
     let list = "* LIST () \"/\" INBOX\r\nTAG OK done\r\n";
-    let folder = || (SELECT, selected(42, 3, None, ""));
+    let folder = || (SELECT, selected(42, 3, None, "* 1 EXISTS\r\n"));
     let one = message(2, "", "\"over imap\"") + "TAG OK done\r\n";
     let flags = "* 1 FETCH (UID 2 FLAGS ())\r\nTAG OK done\r\n";
     script.extend([
@@ -124,7 +124,7 @@ fn one_session_holds_every_kind_of_account() {
                 connect(accounts, tasks, Some(trusting()))
             })
             .unwrap();
-            let expected = "3=synced@1 4=synced@1 5=paused \
+            let expected = "3=synced@2 4=synced@1 5=paused \
                 outbox=3:untrusted-certificate,6:untrusted-certificate";
             let until = Instant::now() + Duration::from_secs(20);
             loop {
@@ -141,9 +141,10 @@ fn one_session_holds_every_kind_of_account() {
             assert!(matches!(session.lock().unwrap(), Closed::Locked));
 
             let mut store = Store::unlock(&dir, PASS).unwrap();
-            for (id, folder, word, found) in
-                [(3, "INBOX", "imap", "42/2"), (4, "a", "synthetic", "a/A")]
-            {
+            for (id, folder, word, found) in [
+                (3, "INBOX", "imap", "42/0000000002"),
+                (4, "a", "synthetic", "a/A"),
+            ] {
                 let scope = store.bind(id, folder).unwrap();
                 assert_eq!(store.search(scope, word).unwrap(), [found]);
             }

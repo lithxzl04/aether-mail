@@ -33,3 +33,7 @@ The fifth and last step is done ([T35](logs/index.md)): the daemon makes its ada
 ## Drafts over JMAP • 2026-12-22
 
 A JMAP send that is tried again now stores another draft if none on the server is exactly its message ([ADR-0007](decisions/ADR-0007-outgoing-mail.md#drafts-over-jmap--2026-12-22), [T36](logs/index.md)). Before, it could be deferred until its 8 attempts were used up. Leftover drafts stay on the server.
+
+## Comparison instead of scans • 2026-12-22
+
+[ADR-0012](decisions/ADR-0012-comparison.md) approves [finding changes without QRESYNC](design/uid-comparison.md). Its first step is done ([T37](logs/index.md)): a changed flag or a deletion no longer causes a full scan of the folder, and an idle poll lists nothing. CONDSTORE, which iCloud and Gmail have, is not used yet.

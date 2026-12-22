@@ -615,6 +615,8 @@ impl Mailbox for Jmap {
                 Position::Start => session.scan(None, size).await,
                 Position::Resume(token) => session.scan(Some(token), size).await,
                 Position::Since(state) => session.delta(state, size).await,
+                // This adapter never asks for one.
+                Position::Compare { .. } => return Err(Protocol),
             };
             if attempt == 0 && session.stale && matches!(page, Err(Interrupted)) {
                 continue;

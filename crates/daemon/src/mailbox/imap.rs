@@ -4,7 +4,10 @@ use super::{
     Batch, CALL_LIMIT, Coverage, Failure, Item, Mailbox, Marks, Mutation, Position, Refusal,
     Written,
 };
-use crate::tls::{self, CONNECT_LIMIT};
+use crate::{
+    outbox::since_1970,
+    tls::{self, CONNECT_LIMIT},
+};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Protocol};
 use aether_storage::Server;
 use imap_next::{
@@ -24,8 +27,8 @@ use imap_next::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
+    time::Duration,
     vec::IntoIter,
 };
 use tokio::{
@@ -42,8 +45,11 @@ const _: () = assert!(STATIC_MAX_LEVEL.into_level().is_none());
 
 /// Bound on one response. The library holds it in memory until it is complete.
 const RESPONSE: u32 = 1 << 20;
-/// Bound on what is held in memory at once: folders, or changes in one QRESYNC report.
+/// Bound on what is held in memory at once: folders, or changes in one QRESYNC report or
+/// comparison.
 const HELD: usize = 10_000;
+/// How long flags may be out of date where only a comparison shows that they changed.
+const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// Longer subjects are cut, so that a full page stays under the page cap.
 const SUBJECT: usize = 4096;
 /// IMAP system flags and the names JMAP gives them.
@@ -62,6 +68,9 @@ pub struct Imap {
     /// Every new connection needs it.
     password: Zeroizing<String>,
     connection: Option<Connection>,
+    /// Folders in which this account changed a flag that has not been read back yet.
+    written: BTreeSet<String>,
+    pub(super) compare_every: Duration,
 }
 
 /// How far a folder has been read. This is both the scan token and the cursor: every UID below
@@ -72,8 +81,11 @@ struct Spot {
     /// Zero without QRESYNC.
     modseq: u64,
     next: u32,
-    /// Without QRESYNC, the UIDs and flags below `next` as they were returned.
-    digest: u64,
+    /// Without QRESYNC, how many messages are below `next`. A server with another number has
+    /// deleted some.
+    count: u32,
+    /// Without QRESYNC, when the last comparison began, in seconds since 1970.
+    compared: u64,
 }
 
 struct Selected {
@@ -81,6 +93,8 @@ struct Selected {
     epoch: u32,
     modseq: u64,
     next: u32,
+    /// Messages when the folder was opened, less those removed since. Newer ones do not count.
+    exists: u32,
     writable: bool,
     /// The flags that can be stored, and whether new keywords can be made.
     permanent: Option<(BTreeSet<String>, bool)>,
@@ -90,14 +104,57 @@ struct Selected {
 /// continues at `at`.
 struct Ahead {
     at: Spot,
-    /// The rest of a QRESYNC report. It has no checkpoint inside, so `at` stays until it ends.
+    /// The rest of a QRESYNC report, or the deletions that a comparison found. It has no
+    /// checkpoint inside, so `at` stays until it ends.
     report: IntoIter<(u32, Item)>,
-    /// Where `at` moves once the report has ended.
-    modseq: u64,
+    /// Messages that a comparison found and that are not stored.
+    missing: Vec<u32>,
+    /// Where `at` moves once both are returned.
+    settled: Option<Spot>,
     /// UIDs from here on arrived after the folder was selected.
     end: u32,
     /// The tag of a running FETCH whose responses are still being read.
     fetch: Option<String>,
+    /// Whether another number of messages calls for a comparison. Not after there was one.
+    counted: bool,
+    comparison: Comparison,
+}
+
+/// What a page is for.
+enum Way<'a> {
+    Scan,
+    /// Compares if the last comparison is this old.
+    Delta {
+        every: Duration,
+    },
+    Compare(&'a [(String, Marks)]),
+}
+
+enum Comparison {
+    /// Not needed, or done.
+    None,
+    /// Needed whatever the server says about the number of messages.
+    Due,
+    Running(Listing),
+}
+
+/// The server's list of UIDs and flags, read side by side with the stored messages.
+struct Listing {
+    /// The tag of the running FETCH, until it has ended.
+    tag: Option<String>,
+    began: u64,
+    /// The first message that was not compared yet, and the last UID that came in order.
+    held: Option<(u32, BTreeSet<String>)>,
+    last: u32,
+    /// How many messages the server named, and how many are stored.
+    named: u32,
+    stored: u32,
+    /// Stored but not named, so far.
+    gone: BTreeSet<u32>,
+    /// Named but not stored.
+    missing: Vec<u32>,
+    /// A flag changed while the list was read, so the next poll has to compare again.
+    stale: bool,
 }
 
 struct Connection {
@@ -124,7 +181,8 @@ impl Spot {
             epoch: parts.next()?.parse().ok()?,
             modseq: parts.next()?.parse().ok()?,
             next: parts.next()?.parse().ok()?,
-            digest: parts.next()?.parse().ok()?,
+            count: parts.next()?.parse().ok()?,
+            compared: parts.next()?.parse().ok()?,
         };
         (parts.next().is_none() && spot.epoch > 0 && spot.next > 0).then_some(spot)
     }
@@ -134,17 +192,16 @@ impl Spot {
             epoch,
             modseq,
             next,
-            digest,
+            count,
+            compared,
         } = self;
-        format!("{epoch} {modseq} {next} {digest}")
+        format!("{epoch} {modseq} {next} {count} {compared}")
     }
 }
 
-/// Another Rust release may hash differently. That costs one new scan.
-fn chain(digest: u64, uid: u32, flags: &BTreeSet<String>) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (digest, uid, flags).hash(&mut hasher);
-    hasher.finish()
+/// Padded, so that IDs sort like UIDs.
+fn id(epoch: u32, uid: u32) -> String {
+    format!("{epoch}/{uid:010}")
 }
 
 fn names<'a>(flags: impl IntoIterator<Item = &'a Flag<'a>>) -> BTreeSet<String> {
@@ -236,16 +293,21 @@ fn done(body: &StatusBody<'_>) -> Result<()> {
 
 /// Never `*`, which also matches the last message when the range is empty.
 fn fetch(first: u32, last: u32, subject: bool) -> Result<CommandBody<'static>> {
+    let uids = SequenceSet::try_from(first..=last).map_err(|_| Protocol)?;
+    Ok(fetch_set(uids, subject))
+}
+
+fn fetch_set(sequence_set: SequenceSet, subject: bool) -> CommandBody<'static> {
     let mut items = vec![MessageDataItemName::Uid, MessageDataItemName::Flags];
     if subject {
         items.push(MessageDataItemName::Envelope);
     }
-    Ok(CommandBody::Fetch {
-        sequence_set: SequenceSet::try_from(first..=last).map_err(|_| Protocol)?,
+    CommandBody::Fetch {
+        sequence_set,
         macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
         uid: true,
         modifiers: Vec::new(),
-    })
+    }
 }
 
 impl Connection {
@@ -391,7 +453,12 @@ impl Connection {
         loop {
             match self.event().await? {
                 Event::CommandSent { .. } => {}
-                Event::DataReceived { data } => return Ok(Reply::Data(data)),
+                Event::DataReceived { data } => {
+                    if let (Data::Expunge(_), Some(selected)) = (&data, &mut self.selected) {
+                        selected.exists = selected.exists.saturating_sub(1);
+                    }
+                    return Ok(Reply::Data(data));
+                }
                 Event::StatusReceived { status } => match status {
                     Status::Untagged(body) => {
                         if let Some(code) = body.code {
@@ -447,6 +514,7 @@ impl Connection {
             parameters,
         })?;
         let (mut epoch, mut next, mut modseq, mut permanent) = (None, None, 0, None);
+        let mut exists = None;
         let mut report = BTreeMap::new();
         let end = loop {
             match self.reply(&tag).await? {
@@ -462,6 +530,7 @@ impl Connection {
                     permanent = Some((known, any));
                 }
                 Reply::Code(_) => {}
+                Reply::Data(Data::Exists(n)) => exists = Some(n),
                 Reply::Data(Data::Vanished { known_uids, .. }) if resync.is_some() => {
                     for range in known_uids.0 {
                         let (a, b) = match range {
@@ -506,71 +575,188 @@ impl Connection {
             epoch: epoch.ok_or(Protocol)?,
             modseq,
             next: next.ok_or(Protocol)?,
+            exists: exists.ok_or(Protocol)?,
             writable: end.code != Some(Code::ReadOnly),
             permanent,
         });
         Ok(report.into_iter().collect())
     }
 
-    /// Whether the messages below `spot.next` are still the ones that were returned, with the
-    /// same flags. An EXPUNGE only gives a position, so it is ignored here. The comparison
-    /// notices what is missing, now or at the next poll (D11).
-    // shortcut: one change to an old message costs a full scan, and each poll reads all flags.
-    // Compare with the stored UIDs before large mailboxes without QRESYNC.
-    async fn unchanged(&mut self, spot: Spot) -> Result<bool> {
-        if spot.next == 1 {
-            return Ok(true);
-        }
-        let (mut digest, mut last, mut same) = (0, 0, true);
-        self.run(fetch(1, spot.next - 1, false)?, |data| {
-            let Data::Fetch { items, .. } = data else {
-                return Ok(());
-            };
-            let message = Message::new(items);
-            match (message.uid, message.flags) {
-                (Some(uid), Some(flags)) if uid > last && uid < spot.next => {
-                    last = uid;
-                    digest = chain(digest, uid, &flags);
+    /// Reads the list up to the next message that has its turn.
+    async fn advance(&mut self, listing: &mut Listing, end: u32) -> Result<()> {
+        while listing.held.is_none()
+            && let Some(tag) = &listing.tag
+        {
+            match self.reply(tag).await? {
+                Reply::Data(Data::Fetch { items, .. }) => {
+                    let message = Message::new(items);
+                    match (message.uid, message.flags) {
+                        // Newer than the position.
+                        (Some(uid), _) if uid >= end => {}
+                        (Some(uid), Some(flags)) if uid > listing.last => {
+                            listing.last = uid;
+                            listing.named += 1;
+                            listing.held = Some((uid, flags));
+                        }
+                        // Out of turn, so the server reports a change made just now. Its own
+                        // turn may already be over, or it took the turn of those before it.
+                        (uid, _) => {
+                            listing.stale = true;
+                            if let Some(uid) = uid {
+                                listing.named += 1;
+                                listing.gone.remove(&uid);
+                            }
+                        }
+                    }
                 }
-                (Some(uid), _) if uid >= spot.next => {}
-                // Out of order, so the server reports a change made just now.
-                _ => same = false,
+                Reply::End(end) => {
+                    done(&end)?;
+                    listing.tag = None;
+                }
+                _ => {}
             }
-            Ok(())
-        })
-        .await?;
-        Ok(same && digest == spot.digest)
+        }
+        Ok(())
+    }
+
+    /// Compares the next stored messages with the server's list. `None` once both have ended.
+    /// Changed flags are returned at once. Deletions wait in `ahead` until the list is complete,
+    /// so that an answer that was cut short does not look like an empty folder.
+    async fn compare(
+        &mut self,
+        ahead: &mut Ahead,
+        stored: &[(String, Marks)],
+        limit: usize,
+    ) -> Result<Option<Batch>> {
+        let (epoch, end) = (ahead.at.epoch, ahead.at.next);
+        let mut listing = match std::mem::replace(&mut ahead.comparison, Comparison::None) {
+            Comparison::Running(listing) => listing,
+            _ => Listing {
+                began: since_1970().as_secs(),
+                tag: match end {
+                    1 => None,
+                    _ => Some(self.send(fetch(1, end - 1, false)?)?),
+                },
+                held: None,
+                last: 0,
+                named: 0,
+                stored: 0,
+                gone: BTreeSet::new(),
+                missing: Vec::new(),
+                stale: false,
+            },
+        };
+        let mut changes = Vec::new();
+        let mut after = None;
+        for (key, known) in stored {
+            // A row from another epoch cannot be compared.
+            let [_, uid] = uid(key).filter(|[e, _]| *e == epoch).ok_or(Expired)?;
+            loop {
+                self.advance(&mut listing, end).await?;
+                match listing.held.take() {
+                    Some((named, _)) if named < uid => listing.missing.push(named),
+                    Some((named, flags)) if named == uid => {
+                        if flags != known.flags {
+                            changes.push((key.clone(), Item::Mark(marks(flags))));
+                        }
+                        break;
+                    }
+                    later => {
+                        listing.held = later;
+                        listing.gone.insert(uid);
+                        break;
+                    }
+                }
+            }
+            listing.stored += 1;
+            if listing.gone.len() + listing.missing.len() > HELD {
+                return Err(Expired);
+            }
+            after = Some(key.clone());
+            if changes.len() == limit {
+                break;
+            }
+        }
+        if let Some(after) = after {
+            ahead.comparison = Comparison::Running(listing);
+            let cursor = ahead.at.token();
+            let coverage = Coverage::Compare { cursor, after };
+            return Ok(Some(Batch { coverage, changes }));
+        }
+        loop {
+            self.advance(&mut listing, end).await?;
+            let Some((named, _)) = listing.held.take() else {
+                break;
+            };
+            listing.missing.push(named);
+            if listing.missing.len() > HELD {
+                return Err(Expired);
+            }
+        }
+        // The server ended its list with OK, but left out messages it says it has.
+        if listing.named < self.selected.as_ref().ok_or(Interrupted)?.exists {
+            return Err(Protocol);
+        }
+        ahead.counted = false;
+        ahead.settled = Some(Spot {
+            // A message that never gets a text counts too, or every poll would compare again.
+            count: listing.stored - listing.gone.len() as u32 + listing.missing.len() as u32,
+            compared: if listing.stale { 0 } else { listing.began },
+            ..ahead.at
+        });
+        let gone: Vec<_> = listing.gone.into_iter().map(|u| (u, Item::Gone)).collect();
+        ahead.report = gone.into_iter();
+        ahead.missing = listing.missing;
+        Ok(None)
     }
 
     async fn page(
         &mut self,
         folder: &str,
         at: Option<Spot>,
-        scan: bool,
+        way: Way<'_>,
         limit: usize,
     ) -> Result<Batch> {
         let here = self.selected.as_ref().is_some_and(|s| s.folder == folder);
         let mut ahead = match self.ahead.take() {
             Some(ahead) if here && Some(ahead.at) == at => ahead,
-            _ => self.start(folder, at, scan).await?,
+            // The list it would continue is gone.
+            _ if matches!(way, Way::Compare(_)) => return Err(Interrupted),
+            _ => self.start(folder, at, &way).await?,
         };
-        let id = |uid| format!("{}/{uid}", ahead.at.epoch);
+        if let Way::Compare(stored) = way
+            && let Some(batch) = self.compare(&mut ahead, stored, limit).await?
+        {
+            self.ahead = Some(ahead);
+            return Ok(batch);
+        }
+        let epoch = ahead.at.epoch;
+        let named = |changes: Vec<(u32, Item)>| {
+            let named = changes
+                .into_iter()
+                .map(|(uid, item)| (id(epoch, uid), item));
+            named.collect()
+        };
 
         let mut changes: Vec<_> = ahead.report.by_ref().take(limit).collect();
-        if !changes.is_empty() {
-            let split = ahead.report.len() > 0;
-            if !split {
-                ahead.at.modseq = ahead.modseq;
-            }
-            let changes = changes.into_iter().map(|(uid, item)| (id(uid), item));
-            let changes = changes.collect();
+        // An empty page must not promise more.
+        while changes.is_empty() && !ahead.missing.is_empty() {
+            let rest = ahead.missing.split_off(limit.min(ahead.missing.len()));
+            let wanted = std::mem::replace(&mut ahead.missing, rest);
+            changes = self.texts(&wanted).await?;
+        }
+        let split = ahead.report.len() > 0 || !ahead.missing.is_empty();
+        if let Some(settled) = ahead.settled.take_if(|_| !split) {
+            ahead.at = settled;
+        }
+        if split || !changes.is_empty() {
             let more = split || ahead.at.next < ahead.end;
             let cursor = ahead.at.token();
             self.ahead = more.then_some(ahead);
             let coverage = Coverage::Delta { cursor, more };
+            let changes = named(changes);
             return Ok(Batch { coverage, changes });
         }
-        ahead.at.modseq = ahead.modseq;
 
         if ahead.fetch.is_none() && ahead.at.next < ahead.end {
             ahead.fetch = Some(self.send(fetch(ahead.at.next, ahead.end - 1, true)?)?);
@@ -592,7 +778,7 @@ impl Connection {
                     }
                     ahead.at.next = uid + 1;
                     if ahead.at.modseq == 0 {
-                        ahead.at.digest = chain(ahead.at.digest, uid, &flags);
+                        ahead.at.count = ahead.at.count.saturating_add(1);
                     }
                     changes.push((uid, Item::Put(subject, marks(flags))));
                 }
@@ -604,45 +790,83 @@ impl Connection {
                 _ => {}
             }
         }
-        let changes = changes.into_iter().map(|(uid, item)| (id(uid), item));
-        let changes = changes.collect();
+        let changes = named(changes);
         let more = ahead.fetch.is_some();
+        let exists = self.selected.as_ref().ok_or(Interrupted)?.exists;
+        let due = match ahead.comparison {
+            Comparison::Due => true,
+            _ => ahead.counted && exists != ahead.at.count,
+        };
         let cursor = ahead.at.token();
-        let coverage = match (scan, more) {
-            (true, true) => Coverage::Part(cursor),
-            (true, false) => Coverage::Full(cursor),
-            (false, _) => Coverage::Delta { cursor, more },
+        let after = String::new();
+        let (coverage, more) = match (way, more) {
+            (Way::Scan, true) => (Coverage::Part(cursor), true),
+            (Way::Scan, false) => (Coverage::Full(cursor), false),
+            (_, false) if due => (Coverage::Compare { cursor, after }, true),
+            (_, more) => (Coverage::Delta { cursor, more }, more),
         };
         self.ahead = more.then_some(ahead);
         Ok(Batch { coverage, changes })
     }
 
+    /// Messages that were found but are not stored. One without a text is left out.
+    async fn texts(&mut self, uids: &[u32]) -> Result<Vec<(u32, Item)>> {
+        let set = SequenceSet::try_from(uids).map_err(|_| Protocol)?;
+        let mut found = BTreeMap::new();
+        self.run(fetch_set(set, true), |data| {
+            if let Data::Fetch { items, .. } = data
+                && let message = Message::new(items)
+                && let Some(subject) = message.subject
+            {
+                let uid = message.uid.filter(|uid| uids.contains(uid));
+                let flags = message.flags.ok_or(Protocol)?;
+                found.insert(uid.ok_or(Protocol)?, Item::Put(subject, marks(flags)));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(found.into_iter().collect())
+    }
+
     /// Opens the folder at a position, or at its beginning.
-    async fn start(&mut self, folder: &str, at: Option<Spot>, scan: bool) -> Result<Ahead> {
-        let report = self.select(folder, at.filter(|_| !scan)).await?;
+    async fn start(&mut self, folder: &str, at: Option<Spot>, way: &Way<'_>) -> Result<Ahead> {
+        let since = at.filter(|_| !matches!(way, Way::Scan));
+        let report = self.select(folder, since).await?;
         let selected = self.selected.as_ref().ok_or(Interrupted)?;
         let (epoch, modseq, end) = (selected.epoch, selected.modseq, selected.next);
         let at = at.unwrap_or(Spot {
             epoch,
             modseq,
             next: 1,
-            digest: 0,
+            count: 0,
+            compared: 0,
         });
         // A position from before QRESYNC came or went has nothing to compare with.
         let known = at.epoch == epoch && at.next <= end && at.modseq <= modseq;
         if !known || (at.modseq == 0) != (modseq == 0) {
             return Err(Expired);
         }
-        if !scan && modseq == 0 && !self.unchanged(at).await? {
-            return Err(Expired);
-        }
+        let counted = modseq == 0 && since.is_some();
+        let old = |every: &Duration| {
+            // Also if the clock was set back.
+            let age = since_1970().as_secs().checked_sub(at.compared);
+            age.is_none_or(|age| age >= every.as_secs())
+        };
+        let due = matches!(way, Way::Delta { every } if counted && old(every));
         Ok(Ahead {
             at,
             report: report.into_iter(),
+            missing: Vec::new(),
             // A scan's cursor dates from its start.
-            modseq: if scan { at.modseq } else { modseq },
+            settled: since.map(|_| Spot { modseq, ..at }),
             end,
             fetch: None,
+            counted,
+            comparison: if due {
+                Comparison::Due
+            } else {
+                Comparison::None
+            },
         })
     }
 
@@ -732,6 +956,8 @@ impl Imap {
             server,
             password,
             connection: None,
+            written: BTreeSet::new(),
+            compare_every: COMPARE_EVERY,
         }
     }
 
@@ -783,25 +1009,42 @@ impl Mailbox for Imap {
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
-        let (at, scan) = match from {
-            Position::Start => (None, true),
-            Position::Resume(token) => (Some(Spot::parse(token).ok_or(Expired)?), true),
-            Position::Since(cursor) => (Some(Spot::parse(cursor).ok_or(Expired)?), false),
+        // Without a report from the server, only a comparison shows this account's own change.
+        let every = match self.written.contains(folder) {
+            true => Duration::ZERO,
+            false => self.compare_every,
         };
+        let (token, way) = match from {
+            Position::Start => (None, Way::Scan),
+            Position::Resume(token) => (Some(token), Way::Scan),
+            Position::Since(cursor) => (Some(cursor), Way::Delta { every }),
+            Position::Compare { cursor, stored } => (Some(cursor), Way::Compare(stored)),
+        };
+        let at = token.map(|token| Spot::parse(token).ok_or(Expired));
+        let at = at.transpose()?;
         if limit == 0 {
             return Err(Protocol);
         }
-        self.connect().await?.page(folder, at, scan, limit).await
+        let connection = self.connect().await?;
+        let batch = connection.page(folder, at, way, limit).await?;
+        if matches!(batch.coverage, Coverage::Delta { more: false, .. }) {
+            self.written.remove(folder);
+        }
+        Ok(batch)
     }
 
     async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
         let Some(uid) = uid(&change.id) else {
             return Written::Refused(Refusal::Invalid);
         };
-        match self.connect().await {
+        let written = match self.connect().await {
             Ok(connection) => connection.store(folder, uid, change).await,
             Err(failure) => Written::NotSent(failure),
+        };
+        if matches!(written, Written::Done | Written::Unknown) {
+            self.written.insert(folder.to_owned());
         }
+        written
     }
 
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>> {

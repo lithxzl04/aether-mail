@@ -163,7 +163,7 @@ Real accounts still wait for a real profile in backlog I.
 
 ## Still open before a real account
 
-- **Changes without QRESYNC cost a full scan.** Corrected on 2026-12-22: iCloud does list QRESYNC after login, but does not confirm it, so the adapter works without it there ([D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer)). Gmail has none. There every changed flag, also one that Aether changed itself, costs a full scan of its folder. The [proposal](uid-comparison.md) needs approval.
+- **Changes without QRESYNC.** Corrected on 2026-12-22: iCloud does list QRESYNC after login, but does not confirm it, so the adapter works without it there ([D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer)). Gmail has none. Such folders are now [compared](uid-comparison.md) instead of scanned again (T37). Using CONDSTORE there is the next step.
 - **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
 - **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

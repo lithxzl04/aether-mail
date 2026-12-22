@@ -104,6 +104,10 @@ const EXTEND: &str = concat!(
 );
 const MARK: &str = "UPDATE message SET flags=?5,mailboxes=?6 WHERE account=?1 AND scope=?2
     AND remote_id=?3 AND born<=?4 AND +seen>=?4";
+const STORED: &str = "SELECT m.remote_id,m.flags,m.mailboxes FROM scope s JOIN message m
+    ON m.account=s.account AND m.scope=s.id
+    WHERE s.account=? AND s.id=? AND m.remote_id>?
+    AND m.born<=s.visible AND +m.seen>=s.visible ORDER BY m.remote_id LIMIT ?";
 const CLEAN: &str = "DELETE FROM message WHERE rowid IN (
     SELECT m.rowid FROM scope s JOIN message m
     ON m.account=s.account AND m.scope=s.id AND m.seen<s.visible LIMIT ?)";
@@ -122,6 +126,10 @@ fn joined(names: &BTreeSet<String>) -> Result<String> {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+fn split(names: String) -> BTreeSet<String> {
+    names.split_whitespace().map(str::to_owned).collect()
 }
 
 /// Text, flags and mailboxes as stored.
@@ -386,9 +394,25 @@ impl Store {
         Ok(self.db.execute(CLEAN, [bound])? == limit || purged)
     }
 
+    /// Up to `limit` visible messages after `after`, by the bytes of their IDs.
+    pub fn stored(&self, scope: Scope, after: &str, limit: usize) -> Result<Vec<(String, Marks)>> {
+        let limit = i64::try_from(limit).map_err(|_| Error::InvalidInput)?;
+        let mut stmt = self.db.prepare(STORED)?;
+        let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
+        let rows = stmt.query_map(params![account, folder, after, limit], |r| {
+            Ok((
+                r.get(0)?,
+                Marks {
+                    flags: split(r.get(1)?),
+                    mailboxes: split(r.get(2)?),
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The marks of a visible message, or `None` if there is no such message.
     pub fn marks(&self, scope: Scope, id: &str) -> Result<Option<Marks>> {
-        let split = |names: String| names.split_whitespace().map(str::to_owned).collect();
         Ok(self
             .db
             .query_row(
@@ -662,10 +686,11 @@ mod tests {
     #[test]
     fn statements_use_the_intended_indexes() {
         let (_tmp, store) = open();
-        for sql in [DROP_FUTURE, EXPIRE, EXTEND] {
+        for sql in [DROP_FUTURE, EXPIRE, EXTEND, STORED] {
             let plan = plan(&store, sql);
             let unique = plan.contains("sqlite_autoindex_message_1");
-            assert!(unique && !plan.contains("INDEX dead"), "{plan}");
+            let slow = plan.contains("INDEX dead") || plan.contains("TEMP B-TREE");
+            assert!(unique && !slow, "{plan}");
         }
         let plan = plan(&store, CLEAN);
         assert!(plan.contains("INDEX dead"), "{plan}");
@@ -791,6 +816,17 @@ mod tests {
                 }
                 let model: Vec<_> = shown.clone().into_iter().collect();
                 assert_eq!(visible(&store, scope), model, "seed {seed} step {step}");
+                let mut walk: Vec<(String, Marks)> = Vec::new();
+                loop {
+                    let after = walk.last().map_or("", |(id, _)| id);
+                    let window = store.stored(scope, after, 2).unwrap();
+                    if window.is_empty() {
+                        break;
+                    }
+                    walk.extend(window);
+                }
+                let marks = model.iter().map(|(id, (_, marks))| (id, marks));
+                assert!(marks.eq(walk.iter().map(|(id, marks)| (id, marks))));
                 let mut found = store.search(scope, "w1").unwrap();
                 found.sort();
                 let expected: Vec<_> = shown

@@ -1,10 +1,10 @@
-# Finding changes without QRESYNC • proposal • 2026-12-22
+# Finding changes without QRESYNC • approved • 2026-12-22
 
-Not approved. It changes the [adapter contract](provider-interface.md). Evidence is in [D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer).
+Approved in [ADR-0012](../decisions/ADR-0012-comparison.md). It changes the [adapter contract](provider-interface.md). Step 1 of the [order of work](#order-of-work) is done ([T37](../logs/index.md)). Evidence is in [D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer).
 
 ## Problem
 
-Without QRESYNC an IMAP server does not say which messages were deleted. Today the adapter lists all flags of a folder at every poll and compares a digest. On any difference the whole folder is scanned again, subjects included.
+This describes the adapter before step 1. Without QRESYNC an IMAP server does not say which messages were deleted. The adapter lists all flags of a folder at every poll and compares a digest. On any difference the whole folder is scanned again, subjects included.
 
 - **Aether causes this itself.** Its own flag changes also change the server's flags, so every star or read mark ends in a full scan.
 - **A scan blocks queued changes.** It starts with a reset, and that hands every change still waiting in the folder to the user.
@@ -93,13 +93,23 @@ Transfer, estimated at 41 bytes per message:
 
 ## Order of work
 
-1. Comparison: contract, storage read, daemon and adapter, with way 3. The random fault test runs with it.
+1. Comparison: contract, storage read, daemon and adapter, with way 3. The random fault test runs with it. **Done.** Until step 2, servers with CONDSTORE also go way 3.
 2. Way 2, with a scripted server that answers like iCloud.
 3. A run against Dovecot on loopback, with QRESYNC off, and with CONDSTORE on and off.
 
 Tests have to show: one changed flag writes one row and blocks no queued change, a listing that is cut short or too short deletes nothing, a comparison that stops anywhere converges, a flag changed back in between is noticed, an idle poll sends no FETCH, and a folder with old IDs is scanned once.
 
+## Details settled while building step 1
+
+- **A list out of order.** A server may report a change in the middle of its list. A message named that way counts as present, also if its turn is already over, and the folder is compared again at the next poll.
+- **A message without a text** that the list names is asked for once per comparison. It counts as known, so it does not cause a comparison at every poll.
+- **After a scan** there is always one comparison, because what changed during the scan shows nowhere else.
+- **The time of the last comparison** is when it began, on the wall clock. If the clock was set back, the folder is compared.
+- The daemon hands over 1,000 stored messages at a time and still commits at most 125 changes at once.
+
 ## Decisions for the user
+
+All three were approved on 2026-12-22.
 
 1. The contract change in section 1, with padded IDs and one more scan per folder.
 2. QRESYNC stays off where the server does not confirm it, so iCloud goes way 2.

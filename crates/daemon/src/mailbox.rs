@@ -29,6 +29,8 @@ const PAGE_BYTES: usize = 1 << 20;
 /// read, and for one far too long.
 const UNREADABLE_PAUSE: Duration = Duration::from_secs(15 * 60);
 const LONGEST_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Stored messages handed to an adapter at once for a comparison.
+const WINDOW: usize = if cfg!(test) { 4 } else { 1000 };
 /// Reads spent on a change with an unknown outcome before the user has to decide (D21).
 const CHECKS: u32 = 3;
 
@@ -38,6 +40,11 @@ pub enum Position<'a> {
     Start,
     Resume(&'a str),
     Since(&'a str),
+    /// The next stored messages of a comparison, by the bytes of their IDs. Empty after the last.
+    Compare {
+        cursor: &'a str,
+        stored: &'a [(String, Marks)],
+    },
 }
 
 /// What a page covers. The strings mean nothing outside the adapter.
@@ -50,6 +57,9 @@ pub enum Coverage {
     /// Replaying from `cursor` must report everything not yet returned. Without `more` the
     /// folder is current as of when the server made the report, not as of now.
     Delta { cursor: String, more: bool },
+    /// A delta that only a comparison can complete. It continues with the messages stored after
+    /// this ID, which has to grow.
+    Compare { cursor: String, after: String },
 }
 
 pub enum Item {
@@ -358,13 +368,26 @@ async fn pull<M: Mailbox>(
     scope: Scope,
 ) -> Result<(), Stop> {
     let mut scanned = false;
+    // Where a comparison continues, and how far it has come.
+    let mut after: Option<String> = None;
+    let mut reached: Option<String> = None;
     loop {
         // Always from the committed position, never from the last answer.
         let read =
             move |store: &mut Store| Ok((store.checkpoint(scope)?, store.continuation(scope)?));
         let (base, resume) = db.ask(read).await?;
+        let stored = match after.take() {
+            Some(after) => {
+                let window = move |store: &mut Store| store.stored(scope, &after, WINDOW);
+                Some(db.ask(window).await?)
+            }
+            None => None,
+        };
         let from = match (base.cursor(), &resume) {
-            (Some(cursor), _) => Position::Since(cursor),
+            (Some(cursor), _) => match &stored {
+                Some(stored) => Position::Compare { cursor, stored },
+                None => Position::Since(cursor),
+            },
             (None, Some(token)) => Position::Resume(token),
             (None, None) => Position::Start,
         };
@@ -376,10 +399,16 @@ async fn pull<M: Mailbox>(
         match next {
             Next::Current => return Ok(()),
             Next::More => {}
+            Next::Compare(from) if reached.as_ref() < Some(&from) => {
+                reached = Some(from.clone());
+                after = Some(from);
+            }
+            Next::Compare(_) => return Err(Failure::Protocol.into()),
             // One new scan per round, so a server that expires every position cannot loop.
             Next::Rescan if scanned => return Err(Failure::Expired.into()),
             Next::Rescan => {
                 scanned = true;
+                reached = None;
                 mailbox.disconnect();
                 db.ask(move |store| store.apply(&base, Page::Reset, &[]))
                     .await?;
@@ -391,6 +420,7 @@ async fn pull<M: Mailbox>(
 enum Next {
     Current,
     More,
+    Compare(String),
     Rescan,
 }
 
@@ -418,17 +448,21 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
         Coverage::Part(token) => (Page::More(token), Next::More),
         Coverage::Full(cursor) => (Page::Complete(cursor), Next::More),
         Coverage::Delta { cursor, more } => {
-            if changes.is_empty() && base.cursor() == Some(&cursor) {
-                // Nothing to store. Promising more without moving would never end.
-                return match more {
-                    true => Err(Failure::Protocol.into()),
-                    false => Ok(Next::Current),
-                };
-            }
             let next = if more { Next::More } else { Next::Current };
             (Page::Delta(cursor), next)
         }
+        Coverage::Compare { cursor, after } => (Page::Delta(cursor), Next::Compare(after)),
     };
+    if let Page::Delta(cursor) = &page
+        && changes.is_empty()
+        && base.cursor() == Some(cursor.as_str())
+    {
+        // Nothing to store. Promising more without moving would never end.
+        return match next {
+            Next::More => Err(Failure::Protocol.into()),
+            next => Ok(next),
+        };
+    }
     let step = move |store: &mut Store| {
         let changes: Vec<_> = changes
             .iter()

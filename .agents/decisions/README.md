@@ -21,3 +21,5 @@
 [ADR-0010](ADR-0010-refused-changes.md) gives changes the server refused their own state, in schema v6.
 
 [ADR-0011](ADR-0011-connections.md) approves TLS, login and pause rules for real servers and their libraries, and adds schema v7 with the first migration.
+
+[ADR-0012](ADR-0012-comparison.md) adds a comparison with the stored messages to the adapter contract, for servers without confirmed QRESYNC, and sets its intervals.

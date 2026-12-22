@@ -3,13 +3,16 @@
 use super::{Bench, PAGE, Random, Server, converge, run};
 use crate::{
     mailbox::{
-        Batch, Coverage, Failure, Item, Mailbox, Mutation, Position, Refusal, Written, imap::Imap,
+        Batch, Coverage, Db, Failure, Item, Mailbox, Mutation, Position, Refusal, Stop, Written,
+        imap::Imap, pull, push,
     },
     tls::{
         CONNECT_LIMIT,
         tests::{Stream, encrypt, trusting},
     },
 };
+use aether_core::Scope;
+use aether_storage::{Change, Marks, Operation, OperationState, Page, Store};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -114,6 +117,13 @@ pub(super) fn mail(uid: u32, flags: &str, subject: &str) -> String {
     )
 }
 
+/// An ID without the zeros that make it sort like its UID.
+fn short(id: &str) -> String {
+    let (epoch, uid) = id.split_once('/').unwrap();
+    assert_eq!(uid.len(), 10);
+    format!("{epoch}/{}", uid.trim_start_matches('0'))
+}
+
 /// The coverage and the changes as text.
 fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure> {
     let Batch { coverage, changes } = page?;
@@ -121,11 +131,12 @@ fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure>
         Coverage::Part(token) => format!("part {token}"),
         Coverage::Full(cursor) => format!("full {cursor}"),
         Coverage::Delta { cursor, more } => format!("delta {cursor} {more}"),
+        Coverage::Compare { cursor, after } => format!("compare {cursor} after {after}"),
     };
-    let change = |(id, item)| match item {
-        Item::Put(text, marks) => format!("{id} put {text} {:?}", marks.flags),
-        Item::Mark(marks) => format!("{id} mark {:?}", marks.flags),
-        Item::Gone => format!("{id} gone"),
+    let change = |(id, item): (String, _)| match (short(&id), item) {
+        (id, Item::Put(text, marks)) => format!("{id} put {text} {:?}", marks.flags),
+        (id, Item::Mark(marks)) => format!("{id} mark {:?}", marks.flags),
+        (id, Item::Gone) => format!("{id} gone"),
     };
     Ok((coverage, changes.into_iter().map(change).collect()))
 }
@@ -154,16 +165,16 @@ fn a_scan_resumes_after_its_last_uid_and_keeps_its_first_modseq() {
     let (mut imap, server) = peer(vec![first, second]);
     run(async {
         let page = shown(imap.page("INBOX", Position::Start, 2).await).unwrap();
-        assert_eq!(page.0, "part 42 9 71 0");
+        assert_eq!(page.0, "part 42 9 71 0 0");
         // A keyword that looks like a system flag is not taken for one.
         let first = r#"42/3 put hello {"$seen", "$work"}"#;
         assert_eq!(page.1, [first, "42/70 put  {}"]);
         // The third message was read but not returned, and then the connection ended.
-        let from = Position::Resume("42 9 71 0");
+        let from = Position::Resume("42 9 71 0 0");
         assert!(imap.page("INBOX", from, 2).await.is_err());
         imap.disconnect();
         let page = shown(imap.page("INBOX", from, 2).await).unwrap();
-        assert_eq!(page.0, "full 42 9 101 0");
+        assert_eq!(page.0, "full 42 9 101 0 0");
         assert_eq!(page.1, ["42/100 put new {}"]);
     });
     server.join().unwrap();
@@ -189,7 +200,7 @@ fn a_split_report_keeps_the_old_cursor_until_its_last_page() {
     ));
     let (mut imap, server) = peer(vec![lost, whole]);
     run(async {
-        let old = "42 9 10 0";
+        let old = "42 9 10 0 0";
         let from = Position::Since(old);
         let page = shown(imap.page("INBOX", from, PAGE).await);
         assert_eq!(page, Err(Failure::Interrupted));
@@ -198,16 +209,16 @@ fn a_split_report_keeps_the_old_cursor_until_its_last_page() {
         assert_eq!(page.0, format!("delta {old} true"));
         assert_eq!(page.1, ["42/3 gone", "42/5 gone", "42/6 gone"]);
         let page = shown(imap.page("INBOX", from, PAGE).await).unwrap();
-        assert_eq!(page.0, "delta 42 12 10 0 true");
+        assert_eq!(page.0, "delta 42 12 10 0 0 true");
         assert_eq!(page.1, [r#"42/7 mark {"$seen"}"#]);
-        let from = Position::Since("42 12 10 0");
+        let from = Position::Since("42 12 10 0 0");
         let page = shown(imap.page("INBOX", from, PAGE).await).unwrap();
-        assert_eq!(page.0, "delta 42 12 21 0 false");
+        assert_eq!(page.0, "delta 42 12 21 0 0 false");
         assert_eq!(page.1, ["42/20 put new {}"]);
         // Nothing new: the same cursor and no changes.
-        let from = Position::Since("42 12 21 0");
+        let from = Position::Since("42 12 21 0 0");
         let page = shown(imap.page("INBOX", from, PAGE).await).unwrap();
-        assert_eq!(page, ("delta 42 12 21 0 false".into(), vec![]));
+        assert_eq!(page, ("delta 42 12 21 0 0 false".into(), vec![]));
     });
     server.join().unwrap();
 }
@@ -252,70 +263,323 @@ fn void_positions_expire_and_broken_answers_do_not_commit() {
         let mut script = hello(true);
         script.push((command, answer));
         let (mut imap, server) = peer(vec![script]);
-        let page = run(imap.page("INBOX", Position::Since("42 9 10 0"), PAGE));
+        let page = run(imap.page("INBOX", Position::Since("42 9 10 0 0"), PAGE));
         assert_eq!(shown(page), Err(failure), "{case}");
         drop(imap);
         // The oversized answer may meet a closed socket.
         assert!(server.join().is_ok() || case.contains("xxx"), "{case}");
     }
     let (mut imap, _server) = peer(vec![]);
-    for token in ["", "1 2 3", "0 1 1 0", "1 1 0 0", "1 1 1 0 0", "a 1 1 0"] {
+    for token in [
+        "",
+        // From before comparisons, when IDs did not sort.
+        "1 1 1 0",
+        "0 1 1 0 0",
+        "1 1 0 0 0",
+        "1 1 1 0 0 0",
+        "a 1 1 0 0",
+    ] {
         let page = run(imap.page("INBOX", Position::Since(token), PAGE));
         assert_eq!(shown(page), Err(Expired), "{token}");
     }
 }
 
-#[test]
-fn without_qresync_any_change_to_an_old_message_expires_the_cursor() {
-    const FLAGS: &str = "UID FETCH 1:9 (UID FLAGS)";
-    let list = |uids: &[(u32, &str)]| {
-        let line =
-            |(uid, flags): &(u32, &str)| format!("* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n");
-        uids.iter().map(line).collect::<String>() + "TAG OK done\r\n"
+const TEXTS: &str = "UID FETCH 1:9 (UID FLAGS ENVELOPE)";
+const FLAGS: &str = "UID FETCH 1:9 (UID FLAGS)";
+
+/// A folder without modseq, in epoch 42.
+fn folder(next: u32, exists: u32) -> (&'static str, String) {
+    let exists = format!("* {exists} EXISTS\r\n");
+    (SELECT, selected(42, next, None, &exists))
+}
+
+fn listed(uids: &[(u32, &str)]) -> String {
+    let line = |(uid, flags): &(u32, &str)| format!("* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n");
+    uids.iter().map(line).collect()
+}
+
+fn list(uids: &[(u32, &str)]) -> String {
+    listed(uids) + "TAG OK done\r\n"
+}
+
+/// The stored messages, each with its flags.
+async fn stored(db: &Db, scope: Scope) -> Vec<String> {
+    let all = db.ask(move |store| store.stored(scope, "", 100)).await;
+    let line = |(id, marks): (String, Marks)| {
+        let flags = Vec::from_iter(marks.flags).join(" ");
+        format!("{} {flags}", short(&id)).trim_end().to_owned()
     };
-    let same = list(&[(4, "\\Seen"), (8, "")]);
+    all.unwrap().into_iter().map(line).collect()
+}
+
+/// Stores messages without flags under a cursor whose last comparison was long ago.
+async fn store(db: &Db, uids: &'static [u32]) -> Scope {
+    let account = db.account;
+    db.ask(move |store| {
+        let scope = store.bind(account, "INBOX")?;
+        let base = store.checkpoint(scope)?;
+        let ids: Vec<_> = uids.iter().map(|uid| format!("42/{uid:010}")).collect();
+        let marks = Marks::default();
+        let put = |id| Change::Put {
+            id,
+            body: "text",
+            marks: &marks,
+        };
+        let changes: Vec<_> = ids.iter().map(|id| put(id)).collect();
+        let cursor = format!("42 0 10 {} 1", uids.len());
+        store.apply(&base, Page::Complete(cursor), &changes)?;
+        Ok(scope)
+    })
+    .await
+    .unwrap()
+}
+
+#[test]
+fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
     let mut script = hello(false);
-    let folder = |next| (SELECT, selected(42, next, None, ""));
     script.extend([
-        folder(10),
+        folder(10, 3),
         (
-            "UID FETCH 1:9 (UID FLAGS ENVELOPE)",
-            mail(4, "\\Seen", "\"a\"") + &mail(8, "", "\"b\"") + "TAG OK done\r\n",
+            TEXTS,
+            mail(4, "\\Seen", "\"a\"")
+                + &mail(7, "", "\"b\"")
+                + &mail(8, "", "\"c\"")
+                + "TAG OK done\r\n",
         ),
-        folder(10),
-        (FLAGS, same.clone()),
-        // A new message leaves the old ones as they were.
-        folder(12),
-        // An EXPUNGE names a position, never a UID.
-        (FLAGS, format!("* 2 EXPUNGE\r\n{same}")),
+        // What changed during the scan only shows in a comparison.
+        folder(10, 3),
+        (FLAGS, list(&[(4, ""), (7, ""), (8, "")])),
+        // Nothing changed, so nothing is listed.
+        folder(10, 3),
+        // A message is gone.
+        folder(10, 2),
+        (FLAGS, list(&[(4, ""), (8, "\\Answered")])),
+        // One is new, and the number fits.
+        folder(12, 3),
         (
             "UID FETCH 10:11 (UID FLAGS ENVELOPE)",
-            mail(11, "", "\"c\"") + "TAG OK done\r\n",
+            mail(11, "", "\"d\"") + "TAG OK done\r\n",
         ),
+        // Aether changes a flag itself.
+        (
+            "UID STORE 8 +FLAGS (\\Flagged)",
+            "* 2 FETCH (UID 8 FLAGS (\\Answered \\Flagged))\r\nTAG OK done\r\n".into(),
+        ),
+        folder(12, 3),
+        (
+            "UID FETCH 1:11 (UID FLAGS)",
+            list(&[(4, ""), (8, "\\Answered \\Flagged"), (11, "")]),
+        ),
+        folder(12, 3),
+        (END, String::new()),
     ]);
-    for changed in [
-        list(&[(4, ""), (8, "")]),
-        list(&[(8, "")]),
-        list(&[(4, "\\Seen"), (8, ""), (4, "")]),
-    ] {
-        script.extend([folder(10), (FLAGS, changed)]);
-    }
     let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
     run(async {
-        let page = shown(imap.page("INBOX", Position::Start, PAGE).await).unwrap();
-        assert_eq!(page.1, [r#"42/4 put a {"$seen"}"#, "42/8 put b {}"]);
-        let cursor = page.0.strip_prefix("full ").unwrap().to_owned();
-        let from = Position::Since(&cursor);
-        let page = shown(imap.page("INBOX", from, PAGE).await).unwrap();
-        assert_eq!(page, (format!("delta {cursor} false"), vec![]));
-        let page = shown(imap.page("INBOX", from, PAGE).await).unwrap();
-        assert!(page.0.starts_with("delta 42 0 12 "), "{}", page.0);
-        assert_eq!(page.1, ["42/11 put c {}"]);
-        for _ in 0..3 {
-            let page = imap.page("INBOX", from, PAGE).await;
-            assert_eq!(shown(page), Err(Failure::Expired));
+        let scope = db.ask(|store| store.bind(1, "INBOX")).await.unwrap();
+        let at = || db.ask(move |store| store.checkpoint(scope));
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, ["42/4", "42/7", "42/8"]);
+
+        let base = at().await.unwrap();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert!(at().await.unwrap() == base);
+
+        let waiting = Operation {
+            id: [1; 16],
+            payload: b"+$flagged 42/0000000008".to_vec(),
+        };
+        db.ask(move |store| store.enqueue(&base, &waiting))
+            .await
+            .unwrap();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, ["42/4", "42/8 $answered"]);
+        // A new scan would have handed it to the user.
+        let head = db.ask(move |store| store.outstanding(scope)).await.unwrap();
+        assert!(matches!(head, Some((_, OperationState::Pending))));
+
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(
+            stored(&db, scope).await,
+            ["42/4", "42/8 $answered", "42/11"]
+        );
+        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        let flagged = ["42/4", "42/8 $answered $flagged", "42/11"];
+        assert_eq!(stored(&db, scope).await, flagged);
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_list_that_ends_early_deletes_nothing() {
+    use Failure::{Interrupted, Protocol};
+    let bench = Bench::new();
+    let some = listed(&[(4, "\\Seen"), (8, "")]);
+    for (account, answer, expected) in [
+        (1, some.clone(), Err(Interrupted)),
+        (2, some.clone() + "TAG NO later\r\n", Err(Interrupted)),
+        (3, some.clone() + "TAG BAD what\r\n", Err(Protocol)),
+        // It says that there are three messages.
+        (4, some.clone() + "TAG OK done\r\n", Err(Protocol)),
+        (5, "TAG OK done\r\n".into(), Err(Protocol)),
+        (6, some + "* 2 EXPUNGE\r\nTAG OK done\r\n", Ok(())),
+    ] {
+        let mut script = hello(false);
+        script.extend([folder(10, 3), (FLAGS, answer)]);
+        let (mut imap, server) = peer(vec![script]);
+        let db = bench.db(account);
+        run(async {
+            let scope = store(&db, &[4, 7, 8]).await;
+            let result = pull(&db, &mut imap, "INBOX", scope).await;
+            assert_eq!(result, expected.map_err(Stop::Server), "{account}");
+            let left = stored(&db, scope).await;
+            let ids: Vec<_> = left.iter().map(|m| m.split(' ').next().unwrap()).collect();
+            match expected {
+                Ok(()) => assert_eq!(left, ["42/4 $seen", "42/8"]),
+                Err(_) => assert_eq!(ids, ["42/4", "42/7", "42/8"], "{account}"),
+            }
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_flag_that_changed_back_after_a_lost_comparison_is_noticed() {
+    let mut lost = hello(false);
+    let half = listed(&[(1, "\\Seen"), (2, ""), (3, ""), (4, ""), (5, "")]);
+    lost.extend([folder(10, 6), (FLAGS, half)]);
+    let mut again = hello(false);
+    let same = [(1, ""), (2, ""), (3, ""), (4, ""), (5, ""), (6, "")];
+    again.extend([folder(10, 6), (FLAGS, list(&same)), (END, String::new())]);
+    let (mut imap, server) = peer(vec![lost, again]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let scope = store(&db, &[1, 2, 3, 4, 5, 6]).await;
+        let result = pull(&db, &mut imap, "INBOX", scope).await;
+        assert_eq!(result, Err(Stop::Server(Failure::Interrupted)));
+        // The first window was committed.
+        assert_eq!(stored(&db, scope).await[0], "42/1 $seen");
+        imap.disconnect();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await[0], "42/1");
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_change_reported_out_of_turn_deletes_nothing_and_is_compared_again() {
+    let mut script = hello(false);
+    // The list starts with a change to its last message. Then the first one changes, once named
+    // and once by its position only.
+    let mixed = [
+        (8, "\\Seen"),
+        (4, ""),
+        (7, ""),
+        (8, "\\Seen"),
+        (4, "\\Seen"),
+    ];
+    let position = "* 1 FETCH (FLAGS (\\Seen))\r\n";
+    let same = [(4, "\\Seen"), (7, ""), (8, "\\Seen")];
+    script.extend([
+        folder(10, 3),
+        (FLAGS, listed(&mixed) + position + "TAG OK done\r\n"),
+        folder(10, 3),
+        (FLAGS, list(&same)),
+        folder(10, 3),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let scope = store(&db, &[4, 7, 8]).await;
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, ["42/4", "42/7", "42/8 $seen"]);
+        for _ in 0..2 {
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            let now = stored(&db, scope).await;
+            assert_eq!(now, ["42/4 $seen", "42/7", "42/8 $seen"]);
         }
     });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_message_that_is_not_stored_is_fetched_and_one_without_text_is_not_asked_for_again() {
+    let mut script = hello(false);
+    let all = [1, 2, 3, 4, 5, 6, 8, 9].map(|uid| (uid, ""));
+    script.extend([
+        folder(10, 8),
+        (FLAGS, list(&all)),
+        // At most three changes in a page.
+        ("UID FETCH 1:3 (UID FLAGS ENVELOPE)", list(&[(1, "")])),
+        (
+            "UID FETCH 5:6,9 (UID FLAGS ENVELOPE)",
+            mail(6, "\\Seen", "\"new\"") + &mail(9, "", "\"new\"") + "TAG OK done\r\n",
+        ),
+        folder(10, 8),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let scope = store(&db, &[4, 8]).await;
+        for _ in 0..2 {
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            let now = stored(&db, scope).await;
+            assert_eq!(now, ["42/4", "42/6 $seen", "42/8", "42/9"]);
+        }
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_empty_folder_and_one_with_old_ids_end_up_current() {
+    let mut empty = hello(false);
+    // Nothing to list, before and after the scan.
+    empty.extend([folder(1, 0), folder(1, 0), (END, String::new())]);
+    let mut script = hello(false);
+    script.extend([
+        folder(10, 1),
+        (TEXTS, mail(4, "", "\"a\"") + "TAG OK done\r\n"),
+        folder(10, 1),
+        (FLAGS, list(&[(4, "")])),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![empty, script]);
+    let bench = Bench::new();
+    let (db, old) = (bench.db(1), bench.db(2));
+    run(async {
+        let scope = db.ask(|store| store.bind(1, "INBOX")).await.unwrap();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, [""; 0]);
+
+        let before = move |store: &mut Store| {
+            let scope = store.bind(2, "INBOX")?;
+            let base = store.checkpoint(scope)?;
+            let put = Change::Put {
+                id: "42/4",
+                body: "a",
+                marks: &Marks::default(),
+            };
+            store.apply(&base, Page::Complete("42 0 10 77".into()), &[put])?;
+            Ok(scope)
+        };
+        let scope = old.ask(before).await.unwrap();
+        pull(&old, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&old, scope).await, ["42/4"]);
+    });
+    drop(imap);
     server.join().unwrap();
 }
 
@@ -622,6 +886,7 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                 // A modseq is never zero.
                 let modseq = server.state + 1;
                 let next = server.next;
+                answer += &format!("* {} EXISTS\r\n", server.mail.len());
                 answer += &format!("* OK [UIDVALIDITY {epoch}] a\r\n* OK [UIDNEXT {next}] b\r\n");
                 if qresync {
                     answer += &format!("* OK [HIGHESTMODSEQ {modseq}] c\r\n");
@@ -718,7 +983,10 @@ fn converges(qresync: bool) {
                         serve(&socket.unwrap(), &server, qresync);
                     }
                 });
-                imap("localhost", port)
+                let mut imap = imap("localhost", port);
+                // Ten minutes would never pass here.
+                imap.compare_every = Duration::ZERO;
+                imap
             },
         );
     }

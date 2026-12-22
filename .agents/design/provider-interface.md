@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md) and [ADR-0012](../decisions/ADR-0012-comparison.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -35,6 +35,8 @@ An `Item` is a message with its text and marks (flags and mailboxes), new marks 
 
 `Part`, `Full` and `Delta` map one to one to the store's `More`, `Complete` and `Delta`. Resetting is the daemon's job.
 
+`Compare` is a delta that only a [comparison](uid-comparison.md) can complete. The daemon commits it and asks again with the next stored messages after the ID that the adapter named, in the order of their bytes. An empty list means that there are no more.
+
 Rules, each with the reason it exists:
 
 1. **Committed before continued.** The daemon asks for the next page only after committing the last one, always from the committed position.
@@ -47,6 +49,7 @@ Rules, each with the reason it exists:
 8. **JMAP: `notFound` for an ID from this page is a deletion.** This replaces D15's rule to reject the page. RFC 8620 §5.2 allows an ID to be created in one page and destroyed in a later one, so rejecting would replay the same page forever. It holds only after the reply's account has been checked.
 9. **IDs carry the protocol epoch,** such as `UIDVALIDITY/UID`. An old intent can then never hit a new message.
 10. **Full UID comparison** is needed for IMAP servers without QRESYNC, because they do not report deletions. An `EXPUNGE` that cannot be mapped to a UID voids the scan (D11).
+11. **A comparison always ends.** The ID after which it continues has to grow, or the daemon stops with a protocol error. It deletes nothing before the server's list is complete, and starts over if it is interrupted.
 
 ## Writes
 
@@ -120,12 +123,12 @@ Each JSON response is capped at 1 MiB before decoding. A page that repeats the a
 
 [D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implemented the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs), at first in daemon tests. Since step 3 of the [connection design](connections.md#imap-login) it connects with TLS and logs in with a password, also in the tests. [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) tried it against Dovecot. Each folder that can be opened is a scope, named as the server writes it.
 
-Scan tokens and cursors are the same string: `UIDVALIDITY modseq next digest`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
+Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count compared`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
 
 - **With QRESYNC,** SELECT reports flags and deletions. A report over one page keeps the old cursor until its last page (rule 2). It is held in memory and ends after at most 10,000 changes. A longer one expires the cursor. After the report only `next` moves, up to the UIDNEXT of that SELECT, so a round always ends.
-- **Without QRESYNC,** `digest` covers the UIDs and flags that were returned. Each poll reads all flags again and compares. New messages alone are a delta. Any other difference expires the cursor and scans again.
+- **Without QRESYNC,** `count` is how many messages are below `next`, and `compared` is when the last [comparison](uid-comparison.md) began. New messages are a delta. The folder is compared if the server has another number of messages, after Aether changed a flag, and every 10 minutes.
 
-Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter ignores its position and finds the deletion through the next report or digest instead. The scan is still published, and the deletion follows.
+Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter ignores its position and finds the deletion through the next report or comparison instead. The scan is still published, and the deletion follows.
 
 A write counts as done only if the answer shows the flag on that UID, because OK alone also comes for a message that is gone. A NO without a specific code stays unknown. A UID from another epoch is never sent.
 
@@ -133,7 +136,7 @@ The driver changed with it. `NotSent(Expired)` resets the folder, which blocks i
 
 Known limits, to settle before live accounts:
 
-- Without QRESYNC, one changed flag or deletion costs a full scan, and every poll reads all flags. A [comparison with the stored messages](uid-comparison.md) is proposed and needs a contract change. iCloud, Gmail and other servers need it.
+- Without QRESYNC, a flag changed elsewhere can take 10 minutes to show, also where CONDSTORE could tell at once. That is step 2 of the [comparison](uid-comparison.md#order-of-work).
 - The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
 - One response that the library cannot parse stops its folder until the message is gone.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.

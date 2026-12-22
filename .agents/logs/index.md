@@ -167,3 +167,13 @@ T36 • 2026-12-22 • Another draft when a JMAP send is tried again ([design](.
 **How the tests ran.** Built once, then as separate programs in two groups with four threads in total, instead of one after another with `cargo test`.
 
 Not tested: a real server. Stalwart did not find drafts by Message-ID in D33, so it would not reach the new code.
+
+T37 • 2026-12-22 • Comparison with the stored messages, step 1 of [finding changes without QRESYNC](../design/uid-comparison.md), at base e4a8354. `nix flake check --cores 2 --no-write-lock-file -L` passed with 110 tests (output r4ac5blb1dfswbb6wmk1fbryq5v4z3q8-aetherd), and its source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 110 tests in `nix develop` passed. `cargo audit` found no vulnerabilities in 172 packages, only the known chrono warning. The lockfile and the schema did not change.
+
+**Tests.** The new IMAP cases run the real driver and the encrypted store against scripted TLS connections. They check that an idle poll sends nothing after SELECT, that a deletion and a flag Aether changed itself are found without a scan, that a queued change stays queued, that a list which ends early or is too short deletes nothing, that a flag which changed back after a lost comparison is noticed, that a change reported in the middle of the list deletes nothing, and that a folder with old IDs is scanned once. The random fault test without QRESYNC now compares at every poll. The storage model test also walks the stored messages in windows, and the index test covers the new query.
+
+**Found by reading the diff:** three unknown messages in a row without a text made an empty page that promised more, which the daemon takes for a protocol error. Fixed, with a test.
+
+**Deliberate faults** in a scratch copy each failed a test: accepting a list that is too short, deleting a message named out of turn, not comparing again after one, not counting messages without a text, ignoring the number of messages, forgetting Aether's own change, IDs without padding, a comparison that may stand still, saving the time of the comparison too early, not counting removed messages, giving up after one request for missing texts, comparing at every poll, and never comparing by time.
+
+Not tested: a real server, a large folder over a real connection, and memory use.
