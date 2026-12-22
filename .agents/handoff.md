@@ -2,19 +2,22 @@
 
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
-## W9 review ready • 2026-12-22
+## W9 stopped on its conditions • 2026-12-22
 
-The approved [design and measurement](design/inventory-replacement.md) is complete. [T14](logs/index.md) covers the corrected experiment. W9 still blocks live adapters. Obtain explicit approval for implementation and a schema version decision. ADR-0003 requires verified backup, migration and restore testing. Refusing disposable v1 profiles instead requires an explicit exception. No application changes in T14.
+[ADR-0006](decisions/ADR-0006-lock-follow-ups.md) approves implementation only if reuse scans are no slower than reindexing, no cleanup batch exceeds 0.5 s and the model test passes. The [T14 results](design/inventory-replacement.md) fail the batch condition: 755 ms for 25 rows at full ID turnover. Reuse scans pass at 5,000 skewed messages: 1.9 s against 12.4 s with 1% changed, and 12.6 s against 12.1–12.5 s at full turnover, which is within run-to-run noise. The 10,000 uniform case was not rerun with the corrected plans. Separately, refusing v1 profiles conflicts with ADR-0003 and needs the user's confirmation.
 
-Keep the untracked proposal and experiments/storage/tests/replace.rs. T13 daemon and storage changes remain unstaged. Protocol research is staged separately, including part of this handoff. Do not mix these changes or commit without authorization.
+Next, if the user agrees: rerun with smaller batches and report per-batch percentiles, not only the maximum. Check whether a WAL checkpoint or an FTS5 merge lands in the slow batch. That is a hypothesis, not yet checked. Do not start implementation.
 
 ## Other storage and daemon work
 
-Also open, each needing approval:
-- W7 hardening: `cipher_memory_security` and core dumps
-- D-Bus lock triggers
-- how a submission in flight behaves on lock, before backlog F
-- backlog C adapter contracts, F submission, G UI comparison
+Decided in ADR-0006:
+- core dumps are off ([T15](logs/index.md))
+- `cipher_memory_security` is approved for measurement only, not run yet
+- a submission in flight on lock gets a short grace period only inside the commit window, a contract for backlog F
+- D-Bus triggers are deferred until before backlog I
+- verified commits are pre-authorized, with the repo-local noreply identity
+
+Still open: final page caps and lock deadline (they need measurement), a task-claim convention for parallel agents (draft pending user review), backlog F and G. All storage and daemon work through T15 is committed.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
 

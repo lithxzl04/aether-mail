@@ -3,7 +3,11 @@
 mod session;
 
 use aether_storage::{Error, Store};
-use rustix::{io::Errno, net::sockopt::socket_peercred, process::geteuid};
+use rustix::{
+    io::Errno,
+    net::sockopt::socket_peercred,
+    process::{DumpableBehavior, Resource, Rlimit, geteuid, set_dumpable_behavior, setrlimit},
+};
 use session::{Closed, Draining, Provider, Session, synthetic};
 use std::{
     env,
@@ -339,6 +343,16 @@ fn password() -> io::Result<Zeroizing<String>> {
 }
 
 fn main() -> io::Result<()> {
+    // ADR-0006: keep passphrases and decrypted mail out of core files and same-UID ptrace.
+    // The limit covers fs.suid_dumpable=2 hosts, where a pipe handler still gets the dump.
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?;
     let mut args = env::args_os().skip(1);
     let action = args.next();
     if args.next().is_some() {

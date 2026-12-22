@@ -67,6 +67,17 @@ fn lock_disconnect_retry_and_restart() {
     assert!(!input(root, "init", PASS).status.success());
     let mut service = Daemon(command(root, "serve").spawn().unwrap());
     wait_status(root, "locked");
+    // ADR-0006: not dumpable, so no core file and no same-UID access to its memory.
+    // Never print the result: on failure it holds the inherited environment.
+    let environ = fs::read(format!("/proc/{}/environ", service.0.id()));
+    assert!(
+        matches!(&environ, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "daemon is dumpable"
+    );
+    let limits = fs::read_to_string(format!("/proc/{}/limits", service.0.id())).unwrap();
+    let core = limits.lines().find(|l| l.starts_with("Max core file size"));
+    let core: Vec<_> = core.unwrap().split_whitespace().skip(4).take(2).collect();
+    assert_eq!(core, ["0", "0"]);
     assert_eq!(
         socket.metadata().unwrap().permissions().mode() & 0o777,
         0o600
