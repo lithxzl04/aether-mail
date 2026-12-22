@@ -1,0 +1,254 @@
+//! Questions about mail, on mail.sock. Both directions carry JSON with its length in front, as
+//! four big-endian bytes.
+use crate::{check_peer, invalid, read_until};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
+const ANSWER: usize = 8 * 1024 * 1024;
+
+pub fn send(mut socket: &UnixStream, message: &Value) -> io::Result<()> {
+    let body = message.to_string();
+    let length = u32::try_from(body.len()).map_err(|_| invalid())?;
+    let mut frame = length.to_be_bytes().to_vec();
+    frame.extend_from_slice(body.as_bytes());
+    socket.write_all(&frame)
+}
+
+/// Waits for a message of at most `most` bytes to begin, forever without `patience`, and then 2
+/// seconds for the rest of it.
+pub fn receive(
+    socket: &mut UnixStream,
+    most: usize,
+    patience: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    socket.set_read_timeout(patience)?;
+    socket.read_exact(&mut length[..1])?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    read_until(socket, &mut length[1..], deadline)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > most {
+        return Err(invalid());
+    }
+    let mut message = vec![0; length];
+    read_until(socket, &mut message, deadline)?;
+    Ok(message)
+}
+
+/// A connection to mail.sock. It ends when Aether is locked.
+pub struct Mail(UnixStream);
+
+#[derive(Debug, PartialEq)]
+pub struct Mailbox {
+    pub id: i64,
+    pub account: u64,
+    pub name: String,
+    /// Such as `inbox` or `trash`.
+    pub role: Option<String>,
+}
+
+pub struct Mailboxes {
+    pub revision: u64,
+    /// The address of each account.
+    pub accounts: Vec<(u64, String)>,
+    pub mailboxes: Vec<Mailbox>,
+}
+
+pub struct Order {
+    pub revision: u64,
+    /// Newest first.
+    pub messages: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub id: i64,
+    pub account: u64,
+    pub sender: String,
+    pub subject: String,
+    /// Seconds since 1970 by the server's clock, or 0.
+    pub received: i64,
+    pub flags: Vec<String>,
+}
+
+/// No text contains a NUL, which C libraries take for its end.
+fn text(value: &Value) -> io::Result<String> {
+    let text = value.as_str().ok_or_else(invalid)?;
+    Ok(text.replace('\0', "\u{fffd}"))
+}
+
+fn number<T>(value: Option<T>) -> io::Result<T> {
+    value.ok_or_else(invalid)
+}
+
+fn list<T>(value: &Value, each: impl Fn(&Value) -> io::Result<T>) -> io::Result<Vec<T>> {
+    let list = value.as_array().ok_or_else(invalid)?;
+    list.iter().map(each).collect()
+}
+
+impl Mail {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let socket = UnixStream::connect(path)?;
+        check_peer(&socket)?;
+        Ok(Self(socket))
+    }
+
+    fn ask(&mut self, question: &Value, patience: Option<Duration>) -> io::Result<Value> {
+        // A daemon that is locked answers at once and closes, so the question may not get out.
+        let sent = send(&self.0, question);
+        let answer = match receive(&mut self.0, ANSWER, patience) {
+            Err(error) => return Err(sent.err().unwrap_or(error)),
+            Ok(answer) => serde_json::from_slice::<Value>(&answer)?,
+        };
+        match answer["error"].as_str() {
+            Some(error) => Err(io::Error::other(error.to_owned())),
+            None => Ok(answer),
+        }
+    }
+
+    fn get(&mut self, question: &Value) -> io::Result<Value> {
+        self.ask(question, Some(Duration::from_secs(15)))
+    }
+
+    pub fn mailboxes(&mut self) -> io::Result<Mailboxes> {
+        let answer = self.get(&json!({"ask":"mailboxes"}))?;
+        Ok(Mailboxes {
+            revision: number(answer["revision"].as_u64())?,
+            accounts: list(&answer["accounts"], |account| {
+                let id = number(account["id"].as_u64())?;
+                Ok((id, text(&account["address"])?))
+            })?,
+            mailboxes: list(&answer["mailboxes"], |mailbox| {
+                let role = &mailbox["role"];
+                Ok(Mailbox {
+                    id: number(mailbox["id"].as_i64())?,
+                    account: number(mailbox["account"].as_u64())?,
+                    name: text(&mailbox["name"])?,
+                    role: (!role.is_null()).then(|| text(role)).transpose()?,
+                })
+            })?,
+        })
+    }
+
+    /// Every message in any of at most 100 mailboxes.
+    pub fn order(&mut self, mailboxes: &[i64]) -> io::Result<Order> {
+        let mut order: Option<Order> = None;
+        let mut after = Value::Null;
+        loop {
+            let question = json!({"ask":"order","mailboxes":mailboxes,"after":after});
+            let answer = self.get(&question)?;
+            let messages = list(&answer["messages"], |id| number(id.as_i64()))?;
+            let (more, next) = (!messages.is_empty(), answer["next"].clone());
+            match &mut order {
+                // The first revision counts, so a change in between is not missed.
+                Some(order) => order.messages.extend(messages),
+                None => {
+                    let revision = number(answer["revision"].as_u64())?;
+                    order = Some(Order { revision, messages });
+                }
+            }
+            if let Some(order) = order.take_if(|_| next.is_null() || !more) {
+                return Ok(order);
+            }
+            after = next;
+        }
+    }
+
+    /// Up to 200 messages, without those that are gone.
+    pub fn rows(&mut self, messages: &[i64]) -> io::Result<Vec<Row>> {
+        let answer = self.get(&json!({"ask":"rows","messages":messages}))?;
+        list(&answer["rows"], |row| {
+            Ok(Row {
+                id: number(row["id"].as_i64())?,
+                account: number(row["account"].as_u64())?,
+                sender: text(&row["sender"])?,
+                subject: text(&row["subject"])?,
+                received: number(row["received"].as_i64())?,
+                flags: list(&row["flags"], text)?,
+            })
+        })
+    }
+
+    /// `None` if the message is gone.
+    pub fn text(&mut self, message: i64) -> io::Result<Option<String>> {
+        let answer = self.get(&json!({"ask":"text","message":message}))?;
+        let body = &answer["text"];
+        (!body.is_null()).then(|| text(body)).transpose()
+    }
+
+    /// Waits until the mail is not as it was at `revision`, however long that takes. Needs a
+    /// connection of its own.
+    pub fn change(&mut self, revision: u64) -> io::Result<u64> {
+        let answer = self.ask(&json!({"ask":"change","since":revision}), None)?;
+        number(answer["revision"].as_u64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    /// Answers each question with the next of `answers`, and returns the questions.
+    fn scripted(answers: Vec<Value>) -> (Mail, thread::JoinHandle<Vec<Value>>) {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let talk = move || {
+            let answer = |answer| {
+                let question = receive(&mut server, 1024, None).unwrap();
+                send(&server, answer).unwrap();
+                serde_json::from_slice(&question).unwrap()
+            };
+            answers.iter().map(answer).collect()
+        };
+        (Mail(client), thread::spawn(talk))
+    }
+
+    #[test]
+    fn a_long_order_is_read_to_its_end() {
+        let (mut mail, server) = scripted(vec![
+            json!({"revision":4,"messages":[9,8],"next":[50,8]}),
+            json!({"revision":6,"messages":[7],"next":[40,7]}),
+            json!({"revision":6,"messages":[],"next":null}),
+        ]);
+        let order = mail.order(&[1, 2]).unwrap();
+        assert_eq!((order.revision, order.messages), (4, vec![9, 8, 7]));
+        let after: Vec<_> = server.join().unwrap();
+        let after: Vec<_> = after.iter().map(|question| &question["after"]).collect();
+        assert_eq!(after, [&json!(null), &json!([50, 8]), &json!([40, 7])]);
+    }
+
+    #[test]
+    fn answers_are_checked_and_carry_no_nul() {
+        let row = json!({"id":1,"account":2,"sender":"a\0b","subject":"c\nd","received":3,
+            "flags":["$seen"]});
+        let mut wrong = row.clone();
+        wrong["received"] = json!("3");
+        let (mut mail, server) = scripted(vec![
+            json!({"rows":[row]}),
+            json!({"rows":[wrong]}),
+            json!({"text":null}),
+            json!({"text":"\0"}),
+            json!({"error":"busy"}),
+            json!({"something":"else"}),
+        ]);
+        let rows = mail.rows(&[1]).unwrap();
+        assert_eq!(
+            (&*rows[0].sender, &*rows[0].subject),
+            ("a\u{fffd}b", "c\nd")
+        );
+        assert!(mail.rows(&[1]).is_err());
+        assert_eq!(mail.text(1).unwrap(), None);
+        assert_eq!(mail.text(1).unwrap(), Some("\u{fffd}".into()));
+        assert_eq!(mail.change(1).unwrap_err().to_string(), "busy");
+        assert!(mail.mailboxes().is_err());
+        server.join().unwrap();
+        // The daemon is gone.
+        assert!(mail.text(1).is_err());
+    }
+}

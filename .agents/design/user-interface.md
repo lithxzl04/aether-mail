@@ -1,6 +1,6 @@
 # The window and its toolkit • approved • 2026-12-23
 
-Approved in [ADR-0017](../decisions/ADR-0017-user-interface.md). It adds a second program to the workspace, the GTK packages and later WebKitGTK. Not built yet.
+Approved in [ADR-0017](../decisions/ADR-0017-user-interface.md). It adds a second program to the workspace, the GTK packages and later WebKitGTK. Steps 1 and 2 of the [order of work](#order-of-work) are [built](#what-is-built).
 
 ## Problem
 
@@ -53,12 +53,28 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 
 ### Order of work
 
-1. How the window reads mail from the daemon. This is a design of its own, because the [control protocol](ipc.md) has no way to ask for messages yet.
-2. A window with the list and plain text, for the invented accounts.
+1. How the window reads mail from the daemon. This is a [design of its own](reading-mail.md). Done.
+2. A window with the list and plain text, for the invented accounts. Done.
 3. HTML mail as described above. WebKitGTK is added only here.
 4. Writing mail.
 
+## What is built
+
+The program `aether` ([source](../../crates/window/src/window.rs)). It has three pages: a start page that asks for the passphrase or says what is wrong, the combined inbox of all accounts, and one message as plain text.
+
+- **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon.
+- **Every key is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line is made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
+- **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
+- **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
+- **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
+- **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
+
+Not built yet: choosing a mailbox or an account, search, marking as read, themes, own key bindings, the command palette and the menu entry for the desktop.
+
 ## Known limits
+
+- **The sender's name in the list can be anything,** also somebody else's address. The open message shows the real address beside it.
+- **What was shown stays in the memory of the process** after a lock until something else overwrites it. Core dumps are off, and other programs of the user cannot read its memory.
 
 - **The slow start comes mostly from the icon theme.** With Papirus, which is set on the development laptop, GTK needs 0.8 s. With Adwaita it needs 0.3 s. Every GTK program there pays this. Choosing another theme inside the program did not help, at two different places. This needs another idea.
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.

@@ -145,8 +145,8 @@ pub struct Tasks {
 
 impl Tasks {
     /// Adds the two fixture accounts. No stored account gets their IDs.
-    pub fn synthetic(&mut self) {
-        for (id, mailbox) in mailbox::synthetic() {
+    pub fn synthetic(&mut self, count: u32) {
+        for (id, mailbox) in mailbox::synthetic(count) {
             self.sync(id, mailbox);
         }
     }
@@ -384,7 +384,7 @@ pub(crate) mod tests {
         accounts: Vec<(u64, Account)>,
         tasks: &mut Tasks,
     ) -> aether_storage::Result<()> {
-        tasks.synthetic();
+        tasks.synthetic(1);
         connect(accounts, tasks, None)
     }
 
@@ -396,7 +396,7 @@ pub(crate) mod tests {
             for (account, transport) in transports {
                 tasks.send(account, transport);
             }
-            tasks.synthetic();
+            tasks.synthetic(1);
             Ok(())
         }
     }

@@ -594,13 +594,59 @@ async fn push<M: Mailbox>(
     Ok(())
 }
 
-/// One folder with one message that never changes.
+/// One folder with invented messages that never change.
 pub struct Synthetic {
+    /// Subject and text of the newest one.
     body: &'static str,
     disconnects_left: u32,
+    count: u32,
 }
 
 const SYNTHETIC_CURSOR: &str = "synthetic-v1";
+
+impl Synthetic {
+    /// Message `n`, counted from the newest. Each is 47 minutes older than the one before.
+    fn message(&self, n: u32) -> (String, Item) {
+        const SENDERS: [&str; 5] = [
+            "Synthetic <synthetic@example.test>",
+            "Jürgen Weiß <juergen@example.test>",
+            "\"山田 花子\" <hanako@example.test>",
+            "nobody@example.test",
+            "The Weekly Letter of an Association with a Very Long Name <letter@example.test>",
+        ];
+        const TOPICS: [&str; 4] = [
+            "Minutes of the meeting",
+            "Your order has been shipped",
+            "Re: Größe und Farbe",
+            "A subject that is too long for one line, so the list has to cut it off somewhere",
+        ];
+        // The accounts get different mail, a minute apart.
+        let shift = if n == 0 { 0 } else { self.body.len() };
+        let index = n as usize + shift;
+        let (subject, body) = match n {
+            0 => (self.body.to_owned(), self.body.to_owned()),
+            _ => {
+                let subject = format!("{} #{n}", TOPICS[index % TOPICS.len()]);
+                let line = "This text is invented. It is long enough to need more than one line.";
+                let body = format!(
+                    "{subject}\n\n{}",
+                    format!("{line} {line}\n\n").repeat(1 + index % 9)
+                );
+                (subject, body)
+            }
+        };
+        let envelope = Envelope {
+            sender: SENDERS[index % SENDERS.len()].into(),
+            subject,
+            received: 1_798_000_000 - i64::from(n) * 47 * 60 - shift as i64 * 60,
+        };
+        let mut marks = Marks::default();
+        if n % 3 == 1 {
+            marks.flags.insert("$seen".into());
+        }
+        ((n + 1).to_string(), Item::Put(body, envelope, marks))
+    }
+}
 
 impl Mailbox for Synthetic {
     async fn folders(&mut self) -> Result<Vec<String>, Failure> {
@@ -611,29 +657,32 @@ impl Mailbox for Synthetic {
         Ok(vec!["INBOX".into()])
     }
 
-    async fn page(&mut self, _: &str, from: Position<'_>, _: usize) -> Result<Batch, Failure> {
+    async fn page(&mut self, _: &str, from: Position<'_>, limit: usize) -> Result<Batch, Failure> {
         let cursor = SYNTHETIC_CURSOR.to_owned();
-        match from {
-            Position::Start => Ok(Batch {
-                coverage: Coverage::Full(cursor),
-                changes: vec![("1".into(), {
-                    let envelope = Envelope {
-                        sender: "Synthetic <synthetic@example.test>".into(),
-                        subject: self.body.into(),
-                        received: 1_798_000_000,
-                    };
-                    Item::Put(self.body.into(), envelope, Marks::default())
-                })],
-            }),
-            Position::Since(SYNTHETIC_CURSOR) => Ok(Batch {
-                coverage: Coverage::Delta {
-                    cursor,
-                    more: false,
-                },
-                changes: Vec::new(),
-            }),
-            _ => Err(Failure::Expired),
-        }
+        let start = match from {
+            Position::Start => 0,
+            Position::Resume(token) => token.parse().map_err(|_| Failure::Expired)?,
+            Position::Since(SYNTHETIC_CURSOR) => {
+                return Ok(Batch {
+                    coverage: Coverage::Delta {
+                        cursor,
+                        more: false,
+                    },
+                    changes: Vec::new(),
+                });
+            }
+            _ => return Err(Failure::Expired),
+        };
+        let messages = (start..self.count).take(limit);
+        let changes: Vec<_> = messages.map(|n| self.message(n)).collect();
+        let end = start + changes.len() as u32;
+        Ok(Batch {
+            coverage: match end < self.count {
+                true => Coverage::Part(end.to_string()),
+                false => Coverage::Full(cursor),
+            },
+            changes,
+        })
     }
 
     async fn write(&mut self, _: &str, _: &Mutation) -> Written {
@@ -648,19 +697,15 @@ impl Mailbox for Synthetic {
 }
 
 /// The two fixture accounts. The second fails twice before it answers.
-pub fn synthetic() -> Vec<(u64, Synthetic)> {
-    let account = |id, body, disconnects_left| {
-        (
-            id,
-            Synthetic {
-                body,
-                disconnects_left,
-            },
-        )
+pub fn synthetic(count: u32) -> Vec<(u64, Synthetic)> {
+    let account = |body, disconnects_left| Synthetic {
+        body,
+        disconnects_left,
+        count,
     };
     vec![
-        account(1, "synthetic alpha", 0),
-        account(2, "synthetic beta", 2),
+        (1, account("synthetic alpha", 0)),
+        (2, account("synthetic beta", 2)),
     ]
 }
 

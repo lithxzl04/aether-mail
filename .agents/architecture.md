@@ -11,7 +11,7 @@ GUI → local paged query or durable command → service → SQLite read model a
 - Prefer provider-native adapters for richer labels and delta semantics despite verification and maintenance cost. IMAP-only simplifies onboarding but loses these guarantees. Test generic fallback explicitly. [B2](research/booking.md) bounds what the desktop can promise.
 
 ## User decisions
-1. Resolved for initial work by ADR-0001. Storage implemented under ADR-0003. [Synthetic control IPC](decisions/ADR-0004-synthetic-daemon.md) implemented. Mail queries remain proposed.
+1. Resolved for initial work by ADR-0001. Storage implemented under ADR-0003. [Synthetic control IPC](decisions/ADR-0004-synthetic-daemon.md) implemented. Mail is read through [mail.sock](design/ipc.md#mailsock), and the [window](design/user-interface.md#what-is-built) is a program of its own.
 2. [Application-managed encryption](decisions/ADR-0002-encryption.md) required. Offline recovery implemented. Recovery UX and locked-session sync remain open.
 3. Choose distribution license and OAuth registration owner. Recommend personal synthetic validation before public consent review.
 4. [Protocol trials](research/protocol-trials.md) complete. Choose first live provider separately.

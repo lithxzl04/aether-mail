@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aether-core = { path = "../core" }
+aether-ipc = { path = "../ipc" }
 aether-storage = { path = "../storage" }
 # Screen locks and sleep, from logind (ADR-0016). Uses the system's libdbus.
 dbus = { version = "=0.9.12", features = ["stdfd"] }

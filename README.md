@@ -1,6 +1,6 @@
 # Aether
 
-Linux email and calendar client in early development. The Rust sync core, encrypted profile store and local daemon run against synthetic data. There is no GUI yet, and real accounts are not supported. `aetherd serve --sync` contacts the IMAP and JMAP servers of [test accounts](.agents/design/ipc.md).
+Linux email and calendar client in early development. The Rust sync core, encrypted profile store, local daemon and a first window run against synthetic data. The window shows an inbox and plain text. Real accounts are not supported. `aetherd serve --sync` contacts the IMAP and JMAP servers of [test accounts](.agents/design/ipc.md).
 
 ## Development on x86_64 Linux
 
@@ -49,6 +49,24 @@ nix build
 
 Account 1 should reach `synced@1` while account 2 backs off twice. Both should then reach `synced@1`. Each control command exits independently. The daemon remains unlocked until explicit lock, stop or process exit, or until a screen is locked or the computer sleeps. It hears about both from logind on the system bus and does not unlock without it. The temporary profile stays under the generated directory until system cleanup. No service is installed. See [control protocol](.agents/design/ipc.md).
 
+## Try the window
+
+The window needs a running daemon. This makes a throwaway profile with 5,000 invented messages in each of two accounts. The passphrase is `fixture`.
+
+```sh
+nix build
+(
+  export XDG_DATA_HOME="$(mktemp -d)"
+  printf '%s\n' fixture | ./result/bin/aetherd init | ./result/bin/aetherd confirm
+  ./result/bin/aetherd serve --synthetic 5000 &
+  sleep 1
+  ./result/bin/aether
+  ./result/bin/aetherd stop
+)
+```
+
+The bottom line shows the keys. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+
 ## Storage tests
 
 ```sh
@@ -57,4 +75,4 @@ nix develop -c cargo test --locked -p aether-storage
 
 SQLCipher may report page authentication errors during deliberate wrong-key tests. Check the final test result. Use only synthetic profiles. The [storage contract](.agents/design/encrypted-storage.md) covers key handling and limits. Anyone with the recovery code can open the profile. Keep it separate from the database and backups. A passphrase change alone cannot revoke that code.
 
-The Nix build vendors locked Cargo sources, links the system-independent Nix packages of SQLCipher and libdbus and checks both libraries. The output contains aetherd, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).
+The Nix build vendors locked Cargo sources, links the Nix packages of SQLCipher, libdbus and GTK 4 and checks the libraries. The output contains aetherd, the window `aether`, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).

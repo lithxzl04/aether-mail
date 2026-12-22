@@ -6,7 +6,7 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      libraries = [ pkgs.sqlcipher pkgs.dbus ];
+      libraries = [ pkgs.sqlcipher pkgs.dbus pkgs.gtk4 ];
       # The tests start a private dbus-daemon.
       toolchain = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus.out ];
     in {
@@ -19,7 +19,10 @@
         name = "aetherd";
         buildInputs = libraries;
         cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
-        nativeBuildInputs = toolchain ++ [ pkgs.rustPlatform.cargoSetupHook ];
+        nativeBuildInputs = toolchain ++ [ pkgs.rustPlatform.cargoSetupHook pkgs.wrapGAppsHook4 ];
+        # Only the window needs GTK's files.
+        dontWrapGApps = true;
+        postFixup = ''wrapGApp "$out/bin/aether"'';
         src = pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
@@ -36,7 +39,7 @@
         installPhase = ''
           mkdir -p "$out/lib"
           cp target/release/libaether_{core,storage}.rlib "$out/lib/"
-          install -Dm755 target/release/aetherd "$out/bin/aetherd"
+          install -Dm755 -t "$out/bin" target/release/aetherd target/release/aether
           install -Dm644 crates/storage/SQLCipher-LICENSE.md "$out/share/doc/aether/SQLCipher-LICENSE.md"
         '';
       };

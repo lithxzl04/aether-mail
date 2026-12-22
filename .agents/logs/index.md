@@ -283,4 +283,40 @@ T43 • 2026-12-23 • [Reading mail for the window](../design/reading-mail.md),
 
 **The write-ahead log mostly stays after a lock.** A first version of the end-to-end test expected it to be gone. It was left behind in 5 of 5 locks at b58f4b0 too, before there was a reader, and in 0 of 5 when the lock waited half a second before it interrupted the storage thread. The interrupts that make a lock fast also stop SQLite from tidying up. The log is encrypted like the profile, and the next unlock uses it.
 
-Not measured: how long the real code takes to save a page with the new tables. The numbers in the design come from the `sqlcipher` shell.
+How long the real code takes to save a page was measured in T44.
+
+T44 • 2026-12-23 • [The first window](../design/user-interface.md#what-is-built), step 2 of ADR-0017 and step 4 of ADR-0018 at base 66c5c62.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 147 tests, because the configured builder did not answer. Its source equals the committed one. The window from that build was run once more as described below.
+- In `nix develop`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 147 tests passed (8 core, 34 storage, 2 ipc, 4 window, 99 daemon, one storage measurement ignored). After the tests, one change made the client wipe the passphrase right after sending it. The flake check covers the final sources.
+- `cargo audit --no-fetch` found no vulnerabilities in 217 packages, only the known chrono warning. The 43 new ones are `gtk4` 0.11.5, what it needs, and two of our own. No version of another package changed.
+- The end-to-end test of `mail.sock` now uses the client that the window uses, with 300 messages in each account.
+
+**The real window** ran in sway without a screen, with its own D-Bus and an invented profile. Keys came from `wtype` and `wlrctl`, and the accessibility tree and pictures were read after each step. The scripts are not kept.
+
+- No daemon, locked, wrong passphrase, unlocked, moving, opening, scrolling, next and previous message, locked from inside and from outside, and unlocked somewhere else all showed what they should. With a normal keyboard layout every key moved the selection to the expected row.
+- The selected message stayed selected while mail of the other account arrived above it.
+- The window has only the loopback device and no route. With user namespaces switched off it does not start.
+- Other programs of the same user can read neither `/proc/PID/maps` nor `mem` nor `environ`, also after joining the user namespace of the window.
+
+**Found that way,** and not by the unit tests:
+
+- Taking the buffer away from GTK's text view crashed GTK 4.24.1 a moment later, if a screen reader had looked at the window. The view now gets an empty buffer instead.
+- Enter was ignored while the window asked for the state, which it does each time it gets the focus.
+- A half-typed passphrase stayed in the hidden field when Aether was unlocked somewhere else.
+
+**Measured** on the development laptop, release build:
+
+|What|Result|
+|---|---|
+|Window on the screen, starts 2 to 5|1.0 to 1.3 s, first start 1.5 to 2.2 s|
+|List after that|0.1 to 0.2 s, with 200 as with 24,000 messages|
+|300 times `j` in 6.2 s, 24,000 messages|1.6 s of processor time in the window, 0.02 s in the daemon|
+|5 s without input|no processor time and no wake-ups|
+|Memory (RSS)|107 to 119 MB, of which 28 to 36 MB are its own|
+|`aetherd lock` with a window open|12 to 24 ms|
+|Saving invented mail of two accounts|70 to 77 ms for 125 messages, the same for 10,000 as for 100,000|
+
+Another run showed 0.3 s of processor time in the 5 s without input. It does not count, because a mistake in the script made it begin while the window was still starting.
+
+**Saving with the tables of schema v8:** `page_and_publish_commit_time` at 82bd6f6 and at 66c5c62, in alternating order. In the runs that can be compared, half of the pages with 125 messages of 8 KiB took up to 430 to 443 ms instead of 408 ms, and with 50 messages 129 to 130 instead of 113 ms. Other activity on the laptop changed the numbers by up to a factor of two.

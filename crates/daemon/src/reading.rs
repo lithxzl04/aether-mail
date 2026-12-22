@@ -3,7 +3,8 @@
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
 //! has one question and one answer at a time.
-use crate::{hold, invalid, read_until};
+use crate::hold;
+use aether_ipc::{invalid, receive, send};
 use aether_storage::{Error, Interrupter, Listed, Reader, Row, Spot};
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -63,30 +64,6 @@ impl From<Error> for Fault {
 }
 
 type Answer = Result<Value, Fault>;
-
-fn send(mut socket: &UnixStream, answer: &Value) -> io::Result<()> {
-    let body = answer.to_string();
-    let length = u32::try_from(body.len()).map_err(|_| invalid())?;
-    let mut frame = length.to_be_bytes().to_vec();
-    frame.extend_from_slice(body.as_bytes());
-    socket.write_all(&frame)
-}
-
-/// Waits as long as it takes for a question to begin, but not for the rest of it.
-fn receive(socket: &mut UnixStream) -> io::Result<Vec<u8>> {
-    let mut length = [0; 4];
-    socket.set_read_timeout(None)?;
-    socket.read_exact(&mut length[..1])?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    read_until(socket, &mut length[1..], deadline)?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length > QUESTION {
-        return Err(invalid());
-    }
-    let mut question = vec![0; length];
-    read_until(socket, &mut question, deadline)?;
-    Ok(question)
-}
 
 pub fn refuse(socket: &UnixStream, why: &str) -> io::Result<()> {
     send(socket, &json!({"error":why}))
@@ -193,7 +170,8 @@ impl Desk {
         let mut told = None;
         loop {
             // Whatever is no JSON becomes null, which is no question.
-            let question: Value = serde_json::from_slice(&receive(socket)?).unwrap_or_default();
+            let question: Value =
+                serde_json::from_slice(&receive(socket, QUESTION, None)?).unwrap_or_default();
             let answer = match question["ask"].as_str() {
                 Some("change") => match question["since"].as_u64() {
                     Some(since) => Ok(self.change(since, socket, woken, &mut told)?),

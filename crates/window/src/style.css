@@ -1,0 +1,25 @@
+/* Gruvbox by Pavel Pertsev (MIT). Everything below uses only these names. */
+@define-color surface #282828;
+@define-color raised #3c3836;
+@define-color text #ebdbb2;
+@define-color quiet #a89984;
+@define-color accent #fabd2f;
+@define-color on-accent #282828;
+@define-color error #fb4934;
+
+window, listview, textview, textview text { background: @surface; color: @text; }
+listview row { min-height: 26px; padding: 0 12px; border-radius: 0; }
+listview row:hover { background: @raised; }
+listview row:selected { background: @accent; color: @on-accent; }
+listview row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
+.unread { font-weight: bold; }
+.quiet, .hints { color: @quiet; }
+listview row:selected .quiet { color: @on-accent; }
+.hints { background: @raised; padding: 3px 12px; }
+.header { padding: 12px; background: @raised; }
+.subject { font-size: 1.2em; font-weight: bold; }
+.title { font-size: 1.4em; font-weight: bold; }
+.error { color: @error; }
+entry, passwordentry, button { background: @raised; color: @text; }
+entry:focus-within, passwordentry:focus-within { outline: 2px solid @accent; }
+textview { padding: 12px; }

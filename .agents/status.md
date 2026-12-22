@@ -60,4 +60,8 @@ A JMAP send that is tried again now stores another draft if none on the server i
 
 ## Reading mail • 2026-12-23
 
-The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). What it needs from the daemon is built ([ADR-0018](decisions/ADR-0018-reading-mail.md), [T43](logs/index.md)): the profile keeps sender, subject, time and mailboxes (schema v8), JMAP fills them in, and `mail.sock` answers questions from a second, read-only connection. While Aether is unlocked, any program of the user can read mail there. There is no window yet, and IMAP messages have no sender and no time.
+The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). What it needs from the daemon is built ([ADR-0018](decisions/ADR-0018-reading-mail.md), [T43](logs/index.md)): the profile keeps sender, subject, time and mailboxes (schema v8), JMAP fills them in, and `mail.sock` answers questions from a second, read-only connection. While Aether is unlocked, any program of the user can read mail there. IMAP messages have no sender and no time yet.
+
+## The first window • 2026-12-23
+
+`aether` shows the combined inbox and one message as plain text ([T44](logs/index.md), [what is built](design/user-interface.md#what-is-built)). It unlocks and locks Aether, is used with the keyboard, can be read by a screen reader, and has no network. It only shows mail. Nothing can be changed or written with it, and it was used with invented accounts only.

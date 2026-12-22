@@ -10,12 +10,15 @@ mod session;
 mod smtp;
 mod tls;
 
+use aether_ipc::{
+    LOCK, LOCK_SOCKET, MAIL_SOCKET, MAX_PASS, STATUS, STOP, UNLOCK, VERSION, check_peer, control,
+    endpoint, invalid, read_until,
+};
 use aether_storage::{Account, Error, Store};
 use reading::Desk;
 use rustix::{
     io::Errno,
-    net::sockopt::socket_peercred,
-    process::{DumpableBehavior, Resource, Rlimit, geteuid, set_dumpable_behavior, setrlimit},
+    process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit},
 };
 use session::{Closed, Draining, Session, Tasks};
 use std::{
@@ -23,7 +26,7 @@ use std::{
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     panic::{AssertUnwindSafe, catch_unwind},
@@ -38,21 +41,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAX_PASS: usize = 4096;
-const VERSION: u8 = 1;
-const STATUS: u8 = 1;
-const UNLOCK: u8 = 2;
-const LOCK: u8 = 3;
-const STOP: u8 = 4;
-const LOCK_SOCKET: &str = "lock.sock";
-const MAIL_SOCKET: &str = "mail.sock";
 /// The folder of a profile whose recovery code was not confirmed yet, beside the real one. Only
 /// `init` and `confirm` use it, so nothing gets into a profile that nobody could recover.
 const UNCONFIRMED: &str = "profile.new";
-
-fn invalid() -> io::Error {
-    io::Error::other("invalid control request")
-}
 
 fn profile() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_DATA_HOME")
@@ -62,51 +53,6 @@ fn profile() -> io::Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     Ok(base.join("aether/profile"))
-}
-
-fn private(dir: &Path) -> io::Result<()> {
-    let meta = dir.symlink_metadata()?;
-    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("unsafe runtime directory"));
-    }
-    Ok(())
-}
-
-fn endpoint() -> io::Result<PathBuf> {
-    let root = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("missing XDG_RUNTIME_DIR"))?;
-    private(&root)?;
-    let dir = root.join("aether");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dir)?;
-    private(&dir)?;
-    Ok(dir.join("control.sock"))
-}
-
-fn check_peer(socket: &UnixStream) -> io::Result<()> {
-    if socket_peercred(socket)?.uid != geteuid() {
-        return Err(io::Error::other("unexpected peer"));
-    }
-    socket.set_write_timeout(Some(Duration::from_secs(2)))
-}
-
-fn read_until(socket: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-    while !buf.is_empty() {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(invalid)?;
-        socket.set_read_timeout(Some(left))?;
-        let n = socket.read(buf)?;
-        if n == 0 {
-            return Err(invalid());
-        }
-        buf = &mut buf[n..];
-    }
-    Ok(())
 }
 
 fn request(socket: &mut UnixStream) -> io::Result<(u8, Zeroizing<String>)> {
@@ -352,15 +298,16 @@ fn serve_mail(listener: &UnixListener, vault: &Vault) {
 }
 
 /// `sync` lets stored accounts contact their IMAP or JMAP server. It is off by default until
-/// real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts, for tests.
-fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
+/// real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts with that
+/// many messages each, for tests.
+fn serve(path: &Path, sync: bool, synthetic: u32) -> io::Result<()> {
     let profile = profile()?;
     let connect = |accounts: Vec<_>, tasks: &mut Tasks| {
         // Reads the system's certificate authorities.
         let tls = sync.then(tls::trust).transpose();
         let tls = tls.map_err(|_| Error::Io(io::ErrorKind::Other))?;
-        if synthetic {
-            tasks.synthetic();
+        if synthetic > 0 {
+            tasks.synthetic(synthetic);
         }
         session::connect(accounts, tasks, tls)
     };
@@ -459,9 +406,13 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match args[..] {
         ["account", ref rest @ ..] => return accounts::run(&profile()?, rest),
-        ["serve"] => return serve(&endpoint()?, false, false),
-        ["serve", "--sync"] => return serve(&endpoint()?, true, false),
-        ["serve", "--synthetic"] => return serve(&endpoint()?, false, true),
+        ["serve"] => return serve(&endpoint()?, false, 0),
+        ["serve", "--sync"] => return serve(&endpoint()?, true, 0),
+        ["serve", "--synthetic"] => return serve(&endpoint()?, false, 1),
+        ["serve", "--synthetic", count] => {
+            let count = count.parse().map_err(|_| invalid())?;
+            return serve(&endpoint()?, false, count);
+        }
         [action] => action,
         _ => "",
     };
@@ -510,7 +461,7 @@ fn main() -> io::Result<()> {
         "stop" => STOP,
         _ => {
             return Err(io::Error::other(
-                "usage: aetherd init|confirm|recover|serve [--sync|--synthetic]|status|unlock|lock|stop|account",
+                "usage: aetherd init|confirm|recover|serve [--sync|--synthetic [COUNT]]|status|unlock|lock|stop|account",
             ));
         }
     };
@@ -520,29 +471,7 @@ fn main() -> io::Result<()> {
     } else {
         Zeroizing::new(String::new())
     };
-    let mut path = endpoint()?;
-    if cmd == LOCK {
-        path.set_file_name(LOCK_SOCKET);
-    }
-    let mut socket = UnixStream::connect(path)?;
-    check_peer(&socket)?;
-    if cmd != LOCK {
-        let [hi, lo] = (pass.len() as u16).to_be_bytes();
-        socket.write_all(&[VERSION, cmd, hi, lo])?;
-        socket.write_all(pass.as_bytes())?;
-    }
-    drop(pass);
-    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let mut result = String::new();
-    // Room for a problem with each of about 200 accounts.
-    socket.take(4096).read_to_string(&mut result)?;
-    if !result.ends_with('\n') {
-        return Err(io::Error::other("command failed, check status"));
-    }
-    if let Some(reason) = result.strip_prefix("error ") {
-        return Err(io::Error::other(reason.trim_end().to_owned()));
-    }
-    print!("{result}");
+    println!("{}", control(&endpoint()?, cmd, pass)?);
     Ok(())
 }
 

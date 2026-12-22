@@ -1,6 +1,6 @@
 # How the window reads mail • approved • 2026-12-23
 
-Approved in [ADR-0018](../decisions/ADR-0018-reading-mail.md), with a different answer for section 3 than first proposed. Steps 1 to 3 of the [order of work](#order-of-work) are built ([T43](../logs/index.md)). It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
+Approved in [ADR-0018](../decisions/ADR-0018-reading-mail.md), with a different answer for section 3 than first proposed. All steps of the [order of work](#order-of-work) are built ([T43 and T44](../logs/index.md)). It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
 
 ## Problem
 
@@ -75,7 +75,7 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 1. Schema v8 with the migration, the wider adapter contract, and the invented accounts. Done.
 2. JMAP: names, dates and mailbox roles. Done.
 3. `mail.sock`, the reading connection and locking. Done.
-4. The window.
+4. The window. Done, see [what is built](user-interface.md#what-is-built).
 
 ## Known limits
 
