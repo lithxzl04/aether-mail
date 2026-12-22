@@ -4,12 +4,12 @@
 
 All 5 steps of the [connection design](design/connections.md#order-of-work) are done. No work is half done and nothing is claimed.
 
-**Not pushed:** the commit of [T36](logs/index.md), which stores another draft when a JMAP send is tried again. origin/master is at 30c1e4e. Ask before pushing. A normal push is enough.
+**Not pushed:** the commit of the proposal below. origin/master is at dea7b17. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Next, all before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)):
-1. Comparing UIDs without QRESYNC. This changes the adapter contract, so write a short design first and get it approved.
+1. Finding changes without QRESYNC. The [proposal](design/uid-comparison.md) is written and waits for the user's approval of its three decisions. No code before that.
 2. Stepping over a message that the parser rejects, and showing it.
 3. A rule for `profile.v6.db`, and the rest of backlog I.
 
@@ -112,7 +112,7 @@ The last step of the [order of work](design/provider-interface.md#order-of-work)
 The driver follow-up from the JMAP review is fixed: a queued write that ends in `NotSent(Protocol)` or `NotSent(Expired)` no longer holds up every pull.
 
 Open, each needing the user's decision:
-- how to compare UIDs on large servers without QRESYNC, which needs a contract change
+- how to compare UIDs on large servers without QRESYNC, which needs a contract change ([proposed](design/uid-comparison.md))
 - who owns the OAuth registration (backlog H)
 
 The UI comparison (backlog G) depends on none of these. What is pushed is listed at the [start](#start-here).

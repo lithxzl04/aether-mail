@@ -66,3 +66,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D33 The JMAP adapter against Stalwart](protocol-trials.md#d33--the-jmap-adapter-against-stalwart) is its first run against a real server, on loopback, with sync, flag changes and two sends.
 
 [D34 The daemon against Dovecot and Stalwart](protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart) runs the real program with stored accounts at two real servers at once, on loopback.
+
+[D35 What servers without QRESYNC offer](protocol-trials.md#d35--what-servers-without-qresync-offer) finds that iCloud lists QRESYNC after login but does not confirm it, that Gmail has only CONDSTORE, and what a comparison with stored messages costs.

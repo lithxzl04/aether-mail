@@ -133,7 +133,7 @@ The driver changed with it. `NotSent(Expired)` resets the folder, which blocks i
 
 Known limits, to settle before live accounts:
 
-- Without QRESYNC, one changed flag or deletion costs a full scan, and every poll reads all flags. A comparison with the stored UIDs needs a contract change. Gmail and other large servers without QRESYNC need it.
+- Without QRESYNC, one changed flag or deletion costs a full scan, and every poll reads all flags. A [comparison with the stored messages](uid-comparison.md) is proposed and needs a contract change. iCloud, Gmail and other servers need it.
 - The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
 - One response that the library cannot parse stops its folder until the message is gone.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.

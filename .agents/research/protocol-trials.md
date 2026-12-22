@@ -492,3 +492,34 @@ A lock took 11 to 16 ms with the connections open.
 The status shows only a revision, and no command shows mail yet. What was stored was therefore not compared here. D32 and D33 did that for each adapter.
 
 Not covered: sending from the program (no command queues mail), a token, a server that goes away during a session, more than one folder with mail, and any hosted provider.
+
+## D35 • What servers without QRESYNC offer
+
+2026-12-22 • For the [proposal](../design/uid-comparison.md) to find changes without QRESYNC. Read from public reports, source code and RFCs. No server was contacted. A research agent collected the sources. Those marked ✓ were then read again directly.
+
+**After login:**
+
+|Server|CONDSTORE|QRESYNC|Source|
+|---|---|---|---|
+|iCloud ✓|yes|yes, but see below|[MailKit #970](https://github.com/jstedfast/MailKit/issues/970) (2020), [imapflow #457](https://github.com/postalsys/imapflow/issues/457) (2026-11)|
+|Gmail ✓|yes|no|[Home Assistant #155699](https://github.com/home-assistant/core/issues/155699) (2025-11)|
+|Fastmail|yes|yes|[isync-devel](https://www.mail-archive.com/isync-devel@lists.sourceforge.net/msg04490.html) (2025)|
+|Outlook.com|no|no|[imapsync #495](https://github.com/imapsync/imapsync/issues/495) (2025-03)|
+|Proton Mail Bridge|no|no|[its source](https://raw.githubusercontent.com/ProtonMail/gluon/dev/imap/capabilities.go), development branch|
+
+Not found for GMX, web.de, AOL and Microsoft 365. Yahoo has only undated documents.
+
+- **This corrects D31's consequence.** iCloud lists neither before login, and the [connection design](../design/connections.md#still-open-before-a-real-account) took that for a sign that it has no QRESYNC.
+- **iCloud does not confirm QRESYNC ✓.** It answers ENABLE with OK, without the `ENABLED` line of [RFC 7162](https://www.rfc-editor.org/rfc/rfc7162.html) §3.2. The adapter then works without QRESYNC. The reporter says that it works anyway. [Mailspring ✓](https://github.com/Foundry376/Mailspring-Sync/blob/master/MailSync/SyncWorker.cpp) turns it off for iCloud, because of malformed VANISHED answers and messages wrongly taken for deleted. The Apple forum thread it names could not be read.
+- **Deletions and modseq ✓.** RFC 7162 §3.2 requires a new modseq for a deletion only from servers with QRESYNC. With CONDSTORE alone, an unchanged modseq does not mean that nothing was deleted.
+- **Other clients** without QRESYNC: mbsync lists all flags in each run. Mailspring checks the newest 400 every 2 minutes and everything every 10. Thunderbird compares the message count and lists everything if it does not fit. Geary skips the comparison if UIDNEXT and the count did not change. Thunderbird for Android looks only at the newest messages, 25 by default.
+- **Limits:** Google names [2,500 MB of IMAP download a day](https://knowledge.workspace.google.com/admin/gmail/gmail-bandwidth-limits?hl=en) for Workspace. No report of throttling over repeated flag lists was found.
+
+**Storage, measured.** A temporary test in a copy of the tree at dea7b17, release build, encrypted profile on the laptop's btrfs disk, subjects of about 60 characters, one run beside other programs. The walk read ID and flags in windows of 1,000 with padded IDs, five times. The query plan used the existing unique index and no sorting.
+
+|Messages|First scan|Scan again for one changed flag, with cleanup|Walk over all stored flags|Slowest window|Write one flag and one deletion|
+|---|---|---|---|---|---|
+|10,000|2.1 s|1.3 s|9 to 13 ms|2.1 ms|2.2 ms|
+|50,000|12.1 s|7.4 s|91 to 106 ms|4.7 ms|5.1 ms|
+
+Network time is not included. The transfer figures in the proposal are computed from a line of 41 bytes, not measured.
