@@ -1,6 +1,6 @@
 # Production connections: TLS, login and server pauses • approved • 2026-12-22
 
-Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 and 2 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 to 3 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
 Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
 
@@ -29,6 +29,8 @@ Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. The 
 
 ## IMAP login
 
+Built in step 3 ([imap.rs](../../crates/daemon/src/mailbox/imap.rs)), in daemon tests only until step 5.
+
 1. Greeting: OK goes on, BYE is `Interrupted`, and PREAUTH is `Protocol`. No account asks for a login by other means.
 2. CAPABILITY. Without `AUTH=PLAIN` the login is refused. This is what Microsoft's servers will give, because they only accept OAuth.
 3. AUTHENTICATE PLAIN, in one step if the server offers SASL-IR and in two otherwise.
@@ -38,6 +40,7 @@ Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. The 
 |---|---|
 |NO with UNAVAILABLE, INUSE, LIMIT or SERVERBUG, BYE, or a lost connection|`Interrupted`, retried with backoff|
 |Any other NO, with or without a code, or BAD|`LoginRefused`, no further try until the next unlock|
+|A second challenge, which the library would answer with the password again|`LoginRefused`, and nothing more is sent|
 
 A server with a passing fault and no code therefore stops the account until the next unlock. The other choice is to repeat a wrong password, which can lock the account at the provider. The account shows `login-refused` either way.
 
@@ -62,7 +65,7 @@ The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects
 
 - The password or token stays in a wiped buffer for as long as the session is unlocked, because every reconnect needs it.
 - imap-next and reqwest make copies that are freed without wiping, like lettre. Core dumps are off and other processes cannot attach, which limits this but does not remove it.
-- **imap-next writes every line to its trace log, passwords included.** Nothing reads that log today. The daemon therefore depends on `tracing` with `max_level_off`, which removes all logging through it at compile time, and a test checks that level.
+- **imap-next writes every line to its trace log, passwords included.** Nothing reads that log today. `tracing` with `max_level_off` therefore removes all logging through it at compile time, and the adapter does not compile without that setting.
 
 ## Failures the user can see
 
@@ -128,7 +131,7 @@ Each step ends with the usual checks, and only uses loopback servers and synthet
 
 1. **Storage and pauses:** done ([T31](../logs/index.md)). Schema v7, the migration with its restore trial, the pause rule in storage and driver, and deleting synced mail with an account.
 2. **TLS:** done ([T32](../logs/index.md)). The shared configuration, connecting with it, and `Untrusted` for IMAP, JMAP and SMTP.
-3. **IMAP:** TLS and login. Tests: wrong certificate, wrong name, expired, no authorities, each login answer above, PREAUTH, no `AUTH=PLAIN`, login without SASL-IR, and no secret sent before the certificate is checked.
+3. **IMAP:** done ([T33](../logs/index.md)). TLS and login, tested with every answer above, and tried by hand against a [real server](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) on loopback.
 4. **JMAP:** TLS, discovery and login. Tests: redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session.
 5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.
 

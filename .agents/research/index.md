@@ -60,3 +60,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D30 IMAP in the daemon tests](protocol-trials.md#d30--imap-in-the-daemon-tests) covers the imap-next adapter with and without QRESYNC, random faults over sockets, and what the library costs.
 
 [D31 Login and discovery on public servers](protocol-trials.md#d31--login-and-discovery-on-public-servers) records what eight IMAP servers and Fastmail's JMAP offer before login, and how imap-next handles a password.
+
+[D32 The IMAP adapter against Dovecot](protocol-trials.md#d32--the-imap-adapter-against-dovecot) is the first run against a real server, on loopback, with and without QRESYNC.

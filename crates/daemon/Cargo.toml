@@ -23,7 +23,9 @@ zeroize = "1.9"
 httpdate = "=1.0.4"
 reqwest = { version = "=0.13.5", default-features = false }
 serde_json = "=1.0.157"
-# Loopback IMAP only. Without the default features the adapter does its own socket I/O.
+# IMAP, in tests only until accounts use it (ADR-0011). Without the default features the
+# adapter does its own socket I/O. It logs passwords through tracing, which is switched off.
 imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
+tracing = { version = "0.1", default-features = false, features = ["max_level_off"] }
 tempfile = "3"
 tokio = { version = "1.55", default-features = false, features = ["io-util"] }

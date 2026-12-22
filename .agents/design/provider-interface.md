@@ -118,7 +118,7 @@ Each JSON response is capped at 1 MiB before decoding. A page that repeats the a
 
 ## IMAP over loopback
 
-[D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs) in daemon tests. Its only constructor takes a loopback port, and the server must greet with PREAUTH, so there is no login or TLS. Each folder that can be opened is a scope, named as the server writes it.
+[D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs) in daemon tests. Since step 3 of the [connection design](connections.md#imap-login) it connects with TLS and logs in with a password, also in the tests. [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) tried it against Dovecot. Each folder that can be opened is a scope, named as the server writes it.
 
 Scan tokens and cursors are the same string: `UIDVALIDITY modseq next digest`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
 

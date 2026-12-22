@@ -22,4 +22,6 @@ The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-ov
 
 [ADR-0011](decisions/ADR-0011-connections.md) approves how to connect to real servers. Its first step is done ([T31](logs/index.md)): accounts can hold IMAP, SMTP and JMAP servers, v6 profiles are migrated, and every server pause ends. `aetherd account add` still takes only an SMTP server.
 
-The second step is done too ([T32](logs/index.md)): one TLS configuration for IMAP and JMAP, and a status that says when a certificate is not trusted, also for SMTP. The adapters do not use the configuration yet. IMAP over TLS with a login is next.
+The second step is done too ([T32](logs/index.md)): one TLS configuration for IMAP and JMAP, and a status that says when a certificate is not trusted, also for SMTP.
+
+The third step is done ([T33](logs/index.md)): the IMAP adapter connects with TLS and logs in with a password. It passes its tests and worked against a local Dovecot ([D32](research/protocol-trials.md#d32--the-imap-adapter-against-dovecot)). It is still built for tests only. JMAP over TLS with a login is next.

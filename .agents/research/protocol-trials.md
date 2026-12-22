@@ -441,3 +441,19 @@ High confidence for the scripted wire cases. No real server was used. Speed, mem
 **Login through imap-next 0.3.4.** A scratch program without a network drove AUTHENTICATE PLAIN. With an initial response it is one line, without one the library asks for the data after the server's `+`. OK, NO with a known code and NO with an unknown code all arrive as the same typed event with the code. The event also carries the command, password included. If a server answers an initial response with another `+`, the library asks for data again, and the adapter must not answer with the password a second time. `write_fragment` sends each written line to `tracing` at trace level, secrets included.
 
 **From documents, not tested.** RFC 8314 (TLS from the first byte), RFC 9051 §6.1.1 (PLAIN is mandatory for servers), RFC 3501 §6.2.3 (LOGIN as a last resort), RFC 5530 §3 (login codes), RFC 8620 §2.2 (discovery follows redirects, with no rule found about credentials). [iCloud](https://support.apple.com/en-us/102525): IMAP user name is the part before the @, SMTP takes the full address on port 587. [Microsoft](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-basic-authentication-exchange-online): no password login for IMAP. James and Stalwart accept Basic and Bearer for JMAP, and Cyrus documents Basic. Cyrus sends a relative `apiUrl` unless `jmap_base_url` is set.
+
+## D32 • The IMAP adapter against Dovecot
+
+2026-12-22 • First run of the [adapter](../../crates/daemon/src/mailbox/imap.rs) against a server that is not ours: Dovecot 2.4.5 from nixpkgs, as a normal user on loopback with TLS, the test certificate, maildir and one synthetic user. High confidence for Dovecot in this setup, none for other servers. The trial was a temporary test in a copy of the tree and is not kept.
+
+It ran once with QRESYNC and once without (`imap_capability { QRESYNC = no, CONDSTORE = no }`). A second client, Python's imaplib, changed the mailbox in between. No change to the adapter was needed.
+
+- **Login** with SASL-IR worked. A wrong password was `LoginRefused`, after the 2 seconds that Dovecot waits.
+- **Reading:** two folders, one with a modified UTF-7 name, and nine messages in pages of three. An encoded subject, one with quotes and a backslash, and one of 6,000 characters were read. Where the long one was cut was not checked.
+- **Writing** a system flag, clearing one and adding a keyword were each `Done` and read back. A write to a UID that does not exist was answered with OK alone, so it was `Unknown`, and the check then found no message.
+- **With QRESYNC,** the changes of both clients, a deletion and a new message arrived in three deltas. **Without it,** the same changes expired the cursor, as designed.
+- **A folder deleted and created again** under the same name expired its cursor.
+
+Dovecot adds the keyword `$HasNoAttachment` by itself, which is stored like any other flag.
+
+Not covered: large folders, a long report, a lost connection, SASL without an initial response, and any hosted provider.

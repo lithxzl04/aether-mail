@@ -98,11 +98,11 @@ Open, each needing the user's decision:
 - how to compare UIDs on large servers without QRESYNC, which needs a contract change
 - who owns the OAuth registration (backlog H)
 
-The UI comparison (backlog G) depends on none of these. cff80f6 and earlier are pushed.
+The UI comparison (backlog G) depends on none of these. 3c50f10 and earlier are pushed.
 
 ## Connections to real servers • 2026-12-22
 
-[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Steps 1 and 2 of its [order of work](design/connections.md#order-of-work) are done ([T31, T32](logs/index.md)). Next is step 3, IMAP over TLS with a login. Use `tls::connect` and the test certificate in `tls::tests`, and remove `Imap::loopback`.
+[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Steps 1 to 3 of its [order of work](design/connections.md#order-of-work) are done ([T31 to T33](logs/index.md)). Next is step 4, JMAP over TLS with discovery and login. It changes the JMAP adapter, which another agent built, so ask the user first.
 
 Good to know:
 - The migration leaves `profile.v6.db` beside the profile, with old passwords in it. [Going back](design/encrypted-storage.md#migration-from-v6) can send mail twice.

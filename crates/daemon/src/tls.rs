@@ -130,7 +130,7 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
     }
 
     /// Trusts only the test certificate.
-    fn trusting() -> Arc<ClientConfig> {
+    pub fn trusting() -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap();
         roots.add(certificate).unwrap();

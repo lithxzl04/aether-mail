@@ -123,3 +123,13 @@ T32 • 2026-12-22 • One TLS configuration for IMAP and JMAP, and a status for
 **Correction to T31.** Its pause test did not check that the next session stays quiet, because the scripted server it used records no calls. The code was right. The test now fails if the pause is ignored.
 
 Not tested: a network that intercepts TLS, and a server with several addresses of which only some have a valid certificate.
+
+T33 • 2026-12-22 • IMAP over TLS with a password login ([design](../design/connections.md#imap-login)), at base 3c50f10. `nix flake check --cores 2 --no-write-lock-file` passed, and its build ran 95 tests (8 core, 25 storage, 62 daemon, one storage measurement ignored) → fp1pzg7bj12xwmmg7dwwwphha7rx8xjn-aetherd, on the remote builder. The built source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and a fresh `cargo audit` passed, with the known chrono warning. The installed daemon still has 71 third-party packages and does not contain imap-next.
+
+**Tests.** All IMAP tests, including the two with random faults, now use TLS and log in. New ones cover each answer to the password, a second challenge, a greeting that is not OK, a server without AUTH=PLAIN, login without SASL-IR, QRESYNC listed only after the login, a certificate for another name (the server receives nothing), and a kept connection that went silent.
+
+**Deliberate faults.** Answering a second challenge, accepting PREAUTH, sending the password without AUTH=PLAIN, stopping the account over a passing refusal, not reading the capabilities again, and waiting 5 minutes on a dead connection each failed a test. Without `max_level_off` the adapter does not compile.
+
+**Real server.** [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot): Dovecot 2.4.5 on loopback, with and without QRESYNC.
+
+Not tested: a hosted provider, a suspended computer (only a silent server), and flushing TLS data that the socket did not take at once.

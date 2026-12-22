@@ -1,11 +1,17 @@
-//! IMAP over loopback only. One scope per folder, with message IDs `UIDVALIDITY/UID`. See
-//! ADR-0009 and trials D7–12. The server must greet with PREAUTH, so there is no login here.
-use super::{Batch, Coverage, Failure, Item, Mailbox, Marks, Mutation, Position, Refusal, Written};
+//! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
+//! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
+use super::{
+    Batch, CALL_LIMIT, Coverage, Failure, Item, Mailbox, Marks, Mutation, Position, Refusal,
+    Written,
+};
+use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Protocol};
+use aether_storage::Server;
 use imap_next::{
     Interrupt, Io, State,
     client::{Client, Event, Options},
     imap_types::{
+        auth::{AuthMechanism, AuthenticateData},
         command::{Command, CommandBody, SelectParameter},
         core::{Atom, Vec1},
         extensions::enable::CapabilityEnable,
@@ -19,12 +25,20 @@ use imap_next::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
     vec::IntoIter,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
+use tokio_rustls::{client::TlsStream, rustls::ClientConfig};
+use tracing::level_filters::STATIC_MAX_LEVEL;
+use zeroize::Zeroizing;
+
+// imap-next traces every line it sends, passwords included.
+const _: () = assert!(STATIC_MAX_LEVEL.into_level().is_none());
 
 /// Bound on one response. The library holds it in memory until it is complete.
 const RESPONSE: u32 = 1 << 20;
@@ -43,7 +57,10 @@ const SYSTEM: [(&str, Flag<'static>); 4] = [
 type Result<T> = std::result::Result<T, Failure>;
 
 pub(super) struct Imap {
-    port: u16,
+    tls: Arc<ClientConfig>,
+    server: Server,
+    /// Every new connection needs it.
+    password: Zeroizing<String>,
     connection: Option<Connection>,
 }
 
@@ -84,7 +101,7 @@ struct Ahead {
 }
 
 struct Connection {
-    socket: TcpStream,
+    socket: TlsStream<TcpStream>,
     client: Client,
     tags: u32,
     /// A command has not completed. After a dropped call the next one must not start.
@@ -203,6 +220,11 @@ fn code_name(code: Option<&Code<'_>>) -> String {
     }
 }
 
+/// Whether a refusal only holds for now (RFC 5530).
+fn passing(code: Option<&Code<'_>>) -> bool {
+    ["UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG"].contains(&code_name(code).as_str())
+}
+
 /// How a command that only reads ended.
 fn done(body: &StatusBody<'_>) -> Result<()> {
     match body.kind {
@@ -227,12 +249,11 @@ fn fetch(first: u32, last: u32, subject: bool) -> Result<CommandBody<'static>> {
 }
 
 impl Connection {
-    async fn open(port: u16) -> Result<Self> {
-        let socket = TcpStream::connect(("127.0.0.1", port)).await;
+    async fn open(tls: &Arc<ClientConfig>, server: &Server, password: &str) -> Result<Self> {
         let mut options = Options::default();
         options.max_response_size = RESPONSE;
         let mut this = Self {
-            socket: socket.map_err(|_| Interrupted)?,
+            socket: tls::connect(tls, &server.host, server.port).await?,
             client: Client::new(options),
             tags: 0,
             busy: false,
@@ -244,19 +265,14 @@ impl Connection {
             return Err(Protocol);
         };
         match greeting.kind {
-            GreetingKind::PreAuth => {}
-            GreetingKind::Ok => return Err(LoginRefused),
+            GreetingKind::Ok => {}
             GreetingKind::Bye => return Err(Interrupted),
+            // Logged in as somebody, but not by this account's password.
+            GreetingKind::PreAuth => return Err(Protocol),
         }
-        let mut offered = false;
-        this.run(CommandBody::Capability, |data| {
-            if let Data::Capability(list) = data {
-                offered = list.as_ref().contains(&Capability::QResync);
-            }
-            Ok(())
-        })
-        .await?;
-        if offered {
+        this.login(&server.user, password).await?;
+        // The list changes with the login.
+        if this.capabilities().await?.contains(&Capability::QResync) {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
             let mut enabled = false;
@@ -272,6 +288,67 @@ impl Connection {
         Ok(this)
     }
 
+    async fn capabilities(&mut self) -> Result<Vec<Capability<'static>>> {
+        let mut offered = Vec::new();
+        self.run(CommandBody::Capability, |data| {
+            if let Data::Capability(list) = data {
+                offered = list.into_inner();
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(offered)
+    }
+
+    /// AUTHENTICATE PLAIN. A server without it is one that takes no passwords. Any answer that
+    /// may mean a wrong password ends in `LoginRefused`, because repeating it can lock the
+    /// account at the provider.
+    async fn login(&mut self, user: &str, password: &str) -> Result<()> {
+        let offered = self.capabilities().await?;
+        if !offered.contains(&Capability::Auth(AuthMechanism::Plain)) {
+            return Err(LoginRefused);
+        }
+        // The library does not wipe what it is given.
+        let secret = ["", user, password].join("\0").into_bytes();
+        let (body, mut secret) = if offered.contains(&Capability::SaslIr) {
+            let body = CommandBody::authenticate_with_ir(AuthMechanism::Plain, secret);
+            (body, None)
+        } else {
+            let body = CommandBody::authenticate(AuthMechanism::Plain);
+            (body, Some(secret))
+        };
+        let tag = self.send(body)?;
+        loop {
+            let status = match self.event().await? {
+                Event::AuthenticateStarted { .. } | Event::DataReceived { .. } => continue,
+                Event::AuthenticateContinuationRequestReceived { .. } => {
+                    // Asked again, the library would send the password again.
+                    let secret = secret.take().ok_or(LoginRefused)?;
+                    let answer = AuthenticateData::r#continue(secret);
+                    let answered = self.client.set_authenticate_data(answer);
+                    answered.map_err(|_| Protocol)?;
+                    continue;
+                }
+                Event::AuthenticateStatusReceived { status, .. }
+                | Event::StatusReceived { status } => status,
+                _ => return Err(Protocol),
+            };
+            match status {
+                Status::Untagged(_) => {}
+                Status::Bye(_) => return Err(Interrupted),
+                Status::Tagged(end) if end.tag.as_ref() != tag => return Err(Protocol),
+                Status::Tagged(end) => {
+                    self.busy = false;
+                    return match end.body.kind {
+                        StatusKind::Ok => Ok(()),
+                        StatusKind::No if passing(end.body.code.as_ref()) => Err(Interrupted),
+                        StatusKind::No | StatusKind::Bad => Err(LoginRefused),
+                    };
+                }
+            }
+        }
+    }
+
     async fn event(&mut self) -> Result<Event> {
         loop {
             match self.client.next() {
@@ -279,6 +356,8 @@ impl Connection {
                 Err(Interrupt::Io(Io::Output(bytes))) => {
                     let sent = self.socket.write_all(&bytes).await;
                     sent.map_err(|_| Interrupted)?;
+                    // TLS can hold back what the socket did not take at once.
+                    self.socket.flush().await.map_err(|_| Interrupted)?;
                 }
                 Err(Interrupt::Io(Io::NeedMoreInput)) => {
                     let mut bytes = [0; 4096];
@@ -419,12 +498,8 @@ impl Connection {
         match end.kind {
             StatusKind::Ok => {}
             StatusKind::Bad => return Err(Protocol),
-            StatusKind::No => {
-                return Err(match code_name(end.code.as_ref()).as_str() {
-                    "UNAVAILABLE" | "INUSE" | "LIMIT" | "SERVERBUG" => Interrupted,
-                    _ => AccessLost,
-                });
-            }
+            StatusKind::No if passing(end.code.as_ref()) => return Err(Interrupted),
+            StatusKind::No => return Err(AccessLost),
         }
         self.selected = Some(Selected {
             folder: folder.to_owned(),
@@ -650,16 +725,20 @@ fn uid(id: &str) -> Option<[u32; 2]> {
 }
 
 impl Imap {
-    pub(super) fn loopback(port: u16) -> Self {
+    /// Opens no connection.
+    pub(super) fn new(tls: Arc<ClientConfig>, server: Server, password: Zeroizing<String>) -> Self {
         Self {
-            port,
+            tls,
+            server,
+            password,
             connection: None,
         }
     }
 
     async fn connect(&mut self) -> Result<&mut Connection> {
         if self.connection.is_none() {
-            self.connection = Some(Connection::open(self.port).await?);
+            let opened = Connection::open(&self.tls, &self.server, &self.password).await?;
+            self.connection = Some(opened);
         }
         self.connection.as_mut().ok_or(Interrupted)
     }
@@ -694,7 +773,12 @@ impl Mailbox for Imap {
             }
             (folders.len() <= HELD).then_some(()).ok_or(Protocol)
         };
-        self.connect().await?.run(list, each).await?;
+        // Every round starts here. A connection that died while the computer slept gives no
+        // other sign than silence.
+        let kept = self.connection.is_some();
+        let limit = if kept { CONNECT_LIMIT } else { CALL_LIMIT };
+        let listed = timeout(limit, self.connect().await?.run(list, each)).await;
+        listed.map_err(|_| Interrupted)??;
         Ok(folders.into_iter().collect())
     }
 

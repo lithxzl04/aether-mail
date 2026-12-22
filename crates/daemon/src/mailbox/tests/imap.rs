@@ -1,19 +1,43 @@
-//! The IMAP adapter against scripted loopback connections, and against a server that speaks
-//! real IMAP text while others change its mailbox.
+//! The IMAP adapter against scripted TLS connections on loopback, and against a server that
+//! speaks real IMAP text while others change its mailbox.
 use super::{Bench, PAGE, Random, Server, converge, run};
-use crate::mailbox::{
-    Batch, Coverage, Failure, Item, Mailbox, Mutation, Position, Refusal, Written, imap::Imap,
+use crate::{
+    mailbox::{
+        Batch, Coverage, Failure, Item, Mailbox, Mutation, Position, Refusal, Written, imap::Imap,
+    },
+    tls::{
+        CONNECT_LIMIT,
+        tests::{Stream, encrypt, trusting},
+    },
 };
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
-/// Commands without their tag, and the answers. `TAG` stands for the tag.
+/// Commands without their tag, and the answers. `TAG` stands for the tag. A line that has none
+/// belongs to the command before it. After `END` the client must not send anything.
 type Script = Vec<(&'static str, String)>;
+
+const END: &str = "END";
+/// The user `me` with the password `synthetic password`.
+const LOGIN: &str = "AUTHENTICATE PLAIN AG1lAHN5bnRoZXRpYyBwYXNzd29yZA==";
+
+/// The test certificate is for localhost only.
+fn imap(host: &str, port: u16) -> Imap {
+    let server = aether_storage::Server {
+        host: host.into(),
+        port,
+        starttls: false,
+        user: "me".into(),
+    };
+    let password = Zeroizing::new("synthetic password".into());
+    Imap::new(trusting(), server, password)
+}
 
 /// One script per connection. A connection closes after its last answer.
 fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
@@ -21,29 +45,41 @@ fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         for script in scripts {
-            let (mut socket, _) = listener.accept().unwrap();
+            let (socket, _) = listener.accept().unwrap();
             let limit = Some(Duration::from_secs(10));
             socket.set_read_timeout(limit).unwrap();
-            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            let mut stream = BufReader::new(encrypt(&socket));
+            let mut tag = String::new();
             for (expected, answer) in script {
-                let mut tag = String::new();
-                if !expected.is_empty() {
-                    let line = lines.next().unwrap().unwrap();
-                    let (sent, command) = line.split_once(' ').unwrap();
+                if expected == END {
+                    let mut rest = Vec::new();
+                    // Dropping the client ends the connection without a TLS goodbye.
+                    let _ = stream.read_to_end(&mut rest);
+                    assert_eq!(String::from_utf8_lossy(&rest), "");
+                } else if !expected.is_empty() {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let line = line.trim_end();
+                    let (sent, command) = line.split_once(' ').unwrap_or((&tag, line));
                     assert_eq!(command, expected);
                     tag = sent.to_owned();
                 }
                 let answer = answer.replace("TAG", &tag);
-                socket.write_all(answer.as_bytes()).unwrap();
+                stream.get_mut().write_all(answer.as_bytes()).unwrap();
             }
         }
     });
-    (Imap::loopback(port), server)
+    (imap("localhost", port), server)
 }
 
-/// The start of a connection, with or without QRESYNC.
+/// The start of a connection, with or without QRESYNC. It is only listed after the login.
 fn hello(qresync: bool) -> Script {
-    let mut script = vec![("", "* PREAUTH ready\r\n".to_owned())];
+    let offer = "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR\r\nTAG OK done\r\n";
+    let mut script = vec![
+        ("", "* OK ready\r\n".to_owned()),
+        ("CAPABILITY", offer.into()),
+        (LOGIN, "TAG OK logged in\r\n".into()),
+    ];
     if qresync {
         let offer = "* CAPABILITY IMAP4rev1 ENABLE CONDSTORE QRESYNC\r\nTAG OK done\r\n";
         script.push(("CAPABILITY", offer.into()));
@@ -431,16 +467,113 @@ fn a_lost_write_is_read_back_on_a_new_connection() {
 }
 
 #[test]
-fn only_a_ready_server_is_used_and_only_folders_that_open_are_listed() {
-    for (greeting, failure) in [
-        ("* OK log in first\r\n", Failure::LoginRefused),
-        ("* BYE busy\r\n", Failure::Interrupted),
-        ("nonsense\r\n", Failure::Protocol),
+fn the_answer_to_the_password_decides_and_it_is_sent_once() {
+    use Failure::{Interrupted, LoginRefused, Protocol};
+    let greeting = |text: &str| vec![("", format!("{text}\r\n")), (END, String::new())];
+    let offer = |list: &str| {
+        let answer = format!("* CAPABILITY IMAP4rev1 {list}\r\nTAG OK done\r\n");
+        vec![("", "* OK ready\r\n".to_owned()), ("CAPABILITY", answer)]
+    };
+    let answered = |answer: &str| {
+        let mut script = offer("SASL-IR AUTH=PLAIN");
+        script.extend([(LOGIN, format!("{answer}\r\n")), (END, String::new())]);
+        script
+    };
+    let mut only_oauth = offer("LOGINDISABLED SASL-IR AUTH=XOAUTH2");
+    only_oauth.push((END, String::new()));
+    let mut cases = vec![
+        (greeting("* PREAUTH ready"), Protocol),
+        (greeting("* BYE busy"), Interrupted),
+        (greeting("nonsense"), Protocol),
+        (only_oauth, LoginRefused),
+        // The library would answer this with the password again.
+        (answered("+ eyJzdGF0dXMiOiI0MDAifQ=="), LoginRefused),
+        (answered("OTHER OK done"), Protocol),
+        (answered("* BYE too many connections"), Interrupted),
+    ];
+    for (code, failure) in [
+        ("", LoginRefused),
+        ("[AUTHENTICATIONFAILED] ", LoginRefused),
+        ("[AUTHORIZATIONFAILED] ", LoginRefused),
+        ("[EXPIRED] ", LoginRefused),
+        ("[PRIVACYREQUIRED] ", LoginRefused),
+        ("[CONTACTADMIN] ", LoginRefused),
+        ("[ALERT] ", LoginRefused),
+        ("[UNAVAILABLE] ", Interrupted),
+        ("[INUSE] ", Interrupted),
+        ("[LIMIT] ", Interrupted),
+        ("[SERVERBUG] ", Interrupted),
     ] {
-        let (mut imap, server) = peer(vec![vec![("", greeting.into())]]);
-        assert_eq!(run(imap.folders()), Err(failure), "{greeting}");
-        server.join().unwrap();
+        cases.push((answered(&format!("TAG NO {code}no")), failure));
     }
+    cases.push((answered("TAG BAD what"), LoginRefused));
+    // The connection ends instead of an answer.
+    let mut lost = answered("");
+    lost.truncate(2);
+    lost.push((LOGIN, String::new()));
+    cases.push((lost, Interrupted));
+    for (script, failure) in cases {
+        let case = format!("{:?}", script[script.len().saturating_sub(2)]);
+        let (mut imap, server) = peer(vec![script]);
+        assert_eq!(run(imap.folders()), Err(failure), "{case}");
+        drop(imap);
+        assert!(server.join().is_ok(), "{case}");
+    }
+
+    // Without SASL-IR the server has to ask first. It may add what it likes before its OK.
+    let mut script = offer("AUTH=PLAIN");
+    script.extend([
+        ("AUTHENTICATE PLAIN", "+ \r\n".to_owned()),
+        (
+            LOGIN.rsplit(' ').next().unwrap(),
+            "* CAPABILITY IMAP4rev1 IDLE\r\n* OK [ALERT] hi\r\nTAG OK [CAPABILITY IMAP4rev1] in\r\n"
+                .into(),
+        ),
+        ("CAPABILITY", "* CAPABILITY IMAP4rev1\r\nTAG OK done\r\n".into()),
+        ("LIST \"\" *", "* LIST () \"/\" INBOX\r\nTAG OK done\r\n".into()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    assert_eq!(run(imap.folders()).unwrap(), ["INBOX"]);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_without_a_trusted_certificate_never_gets_the_password() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut stream = encrypt(&listener.accept().unwrap().0);
+        let _ = stream.write_all(b"* OK ready\r\n");
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received);
+        received
+    });
+    // The certificate is for another name.
+    let mut imap = imap("127.0.0.1", port);
+    assert_eq!(run(imap.folders()), Err(Failure::Untrusted));
+    assert_eq!(server.join().unwrap(), b"");
+}
+
+#[test]
+fn a_connection_that_died_since_the_last_round_is_noticed_soon() {
+    const LIST: &str = "LIST \"\" *";
+    let mut script = hello(false);
+    script.push((LIST, "* LIST () \"/\" INBOX\r\nTAG OK done\r\n".into()));
+    // Reads the command and stays silent.
+    script.extend([(LIST, String::new()), (END, String::new())]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        assert!(imap.folders().await.is_ok());
+        let start = Instant::now();
+        assert_eq!(imap.folders().await, Err(Failure::Interrupted));
+        assert!(start.elapsed() < 2 * CONNECT_LIMIT);
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn only_folders_that_open_are_listed() {
     let mut script = hello(false);
     let list = "* LIST () \"/\" inbox\r\n* LIST (\\Noselect) \"/\" Lists\r\n\
         * LIST (\\NonExistent) \"/\" Old\r\n* LIST () \"/\" \"Lists/A &- B\"\r\nTAG OK done\r\n";
@@ -458,18 +591,21 @@ fn only_a_ready_server_is_used_and_only_folders_that_open_are_listed() {
 
 /// Serves the shared mailbox as IMAP text. `None` ends the connection.
 fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()> {
-    let mut out = socket;
-    let mut lines = BufReader::new(socket).lines();
-    out.write_all(b"* PREAUTH ready\r\n").ok()?;
+    let mut stream: BufReader<Box<dyn Stream>> = BufReader::new(encrypt(socket));
+    stream.get_mut().write_all(b"* OK ready\r\n").ok()?;
     let mut epoch = 0;
     loop {
-        let line = lines.next()?.ok()?;
-        let (tag, command) = line.split_once(' ')?;
+        let mut line = String::new();
+        stream.read_line(&mut line).ok()?;
+        let (tag, command) = line.trim_end().split_once(' ')?;
         let words: Vec<_> = command.split([' ', ':', '(', ')']).collect();
         let mut answer = String::new();
         match words[0] {
-            "CAPABILITY" if qresync => answer += "* CAPABILITY IMAP4rev1 ENABLE QRESYNC\r\n",
-            "CAPABILITY" => answer += "* CAPABILITY IMAP4rev1\r\n",
+            "CAPABILITY" => {
+                let more = if qresync { " ENABLE QRESYNC" } else { "" };
+                answer += &format!("* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN{more}\r\n");
+            }
+            "AUTHENTICATE" => assert_eq!(command, LOGIN),
             "ENABLE" => answer += "* ENABLED QRESYNC\r\n",
             "LIST" => answer += "* LIST () \"/\" INBOX\r\n",
             "SELECT" => {
@@ -523,7 +659,10 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                     if server.busy && server.random.below(40) == 0 {
                         server.seen[1] += 1;
                         let half = answer.len() / 2;
-                        out.write_all(&answer.as_bytes()[..half]).ok()?;
+                        stream
+                            .get_mut()
+                            .write_all(&answer.as_bytes()[..half])
+                            .ok()?;
                         return None;
                     }
                     if server.state > before {
@@ -551,7 +690,7 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
             _ => panic!("{line}"),
         }
         answer += &format!("{tag} OK done\r\n");
-        out.write_all(answer.as_bytes()).ok()?;
+        stream.get_mut().write_all(answer.as_bytes()).ok()?;
     }
 }
 
@@ -574,7 +713,7 @@ fn converges(qresync: bool) {
                         serve(&socket.unwrap(), &server, qresync);
                     }
                 });
-                Imap::loopback(port)
+                imap("localhost", port)
             },
         );
     }
