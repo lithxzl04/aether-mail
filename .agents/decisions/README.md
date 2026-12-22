@@ -35,3 +35,5 @@
 [ADR-0017](ADR-0017-user-interface.md) picks GTK4 without libadwaita for the window, and WebKitGTK for HTML mail with everything remote blocked and no network.
 
 [ADR-0018](ADR-0018-reading-mail.md) stores sender, date and mailboxes, and adds a socket through which any program of the user can read mail while Aether is unlocked.
+
+[ADR-0019](ADR-0019-changing-flags.md) lets any program of the user mark mail as read and star it, and lets no such change hold up later ones for good.
