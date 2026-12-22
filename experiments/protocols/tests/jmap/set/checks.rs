@@ -1,10 +1,22 @@
-//! D21–23. One reconciliation episode for the uncertain heads of one account.
+//! D21–24. One reconciliation episode for the uncertain heads of one account.
 use super::*;
 use std::cell::Cell;
 
+// D24. IDs already requested in the current round.
+type Covered = BTreeSet<&'static str>;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Checks {
-    Due { at: Duration, reads: u8 },
+    Due {
+        at: Duration,
+        reads: u8,
+    },
+    // D24. A round split by maxObjectsInGet, partway through.
+    Round {
+        at: Duration,
+        reads: u8,
+        covered: Covered,
+    },
     Confirmed,
     NeedsReview,
     Stopped(Failure),
@@ -18,6 +30,14 @@ impl Checks {
         }
     }
 
+    // An empty set means the next request starts a new round.
+    fn within(self, covered: Covered) -> Self {
+        match self {
+            Self::Due { at, reads } if !covered.is_empty() => Self::Round { at, reads, covered },
+            other => other,
+        }
+    }
+
     fn finished(pending: &Pending) -> Self {
         if pending.is_empty() {
             Self::Confirmed
@@ -28,11 +48,14 @@ impl Checks {
 
     fn status(&self) -> &'static str {
         match self {
-            Self::Due { .. } => "Checking read status",
+            Self::Due { .. } | Self::Round { .. } => "Checking read status",
             Self::Confirmed => "Read status confirmed",
             Self::NeedsReview => "Read status still uncertain. Review pending changes.",
             Self::Stopped(Failure::UnsupportedDelay | Failure::Backoff(_)) => {
                 "Checks paused. Review the server retry delay."
+            }
+            Self::Stopped(Failure::NoGetLimit) => {
+                "Checks stopped. The server reported no usable read limit. Review pending changes."
             }
             Self::Stopped(_) => "Checks stopped. Check account access and review pending changes.",
         }
@@ -46,47 +69,73 @@ impl Checks {
         random: u64,
         store: &mut String,
     ) {
-        let Self::Due { at, reads } = *self else {
-            return;
+        let (at, reads, mut covered) = match self {
+            Self::Due { at, reads } => (*at, *reads, Covered::new()),
+            Self::Round { at, reads, covered } => (*at, *reads, covered.clone()),
+            _ => return,
         };
         if clock.get() < at {
             return;
         }
-        let requested: Pending = pending
-            .iter()
-            .filter(|(_, op)| op.status == Status::Unknown)
-            .map(|(&id, &op)| (id, op))
-            .collect();
-        if requested.is_empty() {
+        let unknown = |op: &Intent| op.status == Status::Unknown;
+        if !pending.values().any(unknown) {
             *self = Self::finished(pending);
             *store = save(self, pending, clock.get());
             return;
         }
+        // D24. A missing or zero limit is a server fault, not an access problem.
+        let session = client.session();
+        let limit = session
+            .core_capabilities()
+            .map(|core| core.max_objects_in_get());
+        let Some(max) = limit.filter(|&max| max > 0).map(|max| max.min(125)) else {
+            *self = Self::Stopped(Failure::NoGetLimit);
+            *store = save(self, pending, clock.get());
+            return;
+        };
+        // A round covers every Unknown intent in chunks the server accepts.
+        let requested: Pending = pending
+            .iter()
+            .filter(|(id, op)| unknown(op) && !covered.contains(*id))
+            .take(max)
+            .map(|(&id, &op)| (id, op))
+            .collect();
+        covered.extend(requested.keys());
+        let ends_round = pending
+            .iter()
+            .all(|(id, op)| !unknown(op) || covered.contains(id));
 
         // Match the daemon's equal jitter. A server floor may only extend the wait.
         let half_ms = 500_u64 << reads;
         let local = Duration::from_millis(half_ms + random % (half_ms + 1));
-        let next = |floor: Duration| {
-            if reads >= 2 {
+        let next = |floor: Duration, answered: bool| {
+            if !ends_round {
+                // An answered chunk lets the next chunk of its round go at once.
+                let wait = if answered {
+                    Duration::ZERO
+                } else {
+                    floor.max(local)
+                };
+                Self::schedule(clock.get(), wait, reads).within(covered.clone())
+            } else if reads >= 2 {
                 Self::NeedsReview
             } else {
                 Self::schedule(clock.get(), floor.max(local), reads + 1)
             }
         };
-        // D22. Spend the read durably before sending it. A cancelled, crashed or
-        // locked read then resumes as an inconclusive one and never gets a refund.
-        *self = next(Duration::ZERO);
+        // D22. Save the request's outcome as inconclusive before sending it. Its IDs
+        // count as read in this round, and the last chunk spends the round. A
+        // cancelled, crashed or locked request resumes from there without a refund.
+        *self = next(Duration::ZERO, false);
         *store = save(self, pending, clock.get());
-        *self = match read_flags(client, &client.session(), &requested).await {
+        *self = match read_flags(client, &session, &requested).await {
             Ok(reply) => match reconcile(pending, &requested, reply) {
                 None => Self::Stopped(Failure::UnexpectedResponse),
-                Some(_) if pending.values().any(|op| op.status == Status::Unknown) => {
-                    next(Duration::ZERO)
-                }
+                Some(_) if pending.values().any(unknown) => next(Duration::ZERO, true),
                 Some(_) => Self::finished(pending),
             },
-            Err(Failure::Backoff(floor)) => next(floor),
-            Err(Failure::Interrupted) => next(Duration::ZERO),
+            Err(Failure::Backoff(floor)) => next(floor, false),
+            Err(Failure::Interrupted) => next(Duration::ZERO, false),
             Err(error) => Self::Stopped(error),
         };
         *store = save(self, pending, clock.get());
@@ -95,17 +144,19 @@ impl Checks {
 
 // D22. One record holds the queue, the spent reads and the remaining wait, written
 // together. A deadline cannot be saved: process clocks restart and wall clocks step.
+// D24 adds the IDs already requested when a round is partway through.
 fn save(checks: &Checks, pending: &Pending, now: Duration) -> String {
+    // Round up so that reloading never shortens the wait.
+    let wait = |at: &Duration| {
+        u64::try_from(at.saturating_sub(now).as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    };
     let stage = match checks {
-        // Round up so that reloading never shortens the wait.
-        Checks::Due { at, reads } => json!([
-            reads,
-            u64::try_from(at.saturating_sub(now).as_nanos().div_ceil(1_000_000))
-                .unwrap_or(u64::MAX)
-        ]),
+        Checks::Due { at, reads } => json!([reads, wait(at)]),
+        Checks::Round { at, reads, covered } => json!([reads, wait(at), covered]),
         Checks::Confirmed | Checks::NeedsReview => json!("done"),
         // shortcut: a stop keeps only its user-visible class. Save the reason once diagnostics need it.
         Checks::Stopped(Failure::UnsupportedDelay | Failure::Backoff(_)) => json!("paused"),
+        Checks::Stopped(Failure::NoGetLimit) => json!("limit"),
         Checks::Stopped(_) => json!("stopped"),
     };
     let queue: serde_json::Map<String, Value> = pending
@@ -116,6 +167,11 @@ fn save(checks: &Checks, pending: &Pending, now: Duration) -> String {
         })
         .collect();
     json!({"checks": stage, "pending": queue}).to_string()
+}
+
+// shortcut: fixture IDs are static. A real store scopes owned IDs by account and epoch.
+fn known(id: &str) -> Option<&'static str> {
+    ["A", "B"].into_iter().find(|&known| known == id)
 }
 
 // The deadline and the review outcome are recomputed. A damaged record is refused whole.
@@ -133,11 +189,9 @@ fn load(saved: &str, now: Duration) -> Option<(Checks, Pending)> {
             "Blocked" => Status::Blocked,
             _ => return None,
         };
-        // shortcut: fixture IDs are static. A real store scopes owned IDs by account and epoch.
-        let id = ["A", "B"].into_iter().find(|known| known == id)?;
         let (revision, seen) = (revision.as_u64()?, seen.as_bool()?);
         pending.insert(
-            id,
+            known(id)?,
             Intent {
                 revision,
                 seen,
@@ -146,18 +200,28 @@ fn load(saved: &str, now: Duration) -> Option<(Checks, Pending)> {
         );
     }
     let checks = match &record["checks"] {
-        Value::Array(due) => match due.as_slice() {
+        Value::Array(due) => {
+            let (reads, wait, ids) = match due.as_slice() {
+                [reads, wait] => (reads, wait, &[][..]),
+                [reads, wait, Value::Array(ids)] => (reads, wait, &ids[..]),
+                _ => return None,
+            };
+            let covered = ids
+                .iter()
+                .map(|id| known(id.as_str()?))
+                .collect::<Option<Covered>>()?;
             // schedule applies the 60-second cap again.
-            [reads, wait] => Checks::schedule(
+            Checks::schedule(
                 now,
                 Duration::from_millis(wait.as_u64()?),
                 u8::try_from(reads.as_u64()?).ok().filter(|&r| r <= 2)?,
-            ),
-            _ => return None,
-        },
+            )
+            .within(covered)
+        }
         stage => match stage.as_str()? {
             "done" => Checks::finished(&pending),
             "paused" => Checks::Stopped(Failure::UnsupportedDelay),
+            "limit" => Checks::Stopped(Failure::NoGetLimit),
             "stopped" => Checks::Stopped(Failure::Unavailable),
             _ => return None,
         },
@@ -554,6 +618,9 @@ fn damaged_records_never_grant_a_fresh_budget() {
         saved.replace("[2,7000]", r#""resume""#),
         saved.replace("Unknown", "Sent"),
         saved.replace(r#""A""#, r#""C""#),
+        saved.replace("[2,7000]", r#"[2,7000,["C"]]"#),
+        saved.replace("[2,7000]", r#"[2,7000,"A"]"#),
+        saved.replace("[2,7000]", r#"[2,7000,[],1]"#),
     ] {
         assert_eq!(load(&bad, now), None, "{bad}");
     }
@@ -664,4 +731,257 @@ async fn throttled_write_saves_its_delay_and_a_refused_write_keeps_the_record() 
         reads: 0,
     };
     assert_eq!(load(&store, Duration::ZERO), Some((first, uncertain())));
+}
+
+// D24. A session that accepts one ID per Email/get.
+async fn limited() -> (Client, TcpListener) {
+    session_with(|s| s["capabilities"][CORE]["maxObjectsInGet"] = json!(1)).await
+}
+
+// Answer one chunk with the listed emails and return the IDs it asked for.
+async fn chunk(
+    checks: &mut Checks,
+    client: &Client,
+    listener: &TcpListener,
+    pending: &mut Pending,
+    clock: &Cell<Duration>,
+    store: &mut String,
+    list: Value,
+) -> Value {
+    let body = observed(list);
+    let (wire, _) = tokio::join!(
+        serve(listener, "POST /api", &body, false),
+        checks.poll(client, pending, clock, 0, store)
+    );
+    wire["methodCalls"][0][1]["ids"].clone()
+}
+
+#[tokio::test]
+async fn smaller_get_limit_splits_rounds_without_shortening_the_budget() {
+    let (client, listener) = limited().await;
+    let clock = Cell::new(Duration::ZERO);
+    let mut pending = uncertain();
+    let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
+    let mut store = save(&checks, &pending, clock.get());
+    let unmet_a = json!([{"id":"A","keywords":{}}]);
+    let met_b = json!([{"id":"B","keywords":{}}]);
+
+    // Round 1 takes two requests. A stays unmet and B settles with its own chunk.
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        unmet_a.clone(),
+    )
+    .await;
+    assert_eq!(ids, json!(["A"]));
+    assert!(store.starts_with(r#"{"checks":[0,0,["A"]],"#), "{store}");
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        met_b,
+    )
+    .await;
+    assert_eq!(ids, json!(["B"]));
+    assert_eq!(pending, Pending::from([("A", uncertain()["A"])]));
+
+    // Rounds 2 and 3 need one request each. The budget is still three rounds.
+    for (at, after) in [
+        (
+            500,
+            Checks::Due {
+                at: Duration::from_millis(1500),
+                reads: 2,
+            },
+        ),
+        (1500, Checks::NeedsReview),
+    ] {
+        assert_eq!(checks.status(), "Checking read status");
+        clock.set(Duration::from_millis(at));
+        let ids = chunk(
+            &mut checks,
+            &client,
+            &listener,
+            &mut pending,
+            &clock,
+            &mut store,
+            unmet_a.clone(),
+        )
+        .await;
+        assert_eq!((ids, &checks), (json!(["A"]), &after));
+    }
+    clock.set(Duration::MAX);
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn throttle_partway_keeps_settled_chunks_and_spends_the_round() {
+    let (client, listener) = limited().await;
+    let clock = Cell::new(Duration::ZERO);
+    let mut pending = uncertain();
+    let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
+    let mut store = save(&checks, &pending, clock.get());
+    let met_a = json!([{"id":"A","keywords":{"$seen":true}}]);
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        met_a,
+    )
+    .await;
+    assert_eq!(ids, json!(["A"]));
+    let (wire, _) = tokio::join!(
+        status_reply(&listener, "429 Too Many Requests", "Retry-After: 4\r\n"),
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
+    assert_eq!(wire["methodCalls"][0][1]["ids"], json!(["B"]));
+    // The answered half stays settled. The throttled half ends round 1 and waits.
+    let only_b = r#""pending":{"B":[1,false,"Unknown"]}"#;
+    assert_eq!(store, format!(r#"{{"checks":[1,4000],{only_b}}}"#));
+
+    // Restart. B waits for the server's delay in round 2.
+    let (client, listener) = limited().await;
+    let clock = Cell::new(Duration::from_millis(3999));
+    let (mut checks, mut pending) = load(&store, Duration::ZERO).unwrap();
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+    clock.set(Duration::from_secs(4));
+    let met_b = json!([{"id":"B","keywords":{}}]);
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        met_b,
+    )
+    .await;
+    assert_eq!(ids, json!(["B"]));
+    let done = (Checks::Confirmed, Pending::new());
+    assert_eq!(load(&store, clock.get()), Some(done));
+}
+
+#[tokio::test]
+async fn lock_partway_through_a_round_resumes_the_remaining_chunk() {
+    let (client, listener) = limited().await;
+    let clock = Cell::new(Duration::ZERO);
+    let mut pending = uncertain();
+    let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
+    let mut store = save(&checks, &pending, clock.get());
+    tokio::select! {
+        biased;
+        wire = serve_wire(&listener, "POST /api", "Content-Length: 20\r\n\r\n{", false) =>
+            assert_eq!(wire["methodCalls"][0][1]["ids"],json!(["A"])),
+        _ = checks.poll(&client,&mut pending,&clock,0,&mut store) => panic!("read finished before the lock"),
+    }
+
+    // Unlock. A counts as read in this round, so only B is left, after the local wait.
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    let round = Checks::Round {
+        at: Duration::from_millis(500),
+        reads: 0,
+        covered: Covered::from(["A"]),
+    };
+    assert_eq!((&checks, &pending), (&round, &uncertain()));
+    clock.set(Duration::from_millis(499));
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+    clock.set(Duration::from_millis(500));
+    let met_b = json!([{"id":"B","keywords":{}}]);
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        met_b,
+    )
+    .await;
+    assert_eq!(ids, json!(["B"]));
+
+    // A comes back in round 2.
+    let second = Checks::Due {
+        at: Duration::from_secs(1),
+        reads: 1,
+    };
+    assert_eq!(checks, second);
+    clock.set(Duration::from_secs(1));
+    let met_a = json!([{"id":"A","keywords":{"$seen":true}}]);
+    let ids = chunk(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+        met_a,
+    )
+    .await;
+    assert_eq!((ids, checks), (json!(["A"]), Checks::Confirmed));
+}
+
+#[tokio::test]
+async fn missing_or_zero_get_limit_stops_with_its_own_message() {
+    for limit in [Some(json!(0)), None] {
+        let (client, listener) = session_with(|s| match &limit {
+            Some(value) => s["capabilities"][CORE]["maxObjectsInGet"] = value.clone(),
+            None => {
+                let core = s["capabilities"][CORE].as_object_mut().unwrap();
+                core.remove("maxObjectsInGet");
+            }
+        })
+        .await;
+        let clock = Cell::new(Duration::ZERO);
+        let mut pending = uncertain();
+        let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
+        let mut store = String::new();
+        no_request(
+            &mut checks,
+            &client,
+            &listener,
+            &mut pending,
+            &clock,
+            &mut store,
+        )
+        .await;
+        assert_eq!(checks, Checks::Stopped(Failure::NoGetLimit), "{limit:?}");
+        let (loaded, kept) = load(&store, clock.get()).unwrap();
+        let message =
+            "Checks stopped. The server reported no usable read limit. Review pending changes.";
+        assert_eq!((loaded.status(), kept), (message, uncertain()));
+    }
 }

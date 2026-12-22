@@ -358,6 +358,8 @@ enum Failure {
     TooLarge,
     Interrupted,
     Write,
+    // D24. maxObjectsInGet is missing or zero.
+    NoGetLimit,
 }
 
 // Only hand back the private sink after clean EOF. The limit covers body bytes.

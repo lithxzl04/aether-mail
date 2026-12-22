@@ -278,3 +278,29 @@ Mutation checks, each restored afterwards. Without the save in the hook, unlock 
 Limits. Same in-memory record as D22, with no fsync or process exit. A crash between receiving the write's 429 and saving it reloads the first read with no wait, so at most one read goes out earlier than the server asked. The hook rewrites the whole queue on every claim. One queue per record and one account. A real store would scope the record by account and protocol epoch. No result here authorizes automatic replay of a write or submission, and submission recovery stays separate ([D14](#d14--smtp-loopback-trials)).
 
 Next candidate: session limits that shrink across a restart. By reading the code (untested), a rediscovered maxObjectsInGet below the number of Unknown intents makes the read refuse before I/O, and checks stop with “Check account access”, which names the wrong cause. Decide whether reads split within the budget or the stop gets its own message.
+
+## D24 • Chunked flag readback rounds
+
+2026-12-22 • [Four loopback trials](../../experiments/protocols/tests/jmap/set/checks.rs) extending 2606da9 with jmap-client 0.4.5. The user chose chunking over a separate stop message. High confidence for these scripted exchanges in one synthetic account with two intents, using D22's in-memory record.
+
+[RFC 8620 §2](https://www.rfc-editor.org/rfc/rfc8620.html#section-2) makes maxObjectsInGet the most IDs a client may request in one /get call, and [§5.1](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.1) lets a server answer more with requestTooLarge. D23's next candidate, a rediscovered limit below the number of Unknown intents, therefore needs smaller requests rather than a stop.
+
+**Rules.** A check round covers every Unknown intent in chunks of at most maxObjectsInGet IDs, capped at 125, one Email/get per chunk. A round spends one read from the budget of three, however many requests it takes. Before each request the record marks that chunk's IDs as read in the round, so a chunk that is throttled, cancelled or cut off counts as inconclusive for its round and waits for the next one. Once a round's first chunk is sent the round counts as spent. No throttle, lock or restart can undo that, and its remaining chunks complete it. An answered chunk settles its IDs at once and lets the next chunk go immediately. Any other outcome waits for the larger of Retry-After and the local backoff before the next chunk. Only Email/get is sent, so no Email/set is ever repeated.
+
+A missing or zero maxObjectsInGet stops checks before any request with “Checks stopped. The server reported no usable read limit. Review pending changes.” A zero limit would forbid every get. A missing field makes the pinned [untagged capability enum](https://docs.rs/crate/jmap-client/0.4.5/source/src/core/session.rs) decode Core as another variant, so core_capabilities returns nothing. The record saves this stop as "limit".
+
+While a round is partway through, the record adds the IDs already requested, for example `{"checks":[0,0,["A"]],...}`. A round that fits one request keeps D22's format, and all D21–D23 tests passed unchanged.
+
+Results with maxObjectsInGet 1 and intents A and B:
+
+- **Budget.** Round 1 asked for A, then B. A stayed unmet and B settled with its own chunk. Rounds 2 and 3 asked for A alone at 0.5 s and 1.5 s, then review. Four requests made three rounds, the same budget as under a larger limit.
+- **Throttle partway.** A was confirmed, then the chunk for B got 429 with Retry-After 4. The record held only B, round 1 spent and a 4 s wait. After a restart nothing was sent at 3.999 s, and B was confirmed at 4 s.
+- **Lock partway.** A lock during the chunk for A left round 1 with A marked as read and a 0.5 s local wait. After unlock nothing was sent at 0.499 s. The next request asked for B only, and A came back in round 2 at 1 s.
+- **Missing or zero limit.** Both stopped without a connection, with the new message, which survived a reload. Both intents stayed Unknown.
+- **Damaged records** were also refused for an unknown ID in the round, a round field that is not a list, and an extra field.
+
+Mutation checks, each restored afterwards. Spending a read per request failed three tests, for example round 1 ending with two reads spent. Not saving round progress made unlock reload a plain due state that would ask for A again, failing two tests. Ignoring Retry-After on a throttled chunk cut B's wait to 0.5 s and failed four tests, three of them from D21–D22. Discarding per-chunk settlement failed five tests. Accepting a zero limit stopped checks with the access message instead.
+
+Limits. Only two IDs and a limit of 1. No round with more than two chunks or uneven chunk sizes. Chunks go out one at a time in ID order and ignore maxConcurrentRequests. maxSizeRequest is still checked per request, but chunk sizes do not adapt to it. A chunk throttled in every round never gets an answer, and the episode ends in review. A round's progress keeps IDs confirmed earlier in that round, which is harmless but untidy. Same in-memory record as D22, with no fsync or process exit, and one account.
+
+Next candidate: throttle state shared across the account. A 429 on sync reads or a flag write currently delays only its own episode, so other request paths can keep calling a server that asked for a pause.
