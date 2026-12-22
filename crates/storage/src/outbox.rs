@@ -153,15 +153,19 @@ fn purge(tx: &Transaction, seq: i64) -> Result<()> {
 }
 
 /// Settle attempts a crash or lock interrupted. Content may have left during `sending`.
+/// Interrupted attempts count towards the bound, so a recipient that reached it is deferred.
+/// Otherwise it would stay queued, never be claimed, and refuse `SendAgain`.
 pub(crate) fn recover(db: &Connection) -> Result<()> {
-    db.execute_batch(
+    db.execute_batch(&format!(
         "BEGIN IMMEDIATE;
         UPDATE submission_recipient SET state='unknown', sending=0 WHERE sending=1
             AND submission IN (SELECT seq FROM submission WHERE phase='sending');
         UPDATE submission_recipient SET sending=0 WHERE sending=1;
+        UPDATE submission_recipient SET state='deferred'
+            WHERE state='queued' AND attempts>={MAX_ATTEMPTS};
         UPDATE submission SET phase='idle' WHERE phase!='idle';
-        COMMIT;",
-    )?;
+        COMMIT;"
+    ))?;
     Ok(())
 }
 
@@ -735,6 +739,22 @@ mod tests {
             store.resolve_recipients(ACCOUNT, [3; 16], &["x"], Resolution::SendAgain, 0),
             Err(Error::Conflict)
         );
+    }
+
+    #[test]
+    fn interrupted_attempts_reach_the_bound_and_can_be_sent_again() {
+        let (_tmp, mut store) = open();
+        queue(&mut store, ACCOUNT, 3, &["e"]).unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            store.claim_submission(ACCOUNT, 0).unwrap().unwrap();
+            recover(&store.db).unwrap();
+        }
+        assert!(store.claim_submission(ACCOUNT, 0).unwrap().is_none());
+        assert_eq!(states(&store), expect(&[("e", Deferred)]));
+        store
+            .resolve_recipients(ACCOUNT, [3; 16], &["e"], Resolution::SendAgain, 0)
+            .unwrap();
+        assert!(store.claim_submission(ACCOUNT, 0).unwrap().is_some());
     }
 
     /// Random queues, attempts, crashes and user decisions over many accounts. The test counts

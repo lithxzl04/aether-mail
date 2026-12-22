@@ -123,7 +123,7 @@ Each step needs approval of this proposal. Step 3 also needs a dependency approv
 
 [outbox.rs](../../crates/storage/src/outbox.rs) and schema v3. Differences from the text above:
 - One attempt per submission runs at a time, so its phase and number live on the `submission` row, and a `sending` flag marks the recipients the attempt holds. That is two tables plus the chunks, not three.
-- Recovery runs whenever a profile opens (create, unlock, recover), so no caller can skip it.
+- Recovery runs whenever a profile opens (create, unlock, recover), so no caller can skip it. An interrupted attempt still counts, and recovery defers a recipient that has used all 8 (T20), so the user can send again.
 - The API is `queue`, `claim_submission`, `begin_content` (after 354), `end_attempt` (`Final`, `Unknown` or `NotSent`), `resolve_recipients` and `outbox`. The caller supplies time as Unix seconds. A forward clock jump makes a retry early, and a backward jump makes it late.
 - An attempt carries at most 100 recipients (the RFC 5321 minimum). Addresses with control characters or angle brackets are refused, so they cannot inject SMTP commands.
 
