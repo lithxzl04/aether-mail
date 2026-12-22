@@ -4,9 +4,9 @@
 
 Stopped at the user's request after step 3 of 5 of the [connection design](design/connections.md#order-of-work). No work is half done and nothing is claimed.
 
-**Not pushed:** b84dd5f (IMAP over TLS with a login) and the commit with this note. origin/master is at 3c50f10. The user has not said yes to this push, so ask. A normal push is enough. The user reported a force push after step 2, but GitHub recorded none.
+**Not pushed:** b84dd5f (IMAP over TLS with a login) and the handoff commits after it. origin/master is at 3c50f10. The user has not said yes to this push, so ask. A normal push is enough. The user reported a force push after step 2, but GitHub recorded none.
 
-**Question the user has not answered:** who does step 4, this agent or Codex? It changes `mailbox/jmap.rs`, which Codex built. Do not edit that file before the user decides.
+**Decided on 2026-12-22:** step 4 may change `mailbox/jmap.rs` and its tests, which Codex built. The user lifted the earlier "do not touch". Claim the files here before editing, as usual.
 
 **Step 4, JMAP over TLS with discovery and login.** The rules are in the design under [JMAP discovery and login](design/connections.md#jmap-discovery-and-login). What helps:
 - `tls::trust` builds the configuration. reqwest 0.13.5 should take it through `tls_backend_preconfigured` with the feature `rustls-no-provider`. That was read in its source, not tried.
