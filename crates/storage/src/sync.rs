@@ -186,9 +186,10 @@ impl Store {
         Ok(next)
     }
 
-    /// Delete up to `limit` rows that no reader can see again, in one short transaction.
-    /// Returns true if the limit was reached, so more may remain. Call it between foreground
-    /// work, and after unlock, because a crash or lock can leave rows behind.
+    /// Delete up to `limit` rows that no reader can see again, and up to 1 MiB of a finished
+    /// outgoing message, in short transactions. Returns true if more may remain. Call it
+    /// between foreground work, and after unlock, because a crash or lock can leave rows
+    /// behind.
     // shortcut: rows of an abandoned scan wait for the next publication. Add a sweep if
     // repeated resets without completion ever grow a profile.
     pub fn clean(&mut self, limit: usize) -> Result<bool> {
@@ -196,7 +197,8 @@ impl Store {
         if bound == 0 {
             return Err(Error::InvalidInput);
         }
-        Ok(self.db.execute(CLEAN, [bound])? == limit)
+        let purged = crate::outbox::purge(&self.db)?;
+        Ok(self.db.execute(CLEAN, [bound])? == limit || purged)
     }
 
     /// Return up to 100 scoped remote IDs matching an FTS5 expression.

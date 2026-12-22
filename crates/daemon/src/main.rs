@@ -1,5 +1,6 @@
 //! Local-only daemon and control client for Aether's synthetic fixture profile.
 #![forbid(unsafe_code)]
+mod outbox;
 mod session;
 
 use aether_storage::{Error, Store};
@@ -10,6 +11,7 @@ use rustix::{
 };
 use session::{Closed, Draining, Provider, Session, synthetic};
 use std::{
+    convert::Infallible,
     env,
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
@@ -153,6 +155,10 @@ enum State {
     Draining(Draining),
 }
 
+/// The daemon queues nothing and sends nothing until the SMTP transport is approved
+/// (ADR-0007 step 3).
+const NO_TRANSPORT: Vec<(u64, Infallible)> = Vec::new();
+
 /// Orders lock and unlock. `transition` may be held for a KDF or a lock deadline,
 /// `state` only for a moment, so status never waits for either.
 struct Vault {
@@ -204,7 +210,7 @@ impl Vault {
             }
             _ => {}
         }
-        let session = match Session::unlock(path, pass, providers) {
+        let session = match Session::unlock(path, pass, providers, NO_TRANSPORT) {
             Ok(session) => session,
             Err(error) => return unlock_error(&error),
         };

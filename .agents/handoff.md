@@ -17,7 +17,7 @@ Schema v2 publishes a rescan by moving the scope's visible generation, and the d
 Decided in ADR-0006:
 - core dumps are off ([T15](logs/index.md))
 - `cipher_memory_security` was measured in [T18](logs/index.md): writes take about twice as long, and search is unchanged. It is still off, and turning it on needs the user's decision
-- a submission in flight on lock gets a short grace period only inside the commit window, a contract for backlog F
+- a submission in flight on lock gets a short grace period only inside the commit window, implemented in [T21](logs/index.md)
 - D-Bus triggers are deferred until before backlog I
 - verified commits are pre-authorized, with the repo-local noreply identity
 
@@ -25,7 +25,7 @@ Still open: final page caps and lock deadline (they need measurement) and backlo
 
 ## Outgoing mail • 2026-12-22
 
-[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Next is step 2: a daemon submission task against the D14 loopback SMTP script, with lock grace, a priority channel for submission events and process-exit crash tests. Step 3 (lettre with TLS) needs a dependency approval first. Parallel agents follow the claim rule in [workflow](workflow.md). Storage and daemon work through T18 is committed and pushed.
+[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Step 2 is done ([T21](logs/index.md), [design](design/submission.md#step-2-implemented--t21--2026-12-22)): a daemon task per account, a priority channel, a 2 s lock grace and process-exit crash tests, all against a loopback SMTP script. The daemon binary has no transport, so it sends nothing. Next is step 3, lettre with TLS behind the daemon's `Transport` trait. It needs the user's dependency approval first. Parallel agents follow the claim rule in [workflow](workflow.md). Work through T18 is pushed. T19 to T21 are committed locally, and pushing needs approval.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
 

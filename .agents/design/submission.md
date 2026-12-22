@@ -90,7 +90,7 @@ This is the ADR-0006 rule made concrete. It changes the ADR-0005 lock order only
 
 ## Retention
 
-- Once every recipient is final (`accepted`, `refused` or `canceled`), delete the message chunks. On generic IMAP that waits until the Sent copy is handled. The submission row stays without content, for deduplication.
+- Once every recipient is final (`accepted`, `refused` or `canceled`), delete the message chunks (in cleanup turns since T21). On generic IMAP that waits until the Sent copy is handled. The submission row stays without content, for deduplication.
 - An account cannot be purged while any of its submissions is unfinished ([security](security.md)).
 
 ## Implementation steps
@@ -128,3 +128,26 @@ Each step needs approval of this proposal. Step 3 also needs a dependency approv
 - An attempt carries at most 100 recipients (the RFC 5321 minimum). Addresses with control characters or angle brackets are refused, so they cannot inject SMTP commands.
 
 Limits: no daemon or network integration yet (step 2). The whole frozen message is read into memory for an attempt (at most 50 MiB). Finished submissions stay listed with their recipients, without the message bytes, until a retention design exists. The cap of 1,000 recipients per message is marked `shortcut:`.
+
+## Step 2 implemented • T21 • 2026-12-22
+
+[outbox.rs](../../crates/daemon/src/outbox.rs) in the daemon runs one task per account on the network thread. The task asks the storage thread for each durable step (claim, begin, end) and sends content only after `begin` is committed. `Transport` is the seam for step 3: `open` covers everything through the reply to DATA, and `content` sends the message. Only tests implement it, with a small plaintext SMTP client, so no dependency was added. The daemon binary has no transport and sends nothing.
+
+Lock, in order:
+1. The writer finishes or is interrupted in its current step, then stops taking events. A prepared attempt gets no acknowledgement any more, so it cannot send content.
+2. If content may have been sent, the store stays open for up to 2 s for the final reply. Otherwise it closes at once.
+3. The store closes, and the network is cancelled as before.
+
+An interrupt never hits the commit of an outcome. The lock path and that commit share a mutex.
+
+Differences from the text above:
+- Deleting the message bytes is no longer part of the outcome's commit. It took 0.95 s for 40 MiB on this host and delayed a lock by over 2 s in a test. The writer's cleanup turns now delete 1 MiB at a time, and a lock leaves the rest for the next session.
+- Retries double from 15 minutes with jitter in the upper half, instead of full jitter. The 7 waits take 16 to 32 hours, 24 on average. Full jitter could use up all 8 attempts within minutes.
+- A reply outside the protocol (for example 354 as the final reply) makes the outcome unknown, or deferred if no content was sent.
+
+Limits:
+- A failed connection counts as an attempt, so a laptop that stays offline for about a day uses up all 8. The user can then send again. Detecting that the host is offline is left to step 3.
+- An empty queue is checked every 30 s, because no Send command exists yet to wake the task.
+- Opening is bounded at 5 minutes and content at 1 hour. Per-command SMTP timeouts belong to the transport.
+- A storage error during a step shows as `outbox=storage-error` in status until the next unlock.
+- Pausing the account after an authentication failure waits for step 3, which adds AUTH.

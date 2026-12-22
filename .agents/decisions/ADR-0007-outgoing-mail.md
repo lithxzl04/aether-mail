@@ -10,6 +10,6 @@ Decisions:
 5. **Undo send** is off in F. A hold-before-send delay is left to the UI work in J.
 6. **A resend after an unknown outcome reuses the same frozen bytes and Message-ID.**
 
-Step 1 (storage) is implemented and verified in [T19](../logs/index.md).
+Steps 1 (storage) and 2 (daemon) are implemented and verified in [T19 to T21](../logs/index.md).
 
 Not decided here: the TLS dependency and its features, JMAP submission, the Sent copy on generic IMAP, and the outbox UI.

@@ -87,6 +87,8 @@ pub struct Attempt {
     /// The recipients this attempt sends to, in address order.
     pub recipients: Vec<String>,
     pub message: Vec<u8>,
+    /// Attempts so far, this one included. The highest count among its recipients.
+    pub tries: u32,
 }
 
 fn valid_address(address: &str) -> bool {
@@ -141,15 +143,16 @@ fn current(tx: &Transaction, attempt: &Attempt, phase: &str) -> Result<()> {
     }
 }
 
-/// Keep the bytes while any recipient may still be sent to.
-fn purge(tx: &Transaction, seq: i64) -> Result<()> {
-    tx.execute(
-        "DELETE FROM submission_chunk WHERE submission=?1 AND NOT EXISTS(
-            SELECT 1 FROM submission_recipient WHERE submission=?1
-            AND state IN ('queued','deferred','unknown'))",
-        [seq],
+/// Delete one chunk of a message that no recipient can need again. True if there was one.
+/// Separate from the commit of an outcome, which must not wait for 50 MiB to be deleted.
+pub(crate) fn purge(db: &Connection) -> Result<bool> {
+    let deleted = db.execute(
+        "DELETE FROM submission_chunk WHERE rowid=(SELECT c.rowid FROM submission_chunk c
+            WHERE NOT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=c.submission
+            AND state IN ('queued','deferred','unknown')) LIMIT 1)",
+        [],
     )?;
-    Ok(())
+    Ok(deleted > 0)
 }
 
 /// Settle attempts a crash or lock interrupted. Content may have left during `sending`.
@@ -171,8 +174,8 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
 
 impl Store {
     /// Persist a message before telling the user it is queued. The same ID with the same
-    /// content is a no-op, and different content is a conflict. Once the bytes are deleted
-    /// after completion, a repeated ID is a no-op.
+    /// content is a no-op, and different content is a conflict. Once every recipient is
+    /// final, a repeated ID is a no-op.
     pub fn queue(&mut self, account: u64, out: &Outgoing<'_>, now: u64) -> Result<()> {
         let mut recipients = out.recipients.to_vec();
         recipients.sort_unstable();
@@ -206,7 +209,13 @@ impl Store {
                 .query_map([seq], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let same = sender == out.sender && stored == out.message && listed == recipients;
-            return if stored.is_empty() || same {
+            let open: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=?
+                AND state IN ('queued','deferred','unknown'))",
+                [seq],
+                |r| r.get(0),
+            )?;
+            return if !open || same {
                 Ok(())
             } else {
                 Err(Error::Conflict)
@@ -268,17 +277,19 @@ impl Store {
             [seq],
             |r| r.get(0),
         )?;
-        let mut recipients: Vec<String> = tx
+        let mut claimed: Vec<(String, u32)> = tx
             .prepare(&format!(
                 "UPDATE submission_recipient SET sending=1, attempts=attempts+1
                 WHERE submission=?1 AND address IN (SELECT address FROM submission_recipient
-                WHERE submission=?1 AND {due} ORDER BY address LIMIT ?4) RETURNING address"
+                WHERE submission=?1 AND {due} ORDER BY address LIMIT ?4) RETURNING address,attempts"
             ))?
             .query_map(params![seq, now, MAX_ATTEMPTS, ATTEMPT_RECIPIENTS], |r| {
-                r.get(0)
+                Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        recipients.sort_unstable();
+        claimed.sort_unstable();
+        let tries = claimed.iter().map(|(_, tries)| *tries).max().unwrap_or(0);
+        let recipients = claimed.into_iter().map(|(address, _)| address).collect();
         let message = message(&tx, seq)?;
         tx.commit()?;
         Ok(Some(Attempt {
@@ -288,6 +299,7 @@ impl Store {
             sender,
             recipients,
             message,
+            tries,
         }))
     }
 
@@ -413,7 +425,6 @@ impl Store {
             "UPDATE submission SET phase='idle' WHERE seq=?",
             [attempt.seq],
         )?;
-        purge(&tx, attempt.seq)?;
         tx.commit()?;
         Ok(())
     }
@@ -456,7 +467,6 @@ impl Store {
                 return Err(Error::Conflict);
             }
         }
-        purge(&tx, seq)?;
         tx.commit()?;
         Ok(())
     }
@@ -632,9 +642,12 @@ mod tests {
             states(&store),
             expect(&[("a", Accepted), ("b", Accepted), ("c", Refused)])
         );
-        assert_eq!(chunks(&store), 0);
 
-        // A repeated Send of a finished message queues nothing.
+        // A repeated Send of a finished message queues nothing, before and after cleanup.
+        assert_eq!(chunks(&store), 1);
+        queue(&mut store, ACCOUNT, 1, &["c"]).unwrap();
+        assert!(store.clean(1).unwrap() && !store.clean(1).unwrap());
+        assert_eq!(chunks(&store), 0);
         queue(&mut store, ACCOUNT, 1, &["c", "a", "b"]).unwrap();
         assert_eq!(store.outbox(ACCOUNT).unwrap().len(), 1);
     }
@@ -645,6 +658,7 @@ mod tests {
         queue(&mut store, ACCOUNT, 2, &["d"]).unwrap();
         for n in 0..u64::from(MAX_ATTEMPTS) {
             let attempt = store.claim_submission(ACCOUNT, n * 10).unwrap().unwrap();
+            assert_eq!(u64::from(attempt.tries), n + 1);
             store
                 .end_attempt(&attempt, Ended::NotSent(&[]), n * 10 + 10)
                 .unwrap();
@@ -898,6 +912,7 @@ mod tests {
                         "{key:?} may hold the message {count} times, allowed {allowed}"
                     );
                 }
+                while purge(&store.db).unwrap() {}
                 let stale: i64 = store
                     .db
                     .query_row(
