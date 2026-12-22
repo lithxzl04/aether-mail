@@ -1,5 +1,26 @@
 # Handoff • 2026-12-22
 
+## Start here
+
+Stopped at the user's request after step 3 of 5 of the [connection design](design/connections.md#order-of-work). No work is half done and nothing is claimed.
+
+**Not pushed:** b84dd5f (IMAP over TLS with a login) and the commit with this note. origin/master is at 3c50f10. The user has not said yes to this push, so ask. A normal push is enough. The user reported a force push after step 2, but GitHub recorded none.
+
+**Question the user has not answered:** who does step 4, this agent or Codex? It changes `mailbox/jmap.rs`, which Codex built. Do not edit that file before the user decides.
+
+**Step 4, JMAP over TLS with discovery and login.** The rules are in the design under [JMAP discovery and login](design/connections.md#jmap-discovery-and-login). What helps:
+- `tls::trust` builds the configuration. reqwest 0.13.5 should take it through `tls_backend_preconfigured` with the feature `rustls-no-provider`. That was read in its source, not tried.
+- `tls::untrusted` finds the certificate error inside another error. It works for lettre and tokio-rustls. Test it with reqwest's errors.
+- `tls::tests` has the test certificate, `encrypt` for the server side and `trusting` for the client side.
+- The adapter now demands the same origin. The design allows the account's host and its subdomains, because Fastmail can answer with a regional host.
+- As in IMAP, the first request of a round on a kept connection gets 30 seconds.
+
+**Step 5** then builds the adapters from the stored accounts and extends `aetherd account add`. It moves imap-next, tracing and the JMAP libraries out of the dev-dependencies and removes `#[cfg(test)]` from the adapters.
+
+**After that,** and before real accounts: comparing UIDs without QRESYNC (a contract change), stepping over a message that the parser rejects, a rule for `profile.v6.db`, and the rest of backlog I.
+
+When checking with Nix, confirm that the log is new and that the built source equals the tree. In step 2 an old log looked like a pass, because zsh does not overwrite files with `>`.
+
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
 ## W9 implemented • 2026-12-22
@@ -86,7 +107,7 @@ Review follow-up for the general driver before backlog I. A persistent `NotSent(
 
 Sync and submission take turns behind one saved pause. A long sync can delay a send. After a lost receipt, only a matching final submission confirms acceptance. If a lock or crash cuts off the evidence check, the result stays unknown across restart. It never retries automatically. A failed move to Sent after acceptance still needs a user-visible repair path.
 
-The [IMAP adapter](#loopback-imap--2026-12-22) followed. Production HTTP, TLS, authentication and live tests remain open.
+The [IMAP adapter](#loopback-imap--2026-12-22) followed. IMAP has TLS and a login since T33. JMAP does not yet, and live tests remain open.
 
 ## Loopback IMAP • 2026-12-22
 
@@ -98,11 +119,11 @@ Open, each needing the user's decision:
 - how to compare UIDs on large servers without QRESYNC, which needs a contract change
 - who owns the OAuth registration (backlog H)
 
-The UI comparison (backlog G) depends on none of these. 3c50f10 and earlier are pushed.
+The UI comparison (backlog G) depends on none of these. What is pushed is listed at the [start](#start-here).
 
 ## Connections to real servers • 2026-12-22
 
-[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Steps 1 to 3 of its [order of work](design/connections.md#order-of-work) are done ([T31 to T33](logs/index.md)). Next is step 4, JMAP over TLS with discovery and login. It changes the JMAP adapter, which another agent built, so ask the user first.
+[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Steps 1 to 3 of its [order of work](design/connections.md#order-of-work) are done ([T31 to T33](logs/index.md)). Next is step 4, see the [start](#start-here).
 
 Good to know:
 - The migration leaves `profile.v6.db` beside the profile, with old passwords in it. [Going back](design/encrypted-storage.md#migration-from-v6) can send mail twice.
