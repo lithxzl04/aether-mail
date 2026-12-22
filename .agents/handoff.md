@@ -11,7 +11,7 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The UI comparison (backlog G).
+1. The UI comparison (backlog G), started on 2026-12-23. [G2](research/gui-frameworks.md) has what could be read. Next are measurements of the same small program in all three toolkits, outside the repository, then a proposal. No UI code or package in the repository before the user approves it.
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
 
 Do not lock the user's screen or suspend the laptop without asking.
@@ -83,7 +83,7 @@ Open:
 
 ## Build storage • 2026-12-22
 
-Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.
+Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. After a suspend on 2026-12-23 the disk came back as a new device, and the old mount only gave I/O errors. It has to be unmounted and mounted again, which needs the user's password. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.
 
 ## Adapter contract in the daemon • 2026-12-22
 
