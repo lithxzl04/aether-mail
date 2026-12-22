@@ -121,10 +121,14 @@ pub(super) fn selected(epoch: u32, next: u32, modseq: Option<u32>, report: &str)
 }
 
 pub(super) fn mail(uid: u32, flags: &str, subject: &str) -> String {
-    format!(
-        "* 1 FETCH (UID {uid} FLAGS ({flags}) \
-        ENVELOPE (NIL {subject} NIL NIL NIL NIL NIL NIL NIL NIL))\r\n"
-    )
+    let header = header(&format!("Subject: {subject}\r\n\r\n"));
+    format!("* 1 FETCH (UID {uid} FLAGS ({flags}) {header})\r\n")
+}
+
+/// A header as a server sends it, with its length.
+fn header(text: &str) -> String {
+    let length = text.len();
+    format!("BODY[HEADER.FIELDS (SUBJECT)]<0> {{{length}}}\r\n{text}")
 }
 
 /// An ID without the zeros that make it sort like its UID.
@@ -159,25 +163,28 @@ fn a_scan_resumes_after_its_last_uid_and_keeps_its_first_modseq() {
     let mut first = hello(true);
     first.push((SELECT, selected(42, 100, Some(9), "")));
     let page = [
-        mail(3, "\\Seen \\Recent $Work", "{5}\r\nhello"),
+        mail(3, "\\Seen \\Recent $Work", "hello\r\n  again"),
         // A change made meanwhile. It has no subject, and the first delta reports it.
         "* 1 FETCH (UID 3 FLAGS () MODSEQ (10))\r\n".into(),
-        mail(70, "$seen", "NIL"),
-        mail(80, "", "\"cut off\""),
+        mail(70, "$seen", ""),
+        mail(80, "", "cut off"),
     ];
-    first.push(("UID FETCH 1:99 (UID FLAGS ENVELOPE)", page.concat()));
+    first.push((
+        "UID FETCH 1:99 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        page.concat(),
+    ));
     let mut second = hello(true);
     second.push((SELECT, selected(42, 101, Some(12), "")));
     second.push((
-        "UID FETCH 71:100 (UID FLAGS ENVELOPE)",
-        mail(100, "", "\"new\"") + "TAG OK done\r\n",
+        "UID FETCH 71:100 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        mail(100, "", "new") + "TAG OK done\r\n",
     ));
     let (mut imap, server) = peer(vec![first, second]);
     run(async {
         let page = shown(imap.page("INBOX", Position::Start, 2).await).unwrap();
         assert_eq!(page.0, "part 42 9 71 0 0");
         // A keyword that looks like a system flag is not taken for one.
-        let first = r#"42/3 put hello {"$seen", "$work"}"#;
+        let first = r#"42/3 put hello  again {"$seen", "$work"}"#;
         assert_eq!(page.1, [first, "42/70 put  {}"]);
         // The third message was read but not returned, and then the connection ended.
         let from = Position::Resume("42 9 71 0 0");
@@ -201,8 +208,8 @@ fn a_split_report_keeps_the_old_cursor_until_its_last_page() {
     let mut whole = hello(true);
     whole.push((SINCE_9, selected(42, 21, Some(12), report)));
     whole.push((
-        "UID FETCH 10:20 (UID FLAGS ENVELOPE)",
-        mail(20, "", "\"new\"") + "TAG OK done\r\n",
+        "UID FETCH 10:20 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        mail(20, "", "new") + "TAG OK done\r\n",
     ));
     whole.push((
         "SELECT INBOX (QRESYNC (42 12))",
@@ -303,7 +310,7 @@ fn void_positions_expire_and_broken_answers_do_not_commit() {
     }
 }
 
-const TEXTS: &str = "UID FETCH 1:9 (UID FLAGS ENVELOPE)";
+const TEXTS: &str = "UID FETCH 1:9 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)";
 const FLAGS: &str = "UID FETCH 1:9 (UID FLAGS)";
 
 /// A folder without modseq, in epoch 42.
@@ -329,6 +336,14 @@ async fn stored(db: &Db, scope: Scope) -> Vec<String> {
         format!("{} {flags}", short(&id)).trim_end().to_owned()
     };
     all.unwrap().into_iter().map(line).collect()
+}
+
+/// The messages with a placeholder.
+async fn unread(db: &Db, scope: Scope) -> Vec<String> {
+    let found = db.ask(move |store| store.search(scope, "Aether")).await;
+    let mut found: Vec<_> = found.unwrap().iter().map(|id| short(id)).collect();
+    found.sort();
+    found
 }
 
 /// Stores messages without flags under a cursor whose last comparison was long ago.
@@ -363,10 +378,7 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
         folder(10, 3),
         (
             TEXTS,
-            mail(4, "\\Seen", "\"a\"")
-                + &mail(7, "", "\"b\"")
-                + &mail(8, "", "\"c\"")
-                + "TAG OK done\r\n",
+            mail(4, "\\Seen", "a") + &mail(7, "", "b") + &mail(8, "", "c") + "TAG OK done\r\n",
         ),
         // What changed during the scan only shows in a comparison.
         folder(10, 3),
@@ -379,8 +391,8 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
         // One is new, and the number fits.
         folder(12, 3),
         (
-            "UID FETCH 10:11 (UID FLAGS ENVELOPE)",
-            mail(11, "", "\"d\"") + "TAG OK done\r\n",
+            "UID FETCH 10:11 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            mail(11, "", "d") + "TAG OK done\r\n",
         ),
         // Aether changes a flag itself.
         (
@@ -451,10 +463,7 @@ fn with_condstore_only_changed_flags_are_asked_for() {
         counted(10, 9, 3),
         (
             TEXTS,
-            mail(4, "\\Seen", "\"a\"")
-                + &mail(7, "", "\"b\"")
-                + &mail(8, "", "\"c\"")
-                + "TAG OK done\r\n",
+            mail(4, "\\Seen", "a") + &mail(7, "", "b") + &mail(8, "", "c") + "TAG OK done\r\n",
         ),
         // The modseq and the number are those of the scan's start, so there is nothing to list.
         counted(10, 9, 3),
@@ -681,6 +690,164 @@ fn too_many_differences_expire_the_cursor() {
 }
 
 #[test]
+fn a_rejected_answer_keeps_what_can_be_read() {
+    let text = |subject: &str| header(&format!("Subject: {subject}\r\n\r\n"));
+    let line = |items: String| format!("* 1 FETCH ({items})\r\n");
+    let answer = [
+        // As Zoho sends a tag named (!).
+        line(format!("FLAGS (\\Recent \\Seen (!)) UID 1 {}", text("tag"))),
+        line(format!(
+            "{} UID 2 MODSEQ (7) FLAGS (A]b  caf\u{e9} \\* )",
+            text("odd) UID 9 (")
+        )),
+        line(format!("UID 3 FLAGS () {}", text("a\0b"))),
+        line(format!("UID 4 FLAGS (\\Seen) X-NEW 1 {}", text("c"))),
+        // The list never ends.
+        line(format!("UID 5 FLAGS (\\Seen :( ) {}", text("d"))),
+        // Over the limit.
+        line(format!(
+            "UID 6 FLAGS (\\Seen) {}",
+            text(&"x".repeat(1 << 20))
+        )),
+        // Changes made just now to a message that was already returned.
+        line("UID 1 FLAGS (a]b)".into()),
+        line("UID 1 FLAGS () X-NEW 1".into()),
+        // Broke ENVELOPE at iCloud and Proton, but does no harm in a header with a length.
+        mail(7, "", "\"caf\u{e9}\" <a\"b> \\"),
+        "TAG OK done\r\n".into(),
+    ];
+    let mut script = hello(true);
+    script.push((
+        SELECT,
+        selected(42, 10, Some(9), "* FLAGS (\\Seen A]b (!))\r\n"),
+    ));
+    script.push((TEXTS, answer.concat()));
+    let (mut imap, server) = peer(vec![script]);
+    let page = shown(run(imap.page("INBOX", Position::Start, 20))).unwrap();
+    assert_eq!(
+        page.1,
+        [
+            r#"42/1 put tag {"$seen", "(!)"}"#,
+            r#"42/2 put odd) UID 9 ( {"\\*", "a]b", "café"}"#,
+            "42/3 put a\u{fffd}b {}",
+            "42/4 put (Aether could not read this message) {}",
+            "42/5 put (Aether could not read this message) {}",
+            r#"42/6 put (Aether could not read this message) {"$seen"}"#,
+            r#"42/7 put "café" <a"b> \ {}"#,
+        ]
+    );
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_answer_without_a_certain_uid_deletes_nothing() {
+    let bench = Bench::new();
+    for (account, line) in (1..).zip([
+        // Keywords with a bracket. The UID is 7 and not 9.
+        "* 1 FETCH (FLAGS (a) UID 9) UID 7)\r\n",
+        "* 1 FETCH (FLAGS (a]b) UID 9 FLAGS (c) UID 7)\r\n",
+        "* 1 FETCH (FLAGS (a]b) UID 7 FLAGS (c))\r\n",
+        "* 1 FETCH (X-NEW 1 UID 7 FLAGS ())\r\n",
+        "* 1 FETCH (UID 0 FLAGS ())\r\n",
+        // Without a length, the subject itself could go on like this.
+        "* 1 FETCH (UID 7 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] \"a\r\n* 1 EXPUNGE\r\n* OK \")\r\n",
+        "* 1 FETCH (UID 7 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] \"a] {0}\r\n\")\r\n",
+        "* VANISHED x\r\n",
+    ]) {
+        let mut script = hello(false);
+        script.push(folder(10, 2));
+        script.push((FLAGS, line.to_owned() + &list(&[(9, "")])));
+        let (mut imap, server) = peer(vec![script]);
+        let db = bench.db(account);
+        run(async {
+            let scope = store(&db, &[7, 9]).await;
+            let result = pull(&db, &mut imap, "INBOX", scope).await;
+            assert_eq!(result, Err(Stop::Server(Failure::Protocol)), "{line}");
+            assert_eq!(stored(&db, scope).await, ["42/7", "42/9"], "{line}");
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_list_with_odd_flags_is_compared_and_flags_that_cannot_be_read_stay() {
+    let mut script = hello(false);
+    script.extend([
+        folder(10, 3),
+        (FLAGS, list(&[(4, "\\Flagged"), (7, ""), (8, "")])),
+        folder(10, 3),
+        (
+            FLAGS,
+            "* 1 FETCH (UID 4 FLAGS (:( :( ))\r\n* 2 FETCH (FLAGS (\\Seen (!)) UID 7)\r\n"
+                .to_owned()
+                + &list(&[(8, "")]),
+        ),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    imap.compare_every = Duration::ZERO;
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let scope = store(&db, &[4, 7, 8]).await;
+        for expected in [
+            ["42/4 $flagged", "42/7", "42/8"],
+            ["42/4 $flagged", "42/7 $seen (!)", "42/8"],
+        ] {
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            assert_eq!(stored(&db, scope).await, expected);
+        }
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_changed_flag_on_a_placeholder_costs_no_scan() {
+    let mut script = hello_unconfirmed();
+    script.extend([
+        counted(10, 9, 3),
+        (FLAGS, list(&[(4, ""), (6, "\\Seen"), (8, "")])),
+        (
+            "UID FETCH 6 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "TAG OK done\r\n".into(),
+        ),
+        counted(10, 12, 3),
+        (
+            "UID FETCH 1:9 (UID FLAGS) (CHANGEDSINCE 9)",
+            list(&[(6, "\\Flagged")]),
+        ),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let cursor = format!("42 9 10 2 {}", since_1970().as_secs());
+        let scope = store_at(&db, &[4, 8], cursor).await;
+        let own = Operation {
+            id: [1; 16],
+            payload: b"+$flagged 42/0000000008".to_vec(),
+        };
+        let queue = move |store: &mut Store| store.enqueue(&store.checkpoint(scope)?, &own);
+        db.ask(queue).await.unwrap();
+        for flag in ["$seen", "$flagged"] {
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            let now = stored(&db, scope).await;
+            assert_eq!(now, ["42/4", &format!("42/6 {flag}"), "42/8"]);
+            assert_eq!(unread(&db, scope).await, ["42/6"]);
+        }
+        // A scan would have handed the queued change to the user.
+        let left = db.ask(move |store| store.outstanding(scope)).await.unwrap();
+        assert_eq!(left.unwrap().1, OperationState::Pending);
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_flag_that_changed_back_after_a_lost_comparison_is_noticed() {
     let mut lost = hello(false);
     let half = listed(&[(1, "\\Seen"), (2, ""), (3, ""), (4, ""), (5, "")]);
@@ -745,17 +912,21 @@ fn a_change_reported_out_of_turn_deletes_nothing_and_is_compared_again() {
 }
 
 #[test]
-fn a_message_that_is_not_stored_is_fetched_and_one_without_text_is_not_asked_for_again() {
+fn a_message_that_is_not_stored_is_fetched_and_one_that_is_not_sent_gets_a_placeholder() {
     let mut script = hello(false);
-    let all = [1, 2, 3, 4, 5, 6, 8, 9].map(|uid| (uid, ""));
+    let mut all = [1, 2, 3, 4, 5, 6, 8, 9].map(|uid| (uid, ""));
+    all[0].1 = "\\Flagged";
     script.extend([
         folder(10, 8),
         (FLAGS, list(&all)),
         // At most three changes in a page.
-        ("UID FETCH 1:3 (UID FLAGS ENVELOPE)", list(&[(1, "")])),
         (
-            "UID FETCH 5:6,9 (UID FLAGS ENVELOPE)",
-            mail(6, "\\Seen", "\"new\"") + &mail(9, "", "\"new\"") + "TAG OK done\r\n",
+            "UID FETCH 1:3 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            list(&[(1, "")]),
+        ),
+        (
+            "UID FETCH 5:6,9 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            mail(6, "\\Seen", "new") + &mail(9, "", "new") + "TAG OK done\r\n",
         ),
         folder(10, 8),
         (END, String::new()),
@@ -768,8 +939,11 @@ fn a_message_that_is_not_stored_is_fetched_and_one_without_text_is_not_asked_for
         for _ in 0..2 {
             pull(&db, &mut imap, "INBOX", scope).await.unwrap();
             let now = stored(&db, scope).await;
-            assert_eq!(now, ["42/4", "42/6 $seen", "42/8", "42/9"]);
+            let first = ["42/1 $flagged", "42/2", "42/3", "42/4", "42/5"];
+            assert_eq!(now[..5], first);
+            assert_eq!(now[5..], ["42/6 $seen", "42/8", "42/9"]);
         }
+        assert_eq!(unread(&db, scope).await, ["42/1", "42/2", "42/3", "42/5"]);
     });
     drop(imap);
     server.join().unwrap();
@@ -783,7 +957,7 @@ fn an_empty_folder_and_one_with_old_ids_end_up_current() {
     let mut script = hello(false);
     script.extend([
         folder(10, 1),
-        (TEXTS, mail(4, "", "\"a\"") + "TAG OK done\r\n"),
+        (TEXTS, mail(4, "", "a") + "TAG OK done\r\n"),
         folder(10, 1),
         (FLAGS, list(&[(4, "")])),
         (END, String::new()),
@@ -829,6 +1003,26 @@ fn only_an_answer_that_shows_the_flag_confirms_a_write() {
             open(),
             Some((ADD, format!("{seen}TAG OK done\r\n"))),
             Written::Done,
+        ),
+        // The library rejects this one.
+        (
+            "$seen",
+            open(),
+            Some((
+                ADD,
+                "* 1 FETCH (FLAGS (\\Seen (!)) UID 7)\r\nTAG OK done\r\n".into(),
+            )),
+            Written::Done,
+        ),
+        // Its list of flags may go on after the first bracket.
+        (
+            "$seen",
+            open(),
+            Some((
+                ADD,
+                "* 1 FETCH (UID 7 FLAGS (\\Seen a) b))\r\nTAG OK done\r\n".into(),
+            )),
+            Written::Unknown,
         ),
         // Also the answer for a message that is gone.
         (
@@ -1105,6 +1299,18 @@ fn modseq(server: &Server, uid: u32) -> u64 {
     last.map_or(server.oldest, |(at, ..)| *at) + 1
 }
 
+/// One FETCH answer, with its parts in any order. The library rejects every other one, because
+/// of a space.
+fn fetched(random: &mut Random, uid: u32, seen: bool, subject: Option<String>) -> String {
+    let seen = if seen { "\\Seen" } else { "" };
+    let space = if random.below(2) == 0 { " " } else { "" };
+    let mut parts = vec![format!("UID {uid}"), format!("FLAGS ({seen}{space})")];
+    parts.extend(subject.map(|subject| header(&format!("Subject: {subject}\r\n\r\n"))));
+    let first = random.below(parts.len() as u64) as usize;
+    parts.rotate_left(first);
+    format!("* 1 FETCH ({})\r\n", parts.join(" "))
+}
+
 /// Serves the shared mailbox as IMAP text. `None` ends the connection.
 fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()> {
     let qresync = offer == Offer::Qresync;
@@ -1163,12 +1369,10 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()>
                     uids.dedup();
                     server.seen[2] += u32::from(uids.len() > PAGE);
                     for uid in uids {
-                        answer += &match server.mail.get(&uid) {
+                        let seen = server.mail.get(&uid).map(|mail| mail.seen);
+                        answer += &match seen {
                             None => format!("* VANISHED (EARLIER) {uid}\r\n"),
-                            Some(mail) => {
-                                let seen = if mail.seen { "\\Seen" } else { "" };
-                                format!("* 1 FETCH (UID {uid} FLAGS ({seen}))\r\n")
-                            }
+                            Some(seen) => fetched(&mut server.random, uid, seen, None),
                         };
                     }
                 } else if since.is_some() {
@@ -1202,25 +1406,21 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()>
                     }
                     if server.state > before {
                         let &(_, uid, new) = server.log.last().unwrap();
-                        answer += &match server.mail.get(&uid) {
+                        let seen = server.mail.get(&uid).map(|mail| mail.seen);
+                        answer += &match seen {
                             _ if new => "* 9 EXISTS\r\n".into(),
                             None if vanished => format!("* VANISHED {uid}\r\n"),
                             None => "* 1 EXPUNGE\r\n".into(),
-                            Some(mail) => {
-                                let seen = if mail.seen { "\\Seen" } else { "" };
-                                format!("* 1 FETCH (UID {uid} FLAGS ({seen}))\r\n")
-                            }
+                            Some(seen) => fetched(&mut server.random, uid, seen, None),
                         };
                     }
                     if let Some(message) = server.mail.get(&uid)
                         && modseq(&server, uid) > since
                     {
-                        let seen = if message.seen { "\\Seen" } else { "" };
-                        if command.contains("ENVELOPE") {
-                            answer += &mail(uid, seen, &format!("\"all k{}\"", message.key));
-                        } else {
-                            answer += &format!("* 1 FETCH (UID {uid} FLAGS ({seen}))\r\n");
-                        }
+                        let text = command.contains("SUBJECT");
+                        let subject = text.then(|| format!("all k{}", message.key));
+                        let seen = message.seen;
+                        answer += &fetched(&mut server.random, uid, seen, subject);
                     }
                 }
             }

@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md) and [ADR-0012](../decisions/ADR-0012-comparison.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md) , [ADR-0012](../decisions/ADR-0012-comparison.md) and [ADR-0013](../decisions/ADR-0013-rejected-answers.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -50,6 +50,7 @@ Rules, each with the reason it exists:
 9. **IDs carry the protocol epoch,** such as `UIDVALIDITY/UID`. An old intent can then never hit a new message.
 10. **Full UID comparison** is needed for IMAP servers without QRESYNC, because they do not report deletions. An `EXPUNGE` that cannot be mapped to a UID voids the scan (D11).
 11. **A comparison always ends.** The ID after which it continues has to grow, or the daemon stops with a protocol error. It deletes nothing before the server's list is complete, and starts over if it is interrupted.
+12. **No message is left out.** One that the server names but the adapter cannot read is stored with a placeholder as its text ([why](rejected-answers.md)).
 
 ## Writes
 
@@ -130,6 +131,8 @@ Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count comp
 - **With CONDSTORE alone,** `CHANGEDSINCE` reports changed flags. A comparison covers missing or decreasing modification sequence numbers, a report over 10,000 changes and the daily check ([D36](../research/protocol-trials.md#d36--dovecot-without-qresync)).
 - **With neither extension,** the folder is also compared after Aether changed a flag and every 10 minutes.
 
+The text is asked for as the subject header and not as ENVELOPE. The adapter [steps over](rejected-answers.md) a FETCH answer that the library rejects if its UID is certain, and over an odd `* FLAGS`. Any other rejected answer stops the folder.
+
 Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter uses the sequence position only to adjust the expected count. The next report or comparison identifies the deletion. The scan is still published, and the deletion follows.
 
 A write counts as done only if the answer shows the flag on that UID, because OK alone also comes for a message that is gone. A NO without a specific code stays unknown. A UID from another epoch is never sent.
@@ -140,7 +143,8 @@ Known limits, to settle before live accounts:
 
 - Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
 - The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
-- One response that the library cannot parse stops its folder until the message is gone.
+- A placeholder stays until the folder is scanned again.
+- A rejected answer still stops its folder if it is not a FETCH or if its UID is not certain.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.
 
 ## Order of work

@@ -41,3 +41,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 ## CONDSTORE and Dovecot • 2026-12-22
 
 [ADR-0012](decisions/ADR-0012-comparison.md) is complete ([T38](logs/index.md)). Without confirmed QRESYNC the adapter now uses CONDSTORE where available, checks for deletions by count and compares once a day. Without either extension, the comparison interval stays at ten minutes. [Dovecot with QRESYNC off](research/protocol-trials.md#d36--dovecot-without-qresync) passed in both modes. No hosted account was used. Next is keeping a malformed message from stopping its folder.
+
+## Rejected IMAP answers • 2026-12-23
+
+[ADR-0013](decisions/ADR-0013-rejected-answers.md) is complete ([T39](logs/index.md)). The IMAP adapter asks for the subject header instead of ENVELOPE. A message that the parser rejects no longer stops its folder and is stored with a placeholder if its subject cannot be read. [Local Dovecot](research/protocol-trials.md#d38--the-subject-header-against-dovecot) passed with neither extension, with CONDSTORE and with QRESYNC. No hosted account was used. Next is what is left before a real account.

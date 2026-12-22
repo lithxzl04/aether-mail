@@ -23,3 +23,5 @@
 [ADR-0011](ADR-0011-connections.md) approves TLS, login and pause rules for real servers and their libraries, and adds schema v7 with the first migration.
 
 [ADR-0012](ADR-0012-comparison.md) adds a comparison with the stored messages to the adapter contract, for servers without confirmed QRESYNC, and sets its intervals.
+
+[ADR-0013](ADR-0013-rejected-answers.md) asks IMAP servers for the subject header instead of ENVELOPE, and stores a placeholder for a message that cannot be read.

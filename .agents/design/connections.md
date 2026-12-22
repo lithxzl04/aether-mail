@@ -167,7 +167,5 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-- **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it ([proposed](rejected-answers.md)).
-- **A changed flag on a message that is not stored costs a full scan.** With CONDSTORE the server can name a message that was counted but never came with a text. The store has no row for the flag, so the daemon scans the folder again and hands its queued changes to the user, each time that flag changes. Reproduced with a scripted server on 2026-12-23. It is rare now, but stepping over rejected messages would make it common. A stored placeholder for such a message solves both.
 - **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

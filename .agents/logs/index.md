@@ -195,3 +195,22 @@ T38 • 2026-12-22 • [CONDSTORE and comparisons](../design/uid-comparison.md#c
 Two early injection attempts were ineffective. One still requested another page and one source replacement missed after an earlier edit. The final run checked that each fault was present and reproduced the old end-of-report behavior.
 
 **Dovecot.** [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) passed with QRESYNC off and CONDSTORE on and off. Hosted providers, large mailboxes and memory use remain untested.
+
+T39 • 2026-12-23 • [Answers the IMAP parser rejects](../design/rejected-answers.md), all steps of ADR-0013 at base 2112bab.
+
+- `nix flake check --cores 2 --no-write-lock-file -L` passed. The configured builder ran 120 tests (8 core, 25 storage, 87 daemon, one storage measurement ignored) and built `niazjyn7d439pl0wph8f49702azk94ah-aetherd`. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 120 tests passed. The tests were built once and then ran as separate programs in groups. One case was added to a test after that. That test was run again by itself, and the flake check covers the final sources.
+- `cargo audit` found no vulnerabilities in 172 packages, only the known chrono warning. No change to dependencies, schema or public interfaces.
+
+**Found by reading the diff:** a stray bracket could end the list of flags too early, and a removed flag would then have counted as confirmed. Flags now count only if a known item or the end follows. This is stricter than the approved proposal.
+
+**Deliberate faults** in a scratch copy each failed a test, 15 in all:
+
+- Reading: a UID that is not certain, an item that comes twice, a header without its length, flags followed by something unknown, brackets that are not counted, a NUL byte in the subject, keeping `\Recent`.
+- Using: no stepping over at all, stopping at an odd `* FLAGS`, leaving out a message that cannot be read, a placeholder for an old message, an unreadable entry in a list that does not count, unreadable flags that clear the stored ones, no placeholder for a message that is not sent, and losing the flags of one.
+
+Two were not noticed at first. The case for a header without its length ended in the same error either way. The case for an item that comes twice was covered by the new rule for flags. Both have better cases now.
+
+**Dovecot.** [D38](../research/protocol-trials.md#d38--the-subject-header-against-dovecot) passed with neither extension, with CONDSTORE and with QRESYNC. Dovecot sends nothing that the library rejects, so stepping over was tested only with scripts.
+
+Not tested: a hosted provider, a large mailbox and memory use.

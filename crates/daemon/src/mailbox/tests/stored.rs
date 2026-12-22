@@ -50,12 +50,15 @@ fn one_session_holds_every_kind_of_account() {
     let mut script = hello(false);
     let list = "* LIST () \"/\" INBOX\r\nTAG OK done\r\n";
     let folder = || (SELECT, selected(42, 3, None, "* 1 EXISTS\r\n"));
-    let one = message(2, "", "\"over imap\"") + "TAG OK done\r\n";
+    let one = message(2, "", "over imap") + "TAG OK done\r\n";
     let flags = "* 1 FETCH (UID 2 FLAGS ())\r\nTAG OK done\r\n";
     script.extend([
         ("LIST \"\" *", list.into()),
         folder(),
-        ("UID FETCH 1:2 (UID FLAGS ENVELOPE)", one),
+        (
+            "UID FETCH 1:2 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            one,
+        ),
         folder(),
         ("UID FETCH 1:2 (UID FLAGS)", flags.into()),
         (END, String::new()),

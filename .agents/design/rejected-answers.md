@@ -1,14 +1,14 @@
-# Answers the IMAP parser rejects • proposal • 2026-12-23
+# Answers the IMAP parser rejects • approved • 2026-12-23
 
-Not approved. Evidence is in [D37](../research/protocol-trials.md#d37--answers-the-parser-rejects). It changes only the [IMAP adapter](../../crates/daemon/src/mailbox/imap.rs) and adds one rule to the [adapter contract](provider-interface.md). No schema change and no new dependency.
+Approved in [ADR-0013](../decisions/ADR-0013-rejected-answers.md) and done ([T39](../logs/index.md)). Evidence is in [D37](../research/protocol-trials.md#d37--answers-the-parser-rejects) and [D38](../research/protocol-trials.md#d38--the-subject-header-against-dovecot). It changes only the [IMAP adapter](../../crates/daemon/src/mailbox/imap.rs) and adds one rule to the [adapter contract](provider-interface.md). No schema change and no new dependency.
 
 ## Problem
 
-One answer that the parser rejects stops its folder. Every poll reads the same answer again and fails again, so the folder stays stuck until the message is gone. Real servers send such answers, iCloud, Proton Mail Bridge and Zoho among them.
+This describes the adapter before the change. One answer that the parser rejects stops its folder. Every poll reads the same answer again and fails again, so the folder stays stuck until the message is gone. Real servers send such answers, iCloud, Proton Mail Bridge and Zoho among them.
 
 After a rejected answer the library continues correctly with the next one, and it hands over the rejected bytes. So Aether can step over one. It must not do that silently, or a message is missing and nobody knows.
 
-## Proposal
+## Design
 
 ### 1. Ask for the header, not for ENVELOPE
 
@@ -36,9 +36,11 @@ A wrong UID is worse than none. In a comparison, the real message would count as
 
 If it does not count, or if a header comes without its length, the folder stops with `protocol`, as today, and nothing is deleted.
 
+Flags count only if the list is followed by a known item or by the end. A stray bracket, as in `FLAGS (a) \Seen)`, can end the list too early. Aether would then take the removal of `\Seen` for confirmed. An unknown item right after the flags makes them unreadable too.
+
 |Rejected answer in|Result|
 |---|---|
-|new messages|stored with a placeholder as its subject|
+|new messages|stored with its subject if that can be read, otherwise with a placeholder|
 |a list or a report of flags|used like any other. Flags that cannot be read stay as they are stored|
 |the answer to Aether's own change|used to confirm it|
 
@@ -49,12 +51,14 @@ An odd flag is stored as the server writes it. Aether cannot set or clear it, be
 ### 3. No message is left out
 
 - **The placeholder** is the text `(Aether could not read this message)`, stored as the subject. It keeps the message's flags, and changes to them work as for any other message.
-- **A comparison that finds a message which the server then does not send** also stores a placeholder. Today it is only counted. A later change of its flags then causes a full scan, which hands queued changes to the user ([open point](connections.md#still-open-before-a-real-account)).
+- **A comparison that finds a message which the server then does not send** also stores a placeholder. Before, it was only counted. A later change of its flags then caused a full scan, which hands queued changes to the user.
 
 New rule for the contract: a message that the server names but the adapter cannot read is stored with a placeholder, never left out.
 
 ## Limits
 
+- A message that an older version only counted has no placeholder yet. Its next flag change still causes one full scan.
+- A new message whose flags cannot be read shows as unread until a later report or comparison names readable flags.
 - A placeholder stays until the folder is scanned again. Once Aether reads whole messages, opening it can replace it.
 - With QRESYNC, a message that the server never sends at all is not noticed, because nothing counts the messages there.
 - A folder name that the parser rejects still stops the account. No report shows a server that does this.
@@ -70,14 +74,10 @@ New rule for the contract: a message that the server names but the adapter canno
 
 ## Order of work
 
+All steps are done.
+
 1. Ask for the header instead of ENVELOPE.
 2. Step over rejected answers, with placeholders. The random test server then also sends answers that the parser rejects.
 3. A run against Dovecot, and the reported answers from Zoho, iCloud and Proton as scripted cases.
 
-Tests have to show: one rejected answer stops nothing and its message is visible, a misleading answer never moves or deletes another message, a changed flag on a placeholder causes no scan, and an answer without a readable UID deletes nothing.
-
-## Decisions for the user
-
-1. Ask for the subject header instead of ENVELOPE.
-2. Store a placeholder as a normal message with a fixed text.
-3. Stop the folder, as today, where the UID is not certain.
+The tests show: one rejected answer stops nothing and its message is visible, a misleading answer never moves or deletes another message, a changed flag on a placeholder causes no scan, and an answer without a readable UID deletes nothing.

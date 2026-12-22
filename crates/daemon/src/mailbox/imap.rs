@@ -12,16 +12,17 @@ use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Protocol};
 use aether_storage::Server;
 use imap_next::{
     Interrupt, Io, State,
-    client::{Client, Event, Options},
+    client::{Client, Error, Event, Options},
     imap_types::{
         auth::{AuthMechanism, AuthenticateData},
         command::{Command, CommandBody, FetchModifier, SelectParameter},
-        core::{Atom, Vec1},
+        core::{AString, Atom, Vec1},
         extensions::enable::CapabilityEnable,
-        fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
+        fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
         flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreResponse, StoreType},
         mailbox::Mailbox as Name,
         response::{Capability, Code, Data, GreetingKind, Status, StatusBody, StatusKind},
+        secret::Secret,
         sequence::{SeqOrUid, Sequence, SequenceSet},
     },
 };
@@ -53,7 +54,10 @@ const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// The same where the server says so itself, in case it leaves something out.
 const COMPARE_ANYWAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longer subjects are cut, so that a full page stays under the page cap.
-const SUBJECT: usize = 4096;
+const SUBJECT: u32 = 4096;
+/// The subject of a message whose own one cannot be read, so that it does not go missing.
+// shortcut: it stays until the folder is scanned again. Replace it when whole messages are read.
+const UNREADABLE: &str = "(Aether could not read this message)";
 /// IMAP system flags and the names JMAP gives them.
 const SYSTEM: [(&str, Flag<'static>); 4] = [
     ("$answered", Flag::Answered),
@@ -109,8 +113,8 @@ struct Ahead {
     /// The rest of a server report, or the deletions that a comparison found. It has no
     /// checkpoint inside, so `at` stays until it ends.
     report: IntoIter<(u32, Item)>,
-    /// Messages that a comparison found and that are not stored.
-    missing: Vec<u32>,
+    /// Messages that a comparison found and that are not stored, with their flags.
+    missing: BTreeMap<u32, BTreeSet<String>>,
     /// Where `at` moves once both are returned.
     settled: Option<Spot>,
     /// UIDs from here on arrived after the folder was selected.
@@ -147,8 +151,9 @@ struct Listing {
     /// The tag of the running FETCH, until it has ended.
     tag: Option<String>,
     began: u64,
-    /// The first message that was not compared yet, and the last UID that came in order.
-    held: Option<(u32, BTreeSet<String>)>,
+    /// The first message that was not compared yet, and the last UID that came in order. Flags
+    /// that cannot be read are left out.
+    held: Option<(u32, Option<BTreeSet<String>>)>,
     last: u32,
     /// How many messages the server named, and how many are stored.
     named: u32,
@@ -156,7 +161,7 @@ struct Listing {
     /// Stored but not named, so far.
     gone: BTreeSet<u32>,
     /// Named but not stored.
-    missing: Vec<u32>,
+    missing: BTreeMap<u32, BTreeSet<String>>,
     /// A flag changed while the list was read, so the next poll has to compare again.
     stale: bool,
 }
@@ -176,9 +181,33 @@ struct Connection {
 }
 
 enum Reply {
+    /// A FETCH answer.
+    Message(Message),
     Data(Data<'static>),
     Code(Code<'static>),
     End(StatusBody<'static>),
+}
+
+/// Why there is no event.
+enum Broken {
+    Failed(Failure),
+    /// The library could not read this answer. It goes on with the next one.
+    Rejected(Secret<Box<[u8]>>),
+}
+
+impl From<Failure> for Broken {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl From<Broken> for Failure {
+    fn from(broken: Broken) -> Self {
+        match broken {
+            Broken::Failed(failure) => failure,
+            Broken::Rejected(_) => Protocol,
+        }
+    }
 }
 
 impl Spot {
@@ -211,14 +240,17 @@ fn id(epoch: u32, uid: u32) -> String {
     format!("{epoch}/{uid:010}")
 }
 
-fn names<'a>(flags: impl IntoIterator<Item = &'a Flag<'a>>) -> BTreeSet<String> {
-    let name = |flag: &Flag<'_>| {
-        if let Some((name, _)) = SYSTEM.iter().find(|(_, system)| system == flag) {
-            return Some((*name).to_owned());
+/// Flags as Aether stores them.
+fn names(flags: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    let system = |name: &str| SYSTEM.iter().any(|(system, _)| *system == name);
+    let name = |flag: String| {
+        let name = flag.to_ascii_lowercase();
+        match name.strip_prefix('\\').map(|name| format!("${name}")) {
+            Some(name) if name == "$recent" => None,
+            Some(name) if system(&name) => Some(name),
+            // A keyword must not pass for a system flag.
+            _ => (!system(&name)).then_some(name),
         }
-        let name = flag.to_string().to_ascii_lowercase();
-        // A keyword must not pass for a system flag.
-        (!SYSTEM.iter().any(|(system, _)| *system == name)).then_some(name)
     };
     flags.into_iter().filter_map(name).collect()
 }
@@ -236,28 +268,26 @@ struct Message {
     uid: Option<u32>,
     flags: Option<BTreeSet<String>>,
     subject: Option<String>,
+    /// The answer could only be read in part.
+    cut: bool,
 }
 
 impl Message {
     fn new(items: Vec1<MessageDataItem<'static>>) -> Self {
-        let (mut uid, mut flags, mut subject) = (None, None, None);
+        let (mut uid, mut flags, mut text) = (None, None, None);
         for item in items {
             match item {
                 MessageDataItem::Uid(n) => uid = Some(n.get()),
                 MessageDataItem::Flags(list) => {
                     flags = Some(names(list.iter().filter_map(|flag| match flag {
-                        FlagFetch::Flag(flag) => Some(flag),
+                        FlagFetch::Flag(flag) => Some(flag.to_string()),
                         // Only says which session saw the message first.
                         FlagFetch::Recent => None,
                     })));
                 }
-                // shortcut: encoded words stay encoded. Decode them with the MIME parser that
-                // is chosen for message bodies.
-                MessageDataItem::Envelope(envelope) => {
-                    let text = envelope.subject.into_option().unwrap_or_default();
-                    let mut text = String::from_utf8_lossy(&text).into_owned();
-                    text.truncate(text.floor_char_boundary(SUBJECT));
-                    subject = Some(text);
+                // Only the subject is ever asked for.
+                MessageDataItem::BodyExt { data, .. } => {
+                    text = Some(subject(&data.into_option().unwrap_or_default()));
                 }
                 _ => {}
             }
@@ -265,9 +295,134 @@ impl Message {
         Self {
             uid,
             flags,
-            subject,
+            subject: text,
+            cut: false,
         }
     }
+
+    /// Reads what it can of a FETCH answer that the library rejected: its items up to the first
+    /// one that is unknown or broken. With a wrong UID another message would count as deleted,
+    /// so it has to stand before the flags, where no stray bracket can mislead, or the answer
+    /// has to be understood to its end.
+    fn salvage(answer: &[u8]) -> Option<Self> {
+        let (_, rest) = number(after(answer, "* ")?)?;
+        let mut rest = after(rest, " FETCH (")?;
+        let mut this = Self {
+            uid: None,
+            flags: None,
+            subject: None,
+            cut: true,
+        };
+        let mut sure = false;
+        while this.cut {
+            // Nothing comes twice, unless a list ended in the wrong place.
+            let read = if this.uid.is_none()
+                && let Some(text) = after(rest, "UID ")
+            {
+                number(text).filter(|(uid, _)| *uid > 0).map(|(uid, text)| {
+                    this.uid = Some(uid);
+                    sure = this.flags.is_none();
+                    text
+                })
+            } else if this.flags.is_none()
+                && let Some(text) = after(rest, "FLAGS (")
+            {
+                // A stray bracket can end the list too early. A write that removes a flag would
+                // then look confirmed, so only a known item may follow.
+                let ends = |rest: &[u8]| {
+                    let next = [" UID ", " MODSEQ (", " BODY["];
+                    let uid = usize::from(this.uid.is_some());
+                    rest == b")\r\n" || next[uid..].iter().any(|item| after(rest, item).is_some())
+                };
+                list(text)
+                    .filter(|(_, rest)| ends(rest))
+                    .map(|(flags, text)| {
+                        let flags =
+                            String::from_utf8_lossy(flags).replace(char::is_control, "\u{fffd}");
+                        this.flags = Some(names(flags.split_whitespace().map(str::to_owned)));
+                        text
+                    })
+            } else if let Some(text) = after(rest, "MODSEQ (") {
+                list(text).map(|(_, text)| text)
+            } else if let Some(text) = after(rest, "BODY[") {
+                let (length, text) = length(text)?;
+                text.split_at_checked(length).map(|(header, text)| {
+                    this.subject = Some(subject(header));
+                    text
+                })
+            } else {
+                None
+            };
+            match read {
+                Some(b")\r\n") => this.cut = false,
+                Some(text) => match after(text, " ") {
+                    Some(text) => rest = text,
+                    None => break,
+                },
+                None => break,
+            }
+        }
+        (this.uid.is_some() && (sure || !this.cut)).then_some(this)
+    }
+}
+
+/// What follows `word`.
+fn after<'a>(text: &'a [u8], word: &str) -> Option<&'a [u8]> {
+    let (head, rest) = text.split_at_checked(word.len())?;
+    head.eq_ignore_ascii_case(word.as_bytes()).then_some(rest)
+}
+
+fn number(text: &[u8]) -> Option<(u32, &[u8])> {
+    let end = text.iter().position(|c| !c.is_ascii_digit())?;
+    let (digits, rest) = text.split_at(end);
+    Some((str::from_utf8(digits).ok()?.parse().ok()?, rest))
+}
+
+/// A list up to the bracket that closes it.
+fn list(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut open = 1;
+    let end = text.iter().position(|c| {
+        match c {
+            b'(' => open += 1,
+            b')' => open -= 1,
+            _ => {}
+        }
+        open == 0 || matches!(c, b'\r' | b'\n')
+    })?;
+    (open == 0).then(|| (&text[..end], &text[end + 1..]))
+}
+
+/// The length of a header, and the header with all that follows. In quotes, a broken subject
+/// could go on with a line that looks like an answer, so nothing after it could be trusted.
+fn length(text: &[u8]) -> Option<(usize, &[u8])> {
+    let end = text.iter().position(|c| *c == b']')?;
+    let mut rest = &text[end + 1..];
+    if let Some(origin) = after(rest, "<") {
+        rest = after(number(origin)?.1, ">")?;
+    }
+    if let Some(rest) = after(rest, " NIL").or(after(rest, " \"\"")) {
+        return Some((0, rest));
+    }
+    let (length, rest) = number(after(rest, " {")?)?;
+    Some((length as usize, after(rest, "}\r\n")?))
+}
+
+/// The subject in a header, without its folds. Empty if there is none.
+// shortcut: encoded words stay encoded. Decode them with the MIME parser that is chosen for
+// message bodies.
+fn subject(header: &[u8]) -> String {
+    let header = String::from_utf8_lossy(header).replace('\0', "\u{fffd}");
+    let mut lines = header.split('\n').map(|line| line.trim_end_matches('\r'));
+    let first = lines.find_map(|line| {
+        let (name, text) = line.split_once(':')?;
+        name.trim_end()
+            .eq_ignore_ascii_case("subject")
+            .then_some(text)
+    });
+    let folded = lines.take_while(|line| line.starts_with([' ', '\t']));
+    let text: String = first.into_iter().chain(folded).collect();
+    let text = text.trim();
+    text[..text.floor_char_boundary(SUBJECT as usize)].to_owned()
 }
 
 /// The first and last UID of a VANISHED range.
@@ -312,20 +467,27 @@ fn done(body: &StatusBody<'_>) -> Result<()> {
 /// Never `*`, which also matches the last message when the range is empty.
 fn fetch(first: u32, last: u32, subject: bool) -> Result<CommandBody<'static>> {
     let uids = SequenceSet::try_from(first..=last).map_err(|_| Protocol)?;
-    Ok(fetch_set(uids, subject))
+    fetch_set(uids, subject)
 }
 
-fn fetch_set(sequence_set: SequenceSet, subject: bool) -> CommandBody<'static> {
+fn fetch_set(sequence_set: SequenceSet, subject: bool) -> Result<CommandBody<'static>> {
     let mut items = vec![MessageDataItemName::Uid, MessageDataItemName::Flags];
     if subject {
-        items.push(MessageDataItemName::Envelope);
+        // Not ENVELOPE, which servers get wrong. A header comes with its length, so nothing in
+        // it can pass for an answer.
+        let name = AString::try_from("SUBJECT").map_err(|_| Protocol)?;
+        items.push(MessageDataItemName::BodyExt {
+            section: Some(Section::HeaderFields(None, Vec1::from(name))),
+            partial: Some((0, SUBJECT.try_into().map_err(|_| Protocol)?)),
+            peek: true,
+        });
     }
-    CommandBody::Fetch {
+    Ok(CommandBody::Fetch {
         sequence_set,
         macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
         uid: true,
         modifiers: Vec::new(),
-    }
+    })
 }
 
 impl Connection {
@@ -359,8 +521,8 @@ impl Connection {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
             let mut enabled = false;
-            this.run(CommandBody::Enable { capabilities }, |data| {
-                if let Data::Enabled { capabilities } = data {
+            this.run(CommandBody::Enable { capabilities }, |reply| {
+                if let Reply::Data(Data::Enabled { capabilities }) = reply {
                     enabled |= capabilities.contains(&qresync);
                 }
                 Ok(())
@@ -376,8 +538,8 @@ impl Connection {
 
     async fn capabilities(&mut self) -> Result<Vec<Capability<'static>>> {
         let mut offered = Vec::new();
-        self.run(CommandBody::Capability, |data| {
-            if let Data::Capability(list) = data {
+        self.run(CommandBody::Capability, |reply| {
+            if let Reply::Data(Data::Capability(list)) = reply {
                 offered = list.into_inner();
             }
             Ok(())
@@ -435,7 +597,7 @@ impl Connection {
         }
     }
 
-    async fn event(&mut self) -> Result<Event> {
+    async fn event(&mut self) -> std::result::Result<Event, Broken> {
         loop {
             match self.client.next() {
                 Ok(event) => return Ok(event),
@@ -449,11 +611,15 @@ impl Connection {
                     let mut bytes = [0; 4096];
                     let read = self.socket.read(&mut bytes).await;
                     match read.map_err(|_| Interrupted)? {
-                        0 => return Err(Interrupted),
+                        0 => return Err(Interrupted.into()),
                         n => self.client.enqueue_input(&bytes[..n]),
                     }
                 }
-                Err(Interrupt::Error(_)) => return Err(Protocol),
+                Err(Interrupt::Error(
+                    Error::MalformedMessage { discarded_bytes }
+                    | Error::ResponseTooLong { discarded_bytes },
+                )) => return Err(Broken::Rejected(discarded_bytes)),
+                Err(Interrupt::Error(_)) => return Err(Protocol.into()),
             }
         }
     }
@@ -475,8 +641,23 @@ impl Connection {
 
     async fn reply(&mut self, tag: &str) -> Result<Reply> {
         loop {
-            match self.event().await? {
+            let event = match self.event().await {
+                Err(Broken::Rejected(answer)) => {
+                    let answer = answer.declassify();
+                    // Names every flag in the folder, and one of them is enough to break it. It
+                    // is not used.
+                    if after(answer, "* FLAGS (").is_some() {
+                        continue;
+                    }
+                    return Message::salvage(answer).map(Reply::Message).ok_or(Protocol);
+                }
+                event => event?,
+            };
+            match event {
                 Event::CommandSent { .. } => {}
+                Event::DataReceived {
+                    data: Data::Fetch { items, .. },
+                } => return Ok(Reply::Message(Message::new(items))),
                 Event::DataReceived { data } => {
                     if let Some(selected) = &mut self.selected {
                         // Only removals from the original selection can shorten its list.
@@ -520,14 +701,13 @@ impl Connection {
     async fn run(
         &mut self,
         body: CommandBody<'static>,
-        mut each: impl FnMut(Data<'static>) -> Result<()>,
+        mut each: impl FnMut(Reply) -> Result<()>,
     ) -> Result<()> {
         let tag = self.send(body)?;
         loop {
             match self.reply(&tag).await? {
-                Reply::Data(data) => each(data)?,
-                Reply::Code(_) => {}
                 Reply::End(end) => return done(&end),
+                reply => each(reply)?,
             }
         }
     }
@@ -566,7 +746,7 @@ impl Connection {
                 Reply::Code(Code::PermanentFlags(list)) => {
                     let any = list.contains(&FlagPerm::Asterisk);
                     let known = names(list.iter().filter_map(|flag| match flag {
-                        FlagPerm::Flag(flag) => Some(flag),
+                        FlagPerm::Flag(flag) => Some(flag.to_string()),
                         FlagPerm::Asterisk => None,
                     }));
                     permanent = Some((known, any));
@@ -583,11 +763,14 @@ impl Connection {
                         report.extend((a..=b).map(|uid| (uid, Item::Gone)));
                     }
                 }
-                Reply::Data(Data::Fetch { items, .. }) => {
+                Reply::Message(message) => {
                     let Some(spot) = resync else { continue };
-                    let message = Message::new(items);
                     let uid = message.uid.ok_or(Protocol)?;
-                    let flags = message.flags.ok_or(Protocol)?;
+                    let flags = match message.flags {
+                        // The stored ones stay.
+                        None if message.cut => continue,
+                        flags => flags.ok_or(Protocol)?,
+                    };
                     // Newer messages are fetched with their text.
                     if uid < spot.next && !matches!(report.get(&uid), Some(Item::Gone)) {
                         report.insert(uid, Item::Mark(marks(flags)));
@@ -627,9 +810,8 @@ impl Connection {
             modifiers.push(FetchModifier::ChangedSince(since));
         }
         let mut report = BTreeMap::new();
-        self.run(command, |data| {
-            if let Data::Fetch { items, .. } = data
-                && let message = Message::new(items)
+        self.run(command, |reply| {
+            if let Reply::Message(message) = reply
                 // Without a UID it is a change made just now. It has a later modseq.
                 && let (Some(uid), Some(flags)) = (message.uid, message.flags)
                 && uid < at.next
@@ -649,12 +831,13 @@ impl Connection {
             && let Some(tag) = &listing.tag
         {
             match self.reply(tag).await? {
-                Reply::Data(Data::Fetch { items, .. }) => {
-                    let message = Message::new(items);
+                Reply::Message(message) => {
                     match (message.uid, message.flags) {
                         // Newer than the position.
                         (Some(uid), _) if uid >= end => {}
-                        (Some(uid), Some(flags)) if uid > listing.last => {
+                        (Some(uid), flags)
+                            if uid > listing.last && (flags.is_some() || message.cut) =>
+                        {
                             listing.last = uid;
                             listing.named += 1;
                             listing.held = Some((uid, flags));
@@ -703,7 +886,7 @@ impl Connection {
                 named: 0,
                 stored: 0,
                 gone: BTreeSet::new(),
-                missing: Vec::new(),
+                missing: BTreeMap::new(),
                 stale: false,
             },
         };
@@ -715,9 +898,11 @@ impl Connection {
             loop {
                 self.advance(&mut listing, end).await?;
                 match listing.held.take() {
-                    Some((named, _)) if named < uid => listing.missing.push(named),
+                    Some((named, flags)) if named < uid => {
+                        listing.missing.insert(named, flags.unwrap_or_default());
+                    }
                     Some((named, flags)) if named == uid => {
-                        if flags != known.flags {
+                        if let Some(flags) = flags.filter(|flags| *flags != known.flags) {
                             changes.push((key.clone(), Item::Mark(marks(flags))));
                         }
                         break;
@@ -746,10 +931,10 @@ impl Connection {
         }
         loop {
             self.advance(&mut listing, end).await?;
-            let Some((named, _)) = listing.held.take() else {
+            let Some((named, flags)) = listing.held.take() else {
                 break;
             };
-            listing.missing.push(named);
+            listing.missing.insert(named, flags.unwrap_or_default());
             if listing.missing.len() > HELD {
                 return Err(Expired);
             }
@@ -763,7 +948,6 @@ impl Connection {
         ahead.settled = Some(Spot {
             // The list is newer than this.
             modseq: selected.modseq,
-            // A message that never gets a text counts too, or every poll would compare again.
             count: listing.stored - listing.gone.len() as u32 + listing.missing.len() as u32,
             compared: if listing.stale { 0 } else { listing.began },
             ..ahead.at
@@ -803,11 +987,12 @@ impl Connection {
         };
 
         let mut changes: Vec<_> = ahead.report.by_ref().take(limit).collect();
-        // An empty page must not promise more.
-        while changes.is_empty() && !ahead.missing.is_empty() {
-            let rest = ahead.missing.split_off(limit.min(ahead.missing.len()));
-            let wanted = std::mem::replace(&mut ahead.missing, rest);
-            changes = self.texts(&wanted).await?;
+        if changes.is_empty() && !ahead.missing.is_empty() {
+            let mut wanted = std::mem::take(&mut ahead.missing);
+            if let Some((&rest, _)) = wanted.iter().nth(limit) {
+                ahead.missing = wanted.split_off(&rest);
+            }
+            changes = self.texts(wanted).await?;
         }
         let split = ahead.report.len() > 0 || !ahead.missing.is_empty();
         if let Some(settled) = ahead.settled.take_if(|_| !split) {
@@ -827,15 +1012,20 @@ impl Connection {
         }
         while let Some(tag) = ahead.fetch.as_ref().filter(|_| changes.len() < limit) {
             match self.reply(tag).await? {
-                Reply::Data(Data::Fetch { items, .. }) => {
-                    let message = Message::new(items);
-                    // Without a subject the server reports a change made just now. The next
-                    // poll finds it, because `at` is older.
-                    let Some(subject) = message.subject else {
-                        continue;
+                Reply::Message(message) => {
+                    let new = |uid: &u32| (ahead.at.next..ahead.end).contains(uid);
+                    let subject = match message.subject {
+                        Some(subject) => subject,
+                        None if message.cut && message.uid.as_ref().is_some_and(new) => {
+                            UNREADABLE.to_owned()
+                        }
+                        // The server reports a change made just now. The next poll finds it,
+                        // because `at` is older.
+                        None => continue,
                     };
                     let uid = message.uid.ok_or(Protocol)?;
-                    let flags = message.flags.ok_or(Protocol)?;
+                    let none = message.cut.then(BTreeSet::new);
+                    let flags = message.flags.or(none).ok_or(Protocol)?;
                     // The position is the last UID, so nothing may come after it out of order.
                     if uid < ahead.at.next || uid >= ahead.end {
                         return Err(Protocol);
@@ -873,23 +1063,29 @@ impl Connection {
         Ok(Batch { coverage, changes })
     }
 
-    /// Messages that were found but are not stored. One without a text is left out.
-    async fn texts(&mut self, uids: &[u32]) -> Result<Vec<(u32, Item)>> {
-        let set = SequenceSet::try_from(uids).map_err(|_| Protocol)?;
-        let mut found = BTreeMap::new();
-        self.run(fetch_set(set, true), |data| {
-            if let Data::Fetch { items, .. } = data
-                && let message = Message::new(items)
+    /// Fetches messages that a list named with these flags. The server may still not send one,
+    /// but none is left out.
+    async fn texts(&mut self, wanted: BTreeMap<u32, BTreeSet<String>>) -> Result<Vec<(u32, Item)>> {
+        let uids: Vec<_> = wanted.keys().copied().collect();
+        let set = SequenceSet::try_from(uids.as_slice()).map_err(|_| Protocol)?;
+        let unread = |(uid, flags)| (uid, (UNREADABLE.to_owned(), flags));
+        let mut found: BTreeMap<_, _> = wanted.into_iter().map(unread).collect();
+        self.run(fetch_set(set, true)?, |reply| {
+            if let Reply::Message(message) = reply
                 && let Some(subject) = message.subject
             {
-                let uid = message.uid.filter(|uid| uids.contains(uid));
-                let flags = message.flags.ok_or(Protocol)?;
-                found.insert(uid.ok_or(Protocol)?, Item::Put(subject, marks(flags)));
+                let uid = message.uid.ok_or(Protocol)?;
+                let (text, flags) = found.get_mut(&uid).ok_or(Protocol)?;
+                *text = subject;
+                if !message.cut || message.flags.is_some() {
+                    *flags = message.flags.ok_or(Protocol)?;
+                }
             }
             Ok(())
         })
         .await?;
-        Ok(found.into_iter().collect())
+        let put = |(uid, (text, flags))| (uid, Item::Put(text, marks(flags)));
+        Ok(found.into_iter().map(put).collect())
     }
 
     /// Opens the folder at a position, or at its beginning.
@@ -943,7 +1139,7 @@ impl Connection {
         Ok(Ahead {
             at,
             report: report.into_iter(),
-            missing: Vec::new(),
+            missing: BTreeMap::new(),
             // A scan's cursor dates from its start, and a comparison that stands in for the
             // report has to end first.
             settled: since.filter(|_| !blind).map(|_| Spot { modseq, ..at }),
@@ -1009,8 +1205,7 @@ impl Connection {
         loop {
             match self.reply(&tag).await {
                 Err(_) => return Written::Unknown,
-                Ok(Reply::Data(Data::Fetch { items, .. })) => {
-                    let message = Message::new(items);
+                Ok(Reply::Message(message)) => {
                     if let (Some(n), Some(flags)) = (message.uid, message.flags)
                         && n == uid
                     {
@@ -1066,8 +1261,8 @@ impl Mailbox for Imap {
             mailbox_wildcard: "*".try_into().map_err(|_| Protocol)?,
         };
         let mut folders = BTreeSet::new();
-        let each = |data| {
-            let Data::List { items, mailbox, .. } = data else {
+        let each = |reply| {
+            let Reply::Data(Data::List { items, mailbox, .. }) = reply else {
                 return Ok(());
             };
             let closed = |item: &FlagNameAttribute<'_>| {
@@ -1141,12 +1336,11 @@ impl Mailbox for Imap {
         let connection = self.connect().await?;
         connection.ensure(folder, epoch).await?;
         let mut found = None;
-        let each = |data| {
-            if let Data::Fetch { items, .. } = data {
-                let message = Message::new(items);
-                if message.uid == Some(wanted) {
-                    found = Some(marks(message.flags.ok_or(Protocol)?));
-                }
+        let each = |reply| {
+            if let Reply::Message(message) = reply
+                && message.uid == Some(wanted)
+            {
+                found = Some(marks(message.flags.ok_or(Protocol)?));
             }
             Ok(())
         };

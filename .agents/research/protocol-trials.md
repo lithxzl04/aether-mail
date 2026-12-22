@@ -580,3 +580,17 @@ The library writes the field name without quotes. That matters: [Tencent Exmail 
 **Reading a rejected answer.** A prototype of the proposed reader took 21 rejected answers. It gave the right UID or none, also for the Zoho log and the [mailcrane case ✓](https://github.com/mailcrane/mailcrane/issues/1994), where a flag looks like a UID. It gave none for a stray bracket, an unknown item before the UID, UID 0, and a header in quotes.
 
 Not found: servers that ignore the size limit on a header, and a server that sends a folder name the parser rejects. High confidence for the parser, medium for how common each defect is.
+
+## D38 • The subject header against Dovecot
+
+2026-12-23 • [Rejected answers](../design/rejected-answers.md), based on 2112bab with the T39 changes. Same setup and steps as [D36](#d36--dovecot-without-qresync), with a third run where Dovecot 2.4.5 confirms QRESYNC. The nine first messages now include a subject with raw UTF-8, quotes and `(x] UID 9`, one folded over three lines, a message without a subject, and a subject of 10 kB. High confidence for this setup only.
+
+|Extensions|Result|
+|---|---|
+|none|passed|
+|CONDSTORE|passed|
+|CONDSTORE and QRESYNC|passed|
+
+In each run the inventory matched the second client after every step. Local search found the words of the odd subjects at the right message, and no message had a placeholder.
+
+**What this does not show.** Dovecot sent nothing that the library rejects. Stepping over answers was tested only with scripts, some of them written after the public reports in D37. No hosted provider was contacted.

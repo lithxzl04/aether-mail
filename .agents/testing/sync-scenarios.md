@@ -49,3 +49,15 @@ Not covered: a stalled disk, one very large body, cancelling a mailbox mutation 
 ## T38 • IMAP without confirmed QRESYNC
 
 Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::imap` in the Nix shell. The [TLS fixtures](../../crates/daemon/src/mailbox/tests/imap.rs) check an unconfirmed ENABLE, requests for changed flags only, a daily comparison, clock reversal, interrupted comparisons, changes beyond the report limit, and a deletion alongside a split report. A too-short list stays invalid even if a message that arrived after SELECT was removed. The seeded convergence test alternates CONDSTORE alone and unconfirmed QRESYNC across 20 accounts. [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) covers the separate Dovecot trial.
+
+## T39 • Answers the IMAP parser rejects
+
+The [TLS fixtures](../../crates/daemon/src/mailbox/tests/imap.rs) cover the [design](../design/rejected-answers.md) and run with the T38 command. They check that:
+
+- one rejected answer stops nothing, and its message is stored with its subject or a placeholder
+- an answer without a certain UID stops the folder and deletes nothing, also if a flag or a quoted subject looks like a UID or an answer
+- odd flags in a list are compared, and flags that cannot be read leave the stored ones alone
+- a list of flags that may be cut short confirms no write
+- a changed flag on a placeholder causes no scan and leaves a queued change queued
+
+In the seeded convergence tests the server sends the parts of a FETCH answer in any order, and about half of the answers are rejected by the library.

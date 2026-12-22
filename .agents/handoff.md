@@ -1,16 +1,14 @@
-# Handoff • 2026-12-22
+# Handoff • 2026-12-23
 
 ## Start here
 
-All steps of the [connection design](design/connections.md#order-of-work) and [IMAP comparison](design/uid-comparison.md#order-of-work) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) checked both CONDSTORE settings on local Dovecot. Nothing is claimed.
+All steps of the [connection design](design/connections.md#order-of-work), the [IMAP comparison](design/uid-comparison.md#order-of-work) and [rejected IMAP answers](design/rejected-answers.md) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) and [D38](research/protocol-trials.md#d38--the-subject-header-against-dovecot) checked them on local Dovecot. Nothing is claimed.
 
-**Pushed:** everything up to ad2a32b. Later commits are local. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to 2112bab. Later commits are local. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
-**Next, all before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)):
-1. Keep a message that the IMAP parser rejects visible without stopping its folder. The [proposal](design/rejected-answers.md) waits for the user's approval of its three decisions. No code before that. It also ends the [full scans after a flag change](design/connections.md#still-open-before-a-real-account).
-2. Decide how long to keep `profile.v6.db`, then finish recovery and session locking for backlog I.
+**Next, before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)): decide how long to keep `profile.v6.db`, then finish recovery and session locking for backlog I.
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 
