@@ -16,4 +16,6 @@
 
 [L3 Unix peer checks](../research/linux-integration.md) · [T8 daemon tests](../logs/index.md) · [ADR-0004](../decisions/ADR-0004-synthetic-daemon.md)
 
-[W1–8 pre-expansion daemon review](daemon-review.md) · [T9 verification](../logs/index.md) · [T10 W4–6 fixes](../logs/index.md) · [T11 W7](../logs/index.md) · [W1–3 proposal](../design/lock-and-cancellation.md) · [T12 lock and cancellation](../logs/index.md)
+[W1–8 pre-expansion daemon review](daemon-review.md) · [T9 verification](../logs/index.md) · [T10 W4–6 fixes](../logs/index.md) · [T11 W7](../logs/index.md) · [W1–3 proposal](../design/lock-and-cancellation.md) · [T12 lock and cancellation](../logs/index.md) · [T13 storage interrupt and W9](../logs/index.md)
+
+[W9 design and T14 measurements](../design/inventory-replacement.md)

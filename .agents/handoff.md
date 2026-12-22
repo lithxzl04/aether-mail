@@ -1,8 +1,14 @@
 # Handoff • 2026-12-22
 
-[ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is implemented and verified ([T12](logs/index.md)): Tokio network tasks, `lock.sock`, and a lock that cancels an unlock in progress.
+[ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
-Next, needs approval: finish [W2](findings/daemon-review.md). The writer join has no timeout, and publishing a scope is one transaction that grows with the mailbox. The recommended fix is to expose rusqlite's `InterruptHandle` from `Store` and call it on lock. That adds to the storage crate's public interface. Test it with a lock during a large publish, and measure a rescan over an existing inventory, which T12 did not.
+## W9 review ready • 2026-12-22
+
+The approved [design and measurement](design/inventory-replacement.md) is complete. [T14](logs/index.md) covers the corrected experiment. W9 still blocks live adapters. Obtain explicit approval for implementation and a schema version decision. ADR-0003 requires verified backup, migration and restore testing. Refusing disposable v1 profiles instead requires an explicit exception. No application changes in T14.
+
+Keep the untracked proposal and experiments/storage/tests/replace.rs. T13 daemon and storage changes remain unstaged. Protocol research is staged separately, including part of this handoff. Do not mix these changes or commit without authorization.
+
+## Other storage and daemon work
 
 Also open, each needing approval:
 - W7 hardening: `cipher_memory_security` and core dumps

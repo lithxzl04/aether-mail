@@ -1,6 +1,6 @@
 # Pre-expansion daemon review • 2026-12-22
 
-Requested by the [handoff](../handoff.md) before anything beyond [ADR-0004](../decisions/ADR-0004-synthetic-daemon.md). Source review of [main.rs](../../crates/daemon/src/main.rs), [session.rs](../../crates/daemon/src/session.rs) and [profile.rs](../../crates/storage/src/profile.rs) with the T8 tree. Source-verified unless marked. None of these blocks the synthetic trial. W1 and W3 were fixed under [ADR-0005](../decisions/ADR-0005-lock-and-cancellation.md) ([T12](../logs/index.md)). W2 is only partly fixed and still blocks live adapters. W4–6 were fixed on 2026-12-22 after user approval ([T10](../logs/index.md)).
+Requested by the [handoff](../handoff.md) before anything beyond [ADR-0004](../decisions/ADR-0004-synthetic-daemon.md). Source review of [main.rs](../../crates/daemon/src/main.rs), [session.rs](../../crates/daemon/src/session.rs) and [profile.rs](../../crates/storage/src/profile.rs) with the T8 tree. Source-verified unless marked. None of these blocks the synthetic trial. W1 and W3 were fixed under [ADR-0005](../decisions/ADR-0005-lock-and-cancellation.md) ([T12](../logs/index.md)). W2 was fixed in [T13](../logs/index.md). W9, found while fixing it, blocks live adapters. W4–6 were fixed on 2026-12-22 after user approval ([T10](../logs/index.md)).
 
 ## Provider cancellation
 
@@ -8,12 +8,11 @@ W1 • high confidence. `account` checks `stop` only between fetches. `Session::
 
 W2 • high confidence. Lock drains at most 8 queued events, and each one is a synchronous storage transaction. Today that is bounded and small. Large real pages make lock latency grow with page size. Bound the size of the transaction a page can create, or check for a pending lock between chunks. Interrupted chunks must still converge as in [T7](../testing/sync-scenarios.md).
 
-**Partly fixed, T12:** the writer checks for a lock before each event, so a lock waits for at most the current transaction. That transaction is not bounded yet:
-- Joining the writer has no timeout. `LOCK_DEADLINE` covers only the network part.
-- A page of 500 × 8 KiB took a median of 1.33 s and a maximum of 2.42 s, so the proposed 4 MiB cap misses 2 s. 125 × 8 KiB (1 MiB) took a median of 0.32 s and a maximum of 0.57 s.
-- `Page::Complete` publishes a whole scope in one transaction, whatever the page cap. A first publish of 10,000 staged messages took 0.64 s. A rescan also deletes the old rows through the FTS trigger. That was not measured and should cost much more.
+**Fixed, T12 and T13:** the writer checks for a lock before each event, and lock interrupts the running transaction through `Store::interrupter`. SQLite rolls it back and the page is fetched again after unlock. `sqlite3_interrupt` does nothing between two statements, so lock repeats it every 5 ms until the writer exits. Limits:
+- The writer join still has no timeout. A stalled disk, or one statement that never checks for interrupts (such as indexing one very large body), can still delay a lock. The page byte cap limits the second case once adapters enforce it.
+- Locking discards the work of the interrupted transaction, see W9.
 
-Proposed fix, not approved: have `Store` expose rusqlite's `InterruptHandle` and call it on lock. SQLite then rolls back the running transaction, and the page is fetched again after unlock.
+W9 • high confidence, measured in [T13](../logs/index.md). Replacing the old inventory after a rescan is one transaction, and deleting each old message from the search index is slow: 1,000 messages took 2.5 s, 2,500 took 7.8 s and 10,000 took 28.6 s. While it runs, no other account can write and status does not answer, so the controller's 15 s read timeout can expire. A user who keeps locking before it finishes makes no progress on that folder. Existing mail stays readable and nothing is lost. The IMAP oversize fallback (Reset plus rescan) in the [proposal](../design/lock-and-cancellation.md) would trigger this often. Before live adapters, make the swap incremental: for example compare staged rows with visible ones and touch only what changed, or swap generations and delete old rows in small batches. That is a storage design change and needs approval.
 
 ## Session lock
 
@@ -43,3 +42,5 @@ Swap still needs encrypted swap at the host level. Same-UID attackers are out of
 W8 • high confidence, accepted. Unlock has no rate limit. A same-UID caller can copy `key.db` and attack it offline, so a socket limit adds nothing. Each attempt runs SQLCipher KDF on the control path, which is another form of W3.
 
 Verified correct: lock acknowledges only after the writer has joined, the `Store` has dropped and the profile flock is released. Queued events after Lock are discarded and refetched, never half-applied. The passphrase never reaches a reply or the process arguments.
+
+W9 follow-up • 2026-12-22 • [T14 proposal and evidence](../design/inventory-replacement.md). Implementation and migration policy remain open.

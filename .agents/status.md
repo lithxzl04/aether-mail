@@ -1,3 +1,5 @@
-# 2026-12-22 • lock path and cancellation implemented
+# 2026-12-22 • lock is fast, inventory replacement is not
 
-[ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is implemented in crates/daemon and verified in [T12](logs/index.md). W1 and W3–6 are fixed. [W2](findings/daemon-review.md) is partly fixed: a long storage transaction can still delay a lock past 2 s, which blocks live adapters. No host service, live mail, GUI, automatic lock, submissions or commits.
+[ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete and verified in [T12 and T13](logs/index.md). W1–6 are fixed. [W9](findings/daemon-review.md) is new: replacing a large indexed inventory after a rescan takes tens of seconds in one transaction, which blocks live adapters. No host service, live mail, GUI, automatic lock, submissions or commits.
+
+[W9 inventory replacement proposal](design/inventory-replacement.md) measured in T14. Schema v1 remains in use. Implementation needs approval.

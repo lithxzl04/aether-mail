@@ -9,3 +9,5 @@ Use stable IDs and dated entries. Record source URL or repo path, version or com
 [E2–7 storage evidence](research/encrypted-storage.md) · [Encrypted storage contract](design/encrypted-storage.md)
 
 [L3 Unix peer checks](research/linux-integration.md) · [T8 daemon tests](logs/index.md) · [ADR-0004](decisions/ADR-0004-synthetic-daemon.md)
+
+[W9 inventory replacement proposal](design/inventory-replacement.md) · [T14 measurements](logs/index.md)
