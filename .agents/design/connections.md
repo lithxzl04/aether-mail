@@ -167,5 +167,5 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-- **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
+- **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it ([proposed](migration-copy.md)). A real profile will start without one, so this has to be settled before the next schema change, not before the first account.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.
