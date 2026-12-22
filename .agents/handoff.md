@@ -2,16 +2,15 @@
 
 ## Start here
 
-All 5 steps of the [connection design](design/connections.md#order-of-work) are done. No work is half done and nothing is claimed.
+All steps of the [connection design](design/connections.md#order-of-work) and [IMAP comparison](design/uid-comparison.md#order-of-work) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) checked both CONDSTORE settings on local Dovecot. Nothing is claimed.
 
-**Not pushed:** the commit of [T37](logs/index.md), step 1 of the comparison. origin/master is at e4a8354. Ask before pushing. A normal push is enough.
+**Not pushed:** 5839d71 and the [T38](logs/index.md) commit. The local origin/master reference is at e4a8354. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Next, all before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)):
-1. Finding changes without QRESYNC, [approved](decisions/ADR-0012-comparison.md). Step 1 is done. Next are [steps 2 and 3](design/uid-comparison.md#order-of-work): CONDSTORE for iCloud and Gmail, then a run against Dovecot. Step 2 is written in the working tree of 2026-12-22 (imap.rs and its tests) but not committed: it still needs the full checks, deliberate faults and its docs.
-2. Stepping over a message that the parser rejects, and showing it.
-3. A rule for `profile.v6.db`, and the rest of backlog I.
+1. Keep a message that the IMAP parser rejects visible without stopping its folder.
+2. Decide how long to keep `profile.v6.db`, then finish recovery and session locking for backlog I.
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 

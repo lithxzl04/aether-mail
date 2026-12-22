@@ -523,3 +523,22 @@ Not found for GMX, web.de, AOL and Microsoft 365. Yahoo has only undated documen
 |50,000|12.1 s|7.4 s|91 to 106 ms|4.7 ms|5.1 ms|
 
 Network time is not included. The transfer figures in the proposal are computed from a line of 41 bytes, not measured.
+
+## D36 • Dovecot without QRESYNC
+
+2026-12-22 • [IMAP comparison](../design/uid-comparison.md), steps 2 and 3, based on 5839d71 with the T38 changes. Dovecot 2.4.5 (0cbb641e3e) ran unprivileged with Maildir, the localhost test certificate and a synthetic account in a network namespace with only loopback. A temporary test used the [adapter](../../crates/daemon/src/mailbox/imap.rs), the daemon's pull and push functions and the encrypted store. A second client (Python imaplib) made changes and read a complete inventory of UIDs and flags. High confidence for this setup only.
+
+For each run, start with an empty Maildir, disable QRESYNC in `imap_capability` and set CONDSTORE to `no` or `yes`. Check CAPABILITY after login and check that the stored cursor has a nonzero modification sequence number only in the second run. The first setup attempt put the test password in the wrong field. Dovecot's `passdb_static_password` fixed the fixture.
+
+Both runs passed, including a repeat after tightening the deletion checks.
+
+|Action|Result|
+|---|---|
+|Append nine messages, then poll an idle folder|All UIDs and flags matched across three-message pages. The idle checkpoint stayed unchanged.|
+|Mark one message read in the second client|With CONDSTORE the next poll matched. Without it the flag stayed unchanged until the test forced the comparison interval to zero for one poll.|
+|Queue an answered flag in Aether|The second client saw the flag and Aether read it back.|
+|Disconnect Aether, flag four messages and expunge another|One pull restored agreement, including the deletion after a split flags report.|
+|Append one and expunge another, keeping the same total|One pull found both differences.|
+|Reconnect and poll again|Same inventory and unchanged checkpoint.|
+
+The temporary harness follows [D32](#d32--the-imap-adapter-against-dovecot) and is outside the repository. The [scripted cases](../../crates/daemon/src/mailbox/tests/imap.rs) retain coverage for the wire commands and interruptions. Neither hosted providers nor large real mailboxes were tested. The daily interval and clock reversal were checked with scripted cursors.

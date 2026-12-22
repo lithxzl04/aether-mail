@@ -6,6 +6,7 @@ use crate::{
         Batch, Coverage, Db, Failure, Item, Mailbox, Mutation, Position, Refusal, Stop, Written,
         imap::Imap, pull, push,
     },
+    outbox::since_1970,
     tls::{
         CONNECT_LIMIT,
         tests::{Stream, encrypt, trusting},
@@ -99,6 +100,15 @@ pub(super) fn hello(qresync: bool) -> Script {
         let offer = "* CAPABILITY IMAP4rev1\r\nTAG OK done\r\n";
         script.push(("CAPABILITY", offer.into()));
     }
+    script
+}
+
+/// The start of a connection to a server with CONDSTORE. Like iCloud, it lists QRESYNC and does
+/// not confirm it.
+fn hello_unconfirmed() -> Script {
+    let mut script = hello(true);
+    script.pop();
+    script.push(("ENABLE QRESYNC", "TAG OK done\r\n".into()));
     script
 }
 
@@ -269,6 +279,15 @@ fn void_positions_expire_and_broken_answers_do_not_commit() {
         // The oversized answer may meet a closed socket.
         assert!(server.join().is_ok() || case.contains("xxx"), "{case}");
     }
+    // A counted position may miss deletions that QRESYNC does not report again.
+    let mut script = hello(true);
+    script.push((SINCE_9, selected(42, 30, Some(12), "")));
+    let (mut imap, server) = peer(vec![script]);
+    let page = run(imap.page("INBOX", Position::Since("42 9 10 3 77"), PAGE));
+    assert_eq!(shown(page), Err(Expired));
+    drop(imap);
+    server.join().unwrap();
+
     let (mut imap, _server) = peer(vec![]);
     for token in [
         "",
@@ -314,6 +333,10 @@ async fn stored(db: &Db, scope: Scope) -> Vec<String> {
 
 /// Stores messages without flags under a cursor whose last comparison was long ago.
 async fn store(db: &Db, uids: &'static [u32]) -> Scope {
+    store_at(db, uids, format!("42 0 10 {} 1", uids.len())).await
+}
+
+async fn store_at(db: &Db, uids: &'static [u32], cursor: String) -> Scope {
     let account = db.account;
     db.ask(move |store| {
         let scope = store.bind(account, "INBOX")?;
@@ -326,7 +349,6 @@ async fn store(db: &Db, uids: &'static [u32]) -> Scope {
             marks: &marks,
         };
         let changes: Vec<_> = ids.iter().map(|id| put(id)).collect();
-        let cursor = format!("42 0 10 {} 1", uids.len());
         store.apply(&base, Page::Complete(cursor), &changes)?;
         Ok(scope)
     })
@@ -414,6 +436,186 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
     server.join().unwrap();
 }
 
+const CONDSTORE: &str = "SELECT INBOX (CONDSTORE)";
+
+/// A folder with modseq, in epoch 42.
+fn counted(next: u32, modseq: u32, exists: u32) -> (&'static str, String) {
+    let exists = format!("* {exists} EXISTS\r\n");
+    (CONDSTORE, selected(42, next, Some(modseq), &exists))
+}
+
+#[test]
+fn with_condstore_only_changed_flags_are_asked_for() {
+    let mut script = hello_unconfirmed();
+    script.extend([
+        counted(10, 9, 3),
+        (
+            TEXTS,
+            mail(4, "\\Seen", "\"a\"")
+                + &mail(7, "", "\"b\"")
+                + &mail(8, "", "\"c\"")
+                + "TAG OK done\r\n",
+        ),
+        // The modseq and the number are those of the scan's start, so there is nothing to list.
+        counted(10, 9, 3),
+        // Two flags changed, and another one while the server answers.
+        counted(10, 12, 3),
+        (
+            "UID FETCH 1:9 (UID FLAGS) (CHANGEDSINCE 9)",
+            listed(&[(4, ""), (7, "\\Seen")])
+                + "* 3 FETCH (FLAGS (\\Draft) MODSEQ (13))\r\nTAG OK done\r\n",
+        ),
+        // Aether changes one itself.
+        (
+            "UID STORE 8 +FLAGS (\\Flagged)",
+            "* 3 FETCH (UID 8 FLAGS (\\Draft \\Flagged) MODSEQ (14))\r\nTAG OK done\r\n".into(),
+        ),
+        counted(10, 14, 3),
+        (
+            "UID FETCH 1:9 (UID FLAGS) (CHANGEDSINCE 12)",
+            // And one that came after the folder was opened.
+            list(&[(8, "\\Draft \\Flagged"), (12, "")]),
+        ),
+        // A deletion does not have to raise the modseq.
+        counted(10, 14, 2),
+        (FLAGS, list(&[(4, ""), (8, "\\Draft \\Flagged")])),
+        // The message with the highest modseq is gone.
+        counted(10, 11, 1),
+        (FLAGS, list(&[(4, "")])),
+        counted(10, 11, 1),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let scope = db.ask(|store| store.bind(1, "INBOX")).await.unwrap();
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, ["42/4 $seen", "42/7", "42/8"]);
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(stored(&db, scope).await, ["42/4", "42/7 $seen", "42/8"]);
+
+        let own = Operation {
+            id: [1; 16],
+            payload: b"+$flagged 42/0000000008".to_vec(),
+        };
+        let queue = move |store: &mut Store| store.enqueue(&store.checkpoint(scope)?, &own);
+        db.ask(queue).await.unwrap();
+        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        for expected in [
+            &["42/4", "42/7 $seen", "42/8 $draft $flagged"][..],
+            &["42/4", "42/8 $draft $flagged"],
+            &["42/4"],
+            &["42/4"],
+        ] {
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            assert_eq!(stored(&db, scope).await, expected);
+        }
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_split_flag_report_and_a_deletion_finish_in_one_poll() {
+    let mut script = hello_unconfirmed();
+    let changed = [(1, "\\Seen"), (2, "\\Seen"), (3, "\\Seen"), (4, "\\Seen")];
+    script.extend([
+        counted(10, 14, 4),
+        ("UID FETCH 1:9 (UID FLAGS) (CHANGEDSINCE 9)", list(&changed)),
+        (FLAGS, list(&changed)),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    let bench = Bench::new();
+    let db = bench.db(1);
+    run(async {
+        let cursor = format!("42 9 10 5 {}", since_1970().as_secs());
+        let scope = store_at(&db, &[1, 2, 3, 4, 5], cursor).await;
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+        assert_eq!(
+            stored(&db, scope).await,
+            ["42/1 $seen", "42/2 $seen", "42/3 $seen", "42/4 $seen"]
+        );
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn with_condstore_a_folder_is_still_compared_once_a_day() {
+    let now = since_1970().as_secs();
+    let bench = Bench::new();
+    for (account, compared, due) in [
+        (1, now - 3600, false),
+        (2, now - 2 * 24 * 3600, true),
+        // The clock was set back.
+        (3, now + 24 * 3600, true),
+    ] {
+        let mut script = hello_unconfirmed();
+        script.push(counted(10, 9, 2));
+        if due {
+            script.push((FLAGS, list(&[(4, "\\Seen"), (8, "")])));
+        }
+        script.push((END, String::new()));
+        let (mut imap, server) = peer(vec![script]);
+        let db = bench.db(account);
+        run(async {
+            let scope = store_at(&db, &[4, 8], format!("42 9 10 2 {compared}")).await;
+            pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+            let first = if due { "42/4 $seen" } else { "42/4" };
+            assert_eq!(stored(&db, scope).await, [first, "42/8"]);
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_lost_comparison_that_stands_in_for_changed_flags_is_repeated() {
+    let since = "UID FETCH 1:199 (UID FLAGS) (CHANGEDSINCE 9)";
+    let many: Vec<_> = (1..=101).map(|uid| (uid, "\\Seen")).collect();
+    let bench = Bench::new();
+    // The modseq is lower than before, or there are too many changes to hold.
+    for (account, before) in [(1, 20), (2, 9)] {
+        let open = || {
+            let mut script = hello_unconfirmed();
+            script.push(counted(200, 12, 6));
+            if before == 9 {
+                script.push((since, list(&many)));
+            }
+            script
+        };
+        let flags = "UID FETCH 1:199 (UID FLAGS)";
+        let all: Vec<_> = (1..=6).map(|uid| (uid, "\\Seen")).collect();
+        let mut lost = open();
+        lost.push((flags, listed(&all[..5])));
+        let mut again = open();
+        again.extend([
+            (flags, list(&all)),
+            counted(200, 12, 6),
+            (END, String::new()),
+        ]);
+        let (mut imap, server) = peer(vec![lost, again]);
+        let db = bench.db(account);
+        run(async {
+            let cursor = format!("42 {before} 200 6 {}", since_1970().as_secs());
+            let scope = store_at(&db, &[1, 2, 3, 4, 5, 6], cursor).await;
+            let result = pull(&db, &mut imap, "INBOX", scope).await;
+            assert_eq!(result, Err(Stop::Server(Failure::Interrupted)));
+            assert_eq!(stored(&db, scope).await[3..], ["42/4", "42/5", "42/6"]);
+            imap.disconnect();
+            for _ in 0..2 {
+                pull(&db, &mut imap, "INBOX", scope).await.unwrap();
+                let now = stored(&db, scope).await;
+                assert!(now.iter().all(|m| m.ends_with(" $seen")), "{now:?}");
+            }
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn a_list_that_ends_early_deletes_nothing() {
     use Failure::{Interrupted, Protocol};
@@ -426,7 +628,15 @@ fn a_list_that_ends_early_deletes_nothing() {
         // It says that there are three messages.
         (4, some.clone() + "TAG OK done\r\n", Err(Protocol)),
         (5, "TAG OK done\r\n".into(), Err(Protocol)),
-        (6, some + "* 2 EXPUNGE\r\nTAG OK done\r\n", Ok(())),
+        (6, some.clone() + "* 2 EXPUNGE\r\nTAG OK done\r\n", Ok(())),
+        (7, some.clone() + "* VANISHED 7\r\nTAG OK done\r\n", Ok(())),
+        // Removing a newer message cannot explain a gap in the original list.
+        (
+            8,
+            some.clone() + "* VANISHED 11:10\r\nTAG OK done\r\n",
+            Err(Protocol),
+        ),
+        (9, some + "* 4 EXPUNGE\r\nTAG OK done\r\n", Err(Protocol)),
     ] {
         let mut script = hello(false);
         script.extend([folder(10, 3), (FLAGS, answer)]);
@@ -446,6 +656,28 @@ fn a_list_that_ends_early_deletes_nothing() {
         drop(imap);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn too_many_differences_expire_the_cursor() {
+    let many: Vec<_> = (1..=101).map(|uid| (uid, "")).collect();
+    let mut script = hello(false);
+    script.extend([
+        folder(200, 101),
+        ("UID FETCH 1:199 (UID FLAGS)", list(&many)),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let cursor = "42 0 200 101 1";
+        imap.page("INBOX", Position::Since(cursor), PAGE)
+            .await
+            .unwrap();
+        let stored = &[];
+        let page = imap.page("INBOX", Position::Compare { cursor, stored }, PAGE);
+        assert_eq!(shown(page.await), Err(Failure::Expired));
+    });
+    drop(imap);
+    server.join().unwrap();
 }
 
 #[test]
@@ -858,8 +1090,25 @@ fn only_folders_that_open_are_listed() {
     server.join().unwrap();
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Nothing,
+    Condstore,
+    /// QRESYNC that the server does not confirm, but uses.
+    Unconfirmed,
+    Qresync,
+}
+
+/// With CONDSTORE alone, the highest modseq is that of a message, so a deletion can lower it.
+fn modseq(server: &Server, uid: u32) -> u64 {
+    let last = server.log.iter().rev().find(|(_, id, _)| *id == uid);
+    last.map_or(server.oldest, |(at, ..)| *at) + 1
+}
+
 /// Serves the shared mailbox as IMAP text. `None` ends the connection.
-fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()> {
+fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()> {
+    let qresync = offer == Offer::Qresync;
+    let vanished = qresync || offer == Offer::Unconfirmed;
     let mut stream: BufReader<Box<dyn Stream>> = BufReader::new(encrypt(socket));
     stream.get_mut().write_all(b"* OK ready\r\n").ok()?;
     let mut epoch = 0;
@@ -871,11 +1120,16 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
         let mut answer = String::new();
         match words[0] {
             "CAPABILITY" => {
-                let more = if qresync { " ENABLE QRESYNC" } else { "" };
+                let more = match offer {
+                    Offer::Nothing => "",
+                    Offer::Condstore => " CONDSTORE",
+                    _ => " ENABLE CONDSTORE QRESYNC",
+                };
                 answer += &format!("* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN{more}\r\n");
             }
             "AUTHENTICATE" => assert_eq!(command, LOGIN),
-            "ENABLE" => answer += "* ENABLED QRESYNC\r\n",
+            "ENABLE" if qresync => answer += "* ENABLED QRESYNC\r\n",
+            "ENABLE" => {}
             "LIST" => answer += "* LIST () \"/\" INBOX\r\n",
             "SELECT" => {
                 let mut server = server.lock().unwrap();
@@ -888,8 +1142,17 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                 let next = server.next;
                 answer += &format!("* {} EXISTS\r\n", server.mail.len());
                 answer += &format!("* OK [UIDVALIDITY {epoch}] a\r\n* OK [UIDNEXT {next}] b\r\n");
-                if qresync {
-                    answer += &format!("* OK [HIGHESTMODSEQ {modseq}] c\r\n");
+                let highest = match offer {
+                    Offer::Nothing => None,
+                    Offer::Qresync => Some(modseq),
+                    _ => {
+                        assert!(command.ends_with("(CONDSTORE)"), "{command}");
+                        let all = server.mail.keys().map(|&uid| self::modseq(&server, uid));
+                        Some(all.max().unwrap_or(1))
+                    }
+                };
+                if let Some(highest) = highest {
+                    answer += &format!("* OK [HIGHESTMODSEQ {highest}] c\r\n");
                 }
                 let since = words.iter().position(|word| *word == "QRESYNC");
                 if let Some(at) = since.filter(|at| words[at + 2] == epoch.to_string()) {
@@ -916,6 +1179,8 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                 let first: u32 = words[2].parse().unwrap();
                 // One UID is written without a range.
                 let last = words[3].parse().unwrap_or(first);
+                let since = words.iter().position(|word| *word == "CHANGEDSINCE");
+                let since: u64 = since.map_or(0, |at| words[at + 1].parse().unwrap());
                 for uid in first..=last {
                     let mut server = server.lock().unwrap();
                     // Others change the mailbox while the answer is on its way.
@@ -939,7 +1204,7 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                         let &(_, uid, new) = server.log.last().unwrap();
                         answer += &match server.mail.get(&uid) {
                             _ if new => "* 9 EXISTS\r\n".into(),
-                            None if qresync => format!("* VANISHED {uid}\r\n"),
+                            None if vanished => format!("* VANISHED {uid}\r\n"),
                             None => "* 1 EXPUNGE\r\n".into(),
                             Some(mail) => {
                                 let seen = if mail.seen { "\\Seen" } else { "" };
@@ -947,7 +1212,9 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
                             }
                         };
                     }
-                    if let Some(message) = server.mail.get(&uid) {
+                    if let Some(message) = server.mail.get(&uid)
+                        && modseq(&server, uid) > since
+                    {
                         let seen = if message.seen { "\\Seen" } else { "" };
                         if command.contains("ENVELOPE") {
                             answer += &mail(uid, seen, &format!("\"all k{}\"", message.key));
@@ -964,7 +1231,7 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, qresync: bool) -> Option<()
     }
 }
 
-fn converges(qresync: bool) {
+fn converges(offers: [Offer; 2]) {
     let bench = Bench::new();
     let mut seen = [0; 3];
     for account in 1..=20 {
@@ -975,12 +1242,13 @@ fn converges(qresync: bool) {
             &mut seen,
             |server: Arc<Mutex<Server>>| {
                 server.lock().unwrap().random = Random(account ^ 0xaaaa);
+                let offer = offers[account as usize % 2];
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 // Ends with the process.
                 thread::spawn(move || {
                     for socket in listener.incoming() {
-                        serve(&socket.unwrap(), &server, qresync);
+                        serve(&socket.unwrap(), &server, offer);
                     }
                 });
                 let mut imap = imap("localhost", port);
@@ -992,15 +1260,22 @@ fn converges(qresync: bool) {
     }
     println!("expired, lost, split: {seen:?}");
     assert!(seen[1] > 30, "{seen:?}");
-    assert!(!qresync || seen[0] > 10 && seen[2] > 10, "{seen:?}");
+    let reports = offers[0] == Offer::Qresync;
+    assert!(!reports || seen[0] > 10 && seen[2] > 10, "{seen:?}");
 }
 
 #[test]
 fn qresync_converges_on_the_server_after_random_faults() {
-    converges(true);
+    converges([Offer::Qresync; 2]);
 }
 
 #[test]
 fn comparing_uids_converges_on_the_server_after_random_faults() {
-    converges(false);
+    converges([Offer::Nothing; 2]);
+}
+
+/// The daily comparison never comes, so the modseq and the number have to be enough.
+#[test]
+fn condstore_converges_on_the_server_after_random_faults() {
+    converges([Offer::Condstore, Offer::Unconfirmed]);
 }

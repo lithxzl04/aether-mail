@@ -40,7 +40,7 @@ An `Item` is a message with its text and marks (flags and mailboxes), new marks 
 Rules, each with the reason it exists:
 
 1. **Committed before continued.** The daemon asks for the next page only after committing the last one, always from the committed position.
-2. **A cursor never promises more than was returned.** Replaying from it must report everything not yet returned. IMAP has no checkpoint inside a QRESYNC report, so a report longer than one page repeats the *old* cursor until its last page (D9, D27). An interrupted report starts over and converges.
+2. **A cursor never promises more than was returned.** Replaying from it must report everything not yet returned. IMAP has no checkpoint inside a QRESYNC or CONDSTORE report, so a report longer than one page repeats the *old* cursor until its last page (D9, D27). An interrupted report starts over and converges.
 3. **A scan's cursor dates from its start.** The first delta after `Full` then reports what changed during the scan.
 4. **`more: false` means current as of the report,** not as of now. A split report can be older than its last page.
 5. **Reconnect after any error, `Expired`, dropped call or failed commit.** The old connection can hold the rest of a report for a position that no longer applies. The daemon calls `disconnect`, and the adapter then forgets the connection and everything read ahead on it.
@@ -126,9 +126,11 @@ Each JSON response is capped at 1 MiB before decoding. A page that repeats the a
 Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count compared`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
 
 - **With QRESYNC,** SELECT reports flags and deletions. A report over one page keeps the old cursor until its last page (rule 2). It is held in memory and ends after at most 10,000 changes. A longer one expires the cursor. After the report only `next` moves, up to the UIDNEXT of that SELECT, so a round always ends.
-- **Without QRESYNC,** `count` is how many messages are below `next`, and `compared` is when the last [comparison](uid-comparison.md) began. New messages are a delta. The folder is compared if the server has another number of messages, after Aether changed a flag, and every 10 minutes.
+- **Without QRESYNC,** `count` is how many messages are below `next`, and `compared` dates the last [comparison](uid-comparison.md) or the initial CONDSTORE scan. New messages are a delta. A difference in the count triggers a comparison in the same poll, even when flags changed too.
+- **With CONDSTORE alone,** `CHANGEDSINCE` reports changed flags. A comparison covers missing or decreasing modification sequence numbers, a report over 10,000 changes and the daily check ([D36](../research/protocol-trials.md#d36--dovecot-without-qresync)).
+- **With neither extension,** the folder is also compared after Aether changed a flag and every 10 minutes.
 
-Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter ignores its position and finds the deletion through the next report or comparison instead. The scan is still published, and the deletion follows.
+Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter uses the sequence position only to adjust the expected count. The next report or comparison identifies the deletion. The scan is still published, and the deletion follows.
 
 A write counts as done only if the answer shows the flag on that UID, because OK alone also comes for a message that is gone. A NO without a specific code stays unknown. A UID from another epoch is never sent.
 
@@ -136,7 +138,7 @@ The driver changed with it. `NotSent(Expired)` resets the folder, which blocks i
 
 Known limits, to settle before live accounts:
 
-- Without QRESYNC, a flag changed elsewhere can take 10 minutes to show, also where CONDSTORE could tell at once. That is step 2 of the [comparison](uid-comparison.md#order-of-work).
+- Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
 - The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
 - One response that the library cannot parse stops its folder until the message is gone.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.

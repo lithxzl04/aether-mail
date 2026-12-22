@@ -37,3 +37,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 ## Comparison instead of scans • 2026-12-22
 
 [ADR-0012](decisions/ADR-0012-comparison.md) approves [finding changes without QRESYNC](design/uid-comparison.md). Its first step is done ([T37](logs/index.md)): a changed flag or a deletion no longer causes a full scan of the folder, and an idle poll lists nothing. CONDSTORE, which iCloud and Gmail have, is not used yet.
+
+## CONDSTORE and Dovecot • 2026-12-22
+
+[ADR-0012](decisions/ADR-0012-comparison.md) is complete ([T38](logs/index.md)). Without confirmed QRESYNC the adapter now uses CONDSTORE where available, checks for deletions by count and compares once a day. Without either extension, the comparison interval stays at ten minutes. [Dovecot with QRESYNC off](research/protocol-trials.md#d36--dovecot-without-qresync) passed in both modes. No hosted account was used. Next is keeping a malformed message from stopping its folder.

@@ -34,7 +34,7 @@ Built in step 3 ([imap.rs](../../crates/daemon/src/mailbox/imap.rs)).
 1. Greeting: OK goes on, BYE is `Interrupted`, and PREAUTH is `Protocol`. No account asks for a login by other means.
 2. CAPABILITY. Without `AUTH=PLAIN` the login is refused. This is what Microsoft's servers will give, because they only accept OAuth.
 3. AUTHENTICATE PLAIN, in one step if the server offers SASL-IR and in two otherwise.
-4. CAPABILITY again, because the list changes with the login. Then ENABLE QRESYNC as today.
+4. CAPABILITY again, because the list changes with the login. Try ENABLE QRESYNC if offered. Only an ENABLED reply confirms it. Use SELECT with CONDSTORE where supported without that confirmation.
 
 |Answer to the login|Result|
 |---|---|
@@ -161,9 +161,12 @@ Each step ends with the usual checks, and only uses loopback servers and synthet
 
 Real accounts still wait for a real profile in backlog I.
 
+## Changes without QRESYNC
+
+iCloud lists QRESYNC after login but does not confirm it, so the adapter works without it there ([D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer)). Gmail has none. Such folders are now [compared](uid-comparison.md) instead of scanned again (T37). The adapter uses CONDSTORE when available (T38). Only the scripted peers and [local Dovecot](../research/protocol-trials.md#d36--dovecot-without-qresync) have been tested.
+
 ## Still open before a real account
 
-- **Changes without QRESYNC.** Corrected on 2026-12-22: iCloud does list QRESYNC after login, but does not confirm it, so the adapter works without it there ([D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer)). Gmail has none. Such folders are now [compared](uid-comparison.md) instead of scanned again (T37). Using CONDSTORE there is the next step.
 - **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
 - **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

@@ -19,3 +19,5 @@
 [W1–8 pre-expansion daemon review](daemon-review.md) · [T9 verification](../logs/index.md) · [T10 W4–6 fixes](../logs/index.md) · [T11 W7](../logs/index.md) · [W1–3 proposal](../design/lock-and-cancellation.md) · [T12 lock and cancellation](../logs/index.md) · [T13 storage interrupt and W9](../logs/index.md)
 
 [W9 design and T14 measurements](../design/inventory-replacement.md)
+
+[T38 IMAP comparison](../logs/index.md) records two fixes. A split flag report could postpone a deletion, and removing a newer message could hide a short listing. [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) covers local Dovecot.

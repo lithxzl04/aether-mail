@@ -45,3 +45,7 @@ Not covered: a stalled disk, one very large body, cancelling a mailbox mutation 
 ## T29 • Loopback JMAP submission
 
 [Submission tests](../../crates/daemon/src/mailbox/tests/wire/submission.rs) use scripted HTTP with the encrypted outbox. Cases include upload size and origin, Bcc handling, cancellation of one recipient, reuse of an existing draft, storing another one when none is exactly the message, stopping at a draft that was already submitted, rejection, rate limits with and without a specific rejection, failed filing, a lost delivery receipt and matching or missing evidence. The session test locks and reopens the profile with a saved 503 pause, checking that the next message has used no attempts. T21 still covers process termination and lock grace through the same outbox driver. JMAP-specific process termination during readback and live servers remain untested.
+
+## T38 • IMAP without confirmed QRESYNC
+
+Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::imap` in the Nix shell. The [TLS fixtures](../../crates/daemon/src/mailbox/tests/imap.rs) check an unconfirmed ENABLE, requests for changed flags only, a daily comparison, clock reversal, interrupted comparisons, changes beyond the report limit, and a deletion alongside a split report. A too-short list stays invalid even if a message that arrived after SELECT was removed. The seeded convergence test alternates CONDSTORE alone and unconfirmed QRESYNC across 20 accounts. [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) covers the separate Dovecot trial.

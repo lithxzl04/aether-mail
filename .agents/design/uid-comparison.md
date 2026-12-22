@@ -1,6 +1,6 @@
 # Finding changes without QRESYNC • approved • 2026-12-22
 
-Approved in [ADR-0012](../decisions/ADR-0012-comparison.md). It changes the [adapter contract](provider-interface.md). Step 1 of the [order of work](#order-of-work) is done ([T37](../logs/index.md)). Evidence is in [D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer).
+Approved in [ADR-0012](../decisions/ADR-0012-comparison.md). It changes the [adapter contract](provider-interface.md). All three steps are done ([T37 and T38](../logs/index.md)). See [D35](../research/protocol-trials.md#d35--what-servers-without-qresync-offer) for server capabilities and [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) for the Dovecot trial.
 
 ## Problem
 
@@ -93,9 +93,9 @@ Transfer, estimated at 41 bytes per message:
 
 ## Order of work
 
-1. Comparison: contract, storage read, daemon and adapter, with way 3. The random fault test runs with it. **Done.** Until step 2, servers with CONDSTORE also go way 3.
-2. Way 2, with a scripted server that answers like iCloud.
-3. A run against Dovecot on loopback, with QRESYNC off, and with CONDSTORE on and off.
+1. Comparison: contract, storage read, daemon and adapter, with way 3. The random fault test runs with it. **Done in T37.**
+2. Way 2, with a scripted server that answers like iCloud. **Done in T38.**
+3. A run against Dovecot on loopback, with QRESYNC off, and with CONDSTORE on and off. **Done in D36.**
 
 Tests have to show: one changed flag writes one row and blocks no queued change, a listing that is cut short or too short deletes nothing, a comparison that stops anywhere converges, a flag changed back in between is noticed, an idle poll sends no FETCH, and a folder with old IDs is scanned once.
 
@@ -106,6 +106,13 @@ Tests have to show: one changed flag writes one row and blocks no queued change,
 - **After a scan** there is always one comparison, because what changed during the scan shows nowhere else.
 - **The time of the last comparison** is when it began, on the wall clock. If the clock was set back, the folder is compared.
 - The daemon hands over 1,000 stored messages at a time and still commits at most 125 changes at once.
+
+## CONDSTORE and comparisons • T38
+
+- A scan keeps the modification sequence number from its first SELECT and counts messages as their subjects arrive. The first poll can use those two values directly. A folder without a usable modification sequence number still needs the comparison after a scan.
+- If the number rises, `UID FETCH` with `CHANGEDSINCE` asks for flags below the saved UIDNEXT. The last page of flags must still check for deletions and the daily comparison, even if there is no new mail. New mail is fetched with its subject before checking the count.
+- If the saved number is missing, the server reports a lower one, or the report exceeds 10,000 changes, a comparison supplies the flags. Its checkpoint waits until the comparison finishes. A move to confirmed QRESYNC from a counted position requires a scan because earlier deletions could be missing.
+- A server can send `VANISHED` even without confirming QRESYNC. Only current removals below the original UIDNEXT can reduce the expected listing size. Likewise an `EXPUNGE` beyond the remaining original message count cannot account for a missing message.
 
 ## Decisions for the user
 

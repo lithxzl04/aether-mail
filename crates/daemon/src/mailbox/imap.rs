@@ -15,7 +15,7 @@ use imap_next::{
     client::{Client, Event, Options},
     imap_types::{
         auth::{AuthMechanism, AuthenticateData},
-        command::{Command, CommandBody, SelectParameter},
+        command::{Command, CommandBody, FetchModifier, SelectParameter},
         core::{Atom, Vec1},
         extensions::enable::CapabilityEnable,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
@@ -45,11 +45,13 @@ const _: () = assert!(STATIC_MAX_LEVEL.into_level().is_none());
 
 /// Bound on one response. The library holds it in memory until it is complete.
 const RESPONSE: u32 = 1 << 20;
-/// Bound on what is held in memory at once: folders, or changes in one QRESYNC report or
+/// Bound on what is held in memory at once: folders, or changes in one flag report or
 /// comparison.
-const HELD: usize = 10_000;
+const HELD: usize = if cfg!(test) { 100 } else { 10_000 };
 /// How long flags may be out of date where only a comparison shows that they changed.
 const COMPARE_EVERY: Duration = Duration::from_secs(600);
+/// The same where the server says so itself, in case it leaves something out.
+const COMPARE_ANYWAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longer subjects are cut, so that a full page stays under the page cap.
 const SUBJECT: usize = 4096;
 /// IMAP system flags and the names JMAP gives them.
@@ -78,7 +80,7 @@ pub struct Imap {
 #[derive(Clone, Copy, PartialEq)]
 struct Spot {
     epoch: u32,
-    /// Zero without QRESYNC.
+    /// Zero without QRESYNC and CONDSTORE.
     modseq: u64,
     next: u32,
     /// Without QRESYNC, how many messages are below `next`. A server with another number has
@@ -104,7 +106,7 @@ struct Selected {
 /// continues at `at`.
 struct Ahead {
     at: Spot,
-    /// The rest of a QRESYNC report, or the deletions that a comparison found. It has no
+    /// The rest of a server report, or the deletions that a comparison found. It has no
     /// checkpoint inside, so `at` stays until it ends.
     report: IntoIter<(u32, Item)>,
     /// Messages that a comparison found and that are not stored.
@@ -115,15 +117,17 @@ struct Ahead {
     end: u32,
     /// The tag of a running FETCH whose responses are still being read.
     fetch: Option<String>,
+    /// Without QRESYNC, new messages are counted.
+    count_new: bool,
     /// Whether another number of messages calls for a comparison. Not after there was one.
-    counted: bool,
+    check_count: bool,
     comparison: Comparison,
 }
 
 /// What a page is for.
 enum Way<'a> {
     Scan,
-    /// Compares if the last comparison is this old.
+    /// Without CONDSTORE it compares if the last comparison is this old.
     Delta {
         every: Duration,
     },
@@ -163,7 +167,10 @@ struct Connection {
     tags: u32,
     /// A command has not completed. After a dropped call the next one must not start.
     busy: bool,
+    /// The server confirmed QRESYNC, so it reports changed flags and deletions.
     qresync: bool,
+    /// It has CONDSTORE, so it reports changed flags, but no deletions.
+    condstore: bool,
     selected: Option<Selected>,
     ahead: Option<Ahead>,
 }
@@ -263,6 +270,17 @@ impl Message {
     }
 }
 
+/// The first and last UID of a VANISHED range.
+fn bounds(range: &Sequence) -> Result<(u32, u32)> {
+    match range {
+        Sequence::Single(SeqOrUid::Value(n)) => Ok((n.get(), n.get())),
+        Sequence::Range(SeqOrUid::Value(a), SeqOrUid::Value(b)) => {
+            Ok((a.min(b).get(), a.max(b).get()))
+        }
+        _ => Err(Protocol),
+    }
+}
+
 fn marks(flags: BTreeSet<String>) -> Marks {
     Marks {
         flags,
@@ -320,6 +338,7 @@ impl Connection {
             tags: 0,
             busy: false,
             qresync: false,
+            condstore: false,
             selected: None,
             ahead: None,
         };
@@ -334,7 +353,9 @@ impl Connection {
         }
         this.login(&server.user, password).await?;
         // The list changes with the login.
-        if this.capabilities().await?.contains(&Capability::QResync) {
+        let offered = this.capabilities().await?;
+        this.condstore = offered.contains(&Capability::CondStore);
+        if offered.contains(&Capability::QResync) {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
             let mut enabled = false;
@@ -345,7 +366,10 @@ impl Connection {
                 Ok(())
             })
             .await?;
+            // iCloud says OK without this line. What it then reports is not trusted (ADR-0012),
+            // but QRESYNC includes CONDSTORE.
             this.qresync = enabled;
+            this.condstore = true;
         }
         Ok(this)
     }
@@ -454,8 +478,23 @@ impl Connection {
             match self.event().await? {
                 Event::CommandSent { .. } => {}
                 Event::DataReceived { data } => {
-                    if let (Data::Expunge(_), Some(selected)) = (&data, &mut self.selected) {
-                        selected.exists = selected.exists.saturating_sub(1);
+                    if let Some(selected) = &mut self.selected {
+                        // Only removals from the original selection can shorten its list.
+                        match &data {
+                            Data::Expunge(n) if n.get() <= selected.exists => selected.exists -= 1,
+                            Data::Vanished {
+                                earlier: false,
+                                known_uids,
+                            } => {
+                                for range in known_uids.0.as_ref() {
+                                    let (a, b) = bounds(range)?;
+                                    let end = b.min(selected.next - 1) + 1;
+                                    selected.exists =
+                                        selected.exists.saturating_sub(end.saturating_sub(a));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     return Ok(Reply::Data(data));
                 }
@@ -507,6 +546,9 @@ impl Connection {
                 known_uids: None,
                 seq_match_data: None,
             });
+        } else if self.condstore && !self.qresync {
+            // This also turns CONDSTORE on (RFC 7162 §3.1).
+            parameters.push(SelectParameter::CondStore);
         }
         let mailbox = Name::try_from(folder.to_owned()).map_err(|_| AccessLost)?;
         let tag = self.send(CommandBody::Select {
@@ -520,7 +562,7 @@ impl Connection {
             match self.reply(&tag).await? {
                 Reply::Code(Code::UidValidity(n)) => epoch = Some(n.get()),
                 Reply::Code(Code::UidNext(n)) => next = Some(n.get()),
-                Reply::Code(Code::HighestModSeq(n)) if self.qresync => modseq = n.get(),
+                Reply::Code(Code::HighestModSeq(n)) if self.condstore => modseq = n.get(),
                 Reply::Code(Code::PermanentFlags(list)) => {
                     let any = list.contains(&FlagPerm::Asterisk);
                     let known = names(list.iter().filter_map(|flag| match flag {
@@ -532,14 +574,8 @@ impl Connection {
                 Reply::Code(_) => {}
                 Reply::Data(Data::Exists(n)) => exists = Some(n),
                 Reply::Data(Data::Vanished { known_uids, .. }) if resync.is_some() => {
-                    for range in known_uids.0 {
-                        let (a, b) = match range {
-                            Sequence::Single(SeqOrUid::Value(n)) => (n.get(), n.get()),
-                            Sequence::Range(SeqOrUid::Value(a), SeqOrUid::Value(b)) => {
-                                (a.min(b).get(), a.max(b).get())
-                            }
-                            _ => return Err(Protocol),
-                        };
+                    for range in known_uids.0.as_ref() {
+                        let (a, b) = bounds(range)?;
                         // A server without the history may name every UID that is not in use.
                         if (b - a) as usize >= HELD - report.len().min(HELD) {
                             return Err(Expired);
@@ -580,6 +616,31 @@ impl Connection {
             permanent,
         });
         Ok(report.into_iter().collect())
+    }
+
+    /// The flags below `at.next` that changed after `at.modseq`. `None` if there are too many
+    /// to hold, which a comparison does not have to.
+    async fn changed(&mut self, at: Spot) -> Result<Option<Vec<(u32, Item)>>> {
+        let since = at.modseq.try_into().map_err(|_| Protocol)?;
+        let mut command = fetch(1, at.next - 1, false)?;
+        if let CommandBody::Fetch { modifiers, .. } = &mut command {
+            modifiers.push(FetchModifier::ChangedSince(since));
+        }
+        let mut report = BTreeMap::new();
+        self.run(command, |data| {
+            if let Data::Fetch { items, .. } = data
+                && let message = Message::new(items)
+                // Without a UID it is a change made just now. It has a later modseq.
+                && let (Some(uid), Some(flags)) = (message.uid, message.flags)
+                && uid < at.next
+                && report.len() <= HELD
+            {
+                report.insert(uid, Item::Mark(marks(flags)));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok((report.len() <= HELD).then(|| report.into_iter().collect()))
     }
 
     /// Reads the list up to the next message that has its turn.
@@ -693,12 +754,15 @@ impl Connection {
                 return Err(Expired);
             }
         }
+        let selected = self.selected.as_ref().ok_or(Interrupted)?;
         // The server ended its list with OK, but left out messages it says it has.
-        if listing.named < self.selected.as_ref().ok_or(Interrupted)?.exists {
+        if listing.named < selected.exists {
             return Err(Protocol);
         }
-        ahead.counted = false;
+        ahead.check_count = false;
         ahead.settled = Some(Spot {
+            // The list is newer than this.
+            modseq: selected.modseq,
             // A message that never gets a text counts too, or every poll would compare again.
             count: listing.stored - listing.gone.len() as u32 + listing.missing.len() as u32,
             compared: if listing.stale { 0 } else { listing.began },
@@ -749,11 +813,11 @@ impl Connection {
         if let Some(settled) = ahead.settled.take_if(|_| !split) {
             ahead.at = settled;
         }
-        if split || !changes.is_empty() {
-            let more = split || ahead.at.next < ahead.end;
+        // The last flags page may still need a comparison, even with no new mail.
+        if split || (!changes.is_empty() && ahead.at.next < ahead.end) {
             let cursor = ahead.at.token();
-            self.ahead = more.then_some(ahead);
-            let coverage = Coverage::Delta { cursor, more };
+            self.ahead = Some(ahead);
+            let coverage = Coverage::Delta { cursor, more: true };
             let changes = named(changes);
             return Ok(Batch { coverage, changes });
         }
@@ -777,7 +841,7 @@ impl Connection {
                         return Err(Protocol);
                     }
                     ahead.at.next = uid + 1;
-                    if ahead.at.modseq == 0 {
+                    if ahead.count_new {
                         ahead.at.count = ahead.at.count.saturating_add(1);
                     }
                     changes.push((uid, Item::Put(subject, marks(flags))));
@@ -795,7 +859,7 @@ impl Connection {
         let exists = self.selected.as_ref().ok_or(Interrupted)?.exists;
         let due = match ahead.comparison {
             Comparison::Due => true,
-            _ => ahead.counted && exists != ahead.at.count,
+            _ => ahead.check_count && exists != ahead.at.count,
         };
         let cursor = ahead.at.token();
         let after = String::new();
@@ -831,37 +895,62 @@ impl Connection {
     /// Opens the folder at a position, or at its beginning.
     async fn start(&mut self, folder: &str, at: Option<Spot>, way: &Way<'_>) -> Result<Ahead> {
         let since = at.filter(|_| !matches!(way, Way::Scan));
-        let report = self.select(folder, since).await?;
+        let mut report = self.select(folder, since).await?;
         let selected = self.selected.as_ref().ok_or(Interrupted)?;
         let (epoch, modseq, end) = (selected.epoch, selected.modseq, selected.next);
+        // QRESYNC reports deletions. Otherwise the messages are counted.
+        let count_new = !(self.qresync && modseq > 0);
+        let now = since_1970().as_secs();
         let at = at.unwrap_or(Spot {
             epoch,
             modseq,
             next: 1,
             count: 0,
-            compared: 0,
+            // With CONDSTORE, what changes during the scan shows in the modseq and the number.
+            compared: if count_new && modseq > 0 { now } else { 0 },
         });
-        // A position from before QRESYNC came or went has nothing to compare with.
-        let known = at.epoch == epoch && at.next <= end && at.modseq <= modseq;
-        if !known || (at.modseq == 0) != (modseq == 0) {
+        let mut known = at.epoch == epoch && at.next <= end;
+        if self.qresync {
+            // A position from before QRESYNC came or went has nothing to compare with, and a
+            // counted one may still miss deletions that the server will not report again.
+            known &= at.modseq <= modseq && (at.modseq == 0) == (modseq == 0);
+            known &= count_new || (at.count, at.compared) == (0, 0);
+        }
+        if !known {
             return Err(Expired);
         }
-        let counted = modseq == 0 && since.is_some();
-        let old = |every: &Duration| {
-            // Also if the clock was set back.
-            let age = since_1970().as_secs().checked_sub(at.compared);
-            age.is_none_or(|age| age >= every.as_secs())
-        };
-        let due = matches!(way, Way::Delta { every } if counted && old(every));
+        let check_count = count_new && since.is_some();
+        // Also if the clock was set back.
+        let age = now.checked_sub(at.compared).map(Duration::from_secs);
+        let old = |limit| age.is_none_or(|age| age >= limit);
+        // Whether only a comparison shows which flags changed since `at.modseq`.
+        let mut blind = false;
+        let due = check_count
+            && match way {
+                Way::Delta { every } if modseq == 0 => old(*every),
+                _ if at.modseq > 0 && at.modseq < modseq && at.next > 1 => {
+                    let changed = self.changed(at).await?;
+                    blind = changed.is_none();
+                    report = changed.unwrap_or_default();
+                    blind || old(COMPARE_ANYWAY)
+                }
+                _ => {
+                    // The modseq gets lower if the message that had it was deleted.
+                    blind = at.modseq == 0 || at.modseq > modseq;
+                    blind || old(COMPARE_ANYWAY)
+                }
+            };
         Ok(Ahead {
             at,
             report: report.into_iter(),
             missing: Vec::new(),
-            // A scan's cursor dates from its start.
-            settled: since.map(|_| Spot { modseq, ..at }),
+            // A scan's cursor dates from its start, and a comparison that stands in for the
+            // report has to end first.
+            settled: since.filter(|_| !blind).map(|_| Spot { modseq, ..at }),
             end,
             fetch: None,
-            counted,
+            count_new,
+            check_count,
             comparison: if due {
                 Comparison::Due
             } else {

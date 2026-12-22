@@ -177,3 +177,21 @@ T37 • 2026-12-22 • Comparison with the stored messages, step 1 of [finding c
 **Deliberate faults** in a scratch copy each failed a test: accepting a list that is too short, deleting a message named out of turn, not comparing again after one, not counting messages without a text, ignoring the number of messages, forgetting Aether's own change, IDs without padding, a comparison that may stand still, saving the time of the comparison too early, not counting removed messages, giving up after one request for missing texts, comparing at every poll, and never comparing by time.
 
 Not tested: a real server, a large folder over a real connection, and memory use.
+
+T38 • 2026-12-22 • [CONDSTORE and comparisons](../design/uid-comparison.md#condstore-and-comparisons--t38), steps 2 and 3 of ADR-0012 at base 5839d71.
+
+- `nix flake check --cores 2 --no-write-lock-file -L` and `nix build --no-link --cores 2 --no-write-lock-file --print-out-paths --print-build-logs` passed. The configured builder ran 116 tests and built `zvmx2yhdzyxyydl6a01z5p86312hg1gl-aetherd`. The packaged sources, workspace manifest and lockfile matched the working tree.
+- In `nix develop --offline --no-write-lock-file`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed. Both runs covered 8 core, 25 storage and 83 daemon tests with one storage measurement ignored. After the temporary trials, the workspace sources were touched to force a local rebuild on the shared external target disk.
+- `cargo audit` refreshed the advisory database and found no vulnerabilities in 172 dependencies. The known warning for unmaintained chrono 0.4.46 remains. No change to dependencies, schema or public interfaces.
+
+**Regressions.** The new four-flag test failed on the original changes. The last page returned early with a deleted fifth message still stored. The last page now checks whether the folder needs a comparison. Another test rejects a short listing even if a newer message was removed by EXPUNGE or VANISHED.
+
+**Deliberate faults.** Seven targeted tests passed in a scratch copy before injection. Each of these 14 changes made its test fail individually. Tests use a 100-entry limit for reports and differences, compared with 10,000 in the daemon.
+
+- Accept unconfirmed QRESYNC, reuse a counted cursor with confirmed QRESYNC, omit CHANGEDSINCE, skip counting messages, ignore a count mismatch or stop after the last flags page.
+- Skip the daily check, ignore clock reversal, advance a checkpoint before a replacement comparison finishes, lose an oversized report or advance a split report early.
+- Count removals of newer messages by EXPUNGE or VANISHED, or ignore VANISHED entirely.
+
+Two early injection attempts were ineffective. One still requested another page and one source replacement missed after an earlier edit. The final run checked that each fault was present and reproduced the old end-of-report behavior.
+
+**Dovecot.** [D36](../research/protocol-trials.md#d36--dovecot-without-qresync) passed with QRESYNC off and CONDSTORE on and off. Hosted providers, large mailboxes and memory use remain untested.
