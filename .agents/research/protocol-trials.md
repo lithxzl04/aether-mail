@@ -457,3 +457,18 @@ It ran once with QRESYNC and once without (`imap_capability { QRESYNC = no, COND
 Dovecot adds the keyword `$HasNoAttachment` by itself, which is stored like any other flag.
 
 Not covered: large folders, a long report, a lost connection, SASL without an initial response, and any hosted provider.
+
+## D33 • The JMAP adapter against Stalwart
+
+2026-12-22 • First run of the [adapter](../../crates/daemon/src/mailbox/jmap.rs) and its [submission](../../crates/daemon/src/mailbox/jmap/submission.rs) against a server that is not ours: Stalwart 0.15.5 from the pinned nixpkgs, as a normal user, with TLS, the test certificate and one synthetic user. Server and test ran in a network namespace with nothing but loopback. High confidence for Stalwart in this setup, none for other servers. The trial was a temporary test in a copy of the tree and is not kept. It used the real sync task, store and outbox. A second client in Python changed the mailbox in between and read the results.
+
+- **Discovery and login:** the server redirects to `/jmap/session` and gives absolute addresses. A wrong password was `LoginRefused`. Only Basic was tried, not a token.
+- **Reading:** seven messages in pages of three, and one delta with a flag, a deletion and a new message. What was stored matched the server each time.
+- **Writing:** setting and clearing a system flag and adding the keyword `work/x~y` arrived. A change to a message that does not exist was refused as gone.
+- **Sending did not work at first.** The draft gets another blob ID than the upload it was made from, with the same size. RFC 8620 §6.1 allows that, but the adapter wanted the same ID in the receipt, so every send was deferred. It now checks the size only. After that a message was accepted, filed in Sent and, by the server's log, delivered.
+- **A lost reply** was simulated by dropping it in the adapter. The server had accepted the message, but its submission list was empty, so the result stayed unknown and nothing was sent again. That is the safe result D29 expects. At such a server a lost reply always ends with the user.
+- **Finding a draft again** by Message-ID gave nothing, even 3 seconds later. An interrupted attempt therefore leaves its draft behind and stores another one. A server that does find it, but with another blob ID, would defer every further attempt.
+
+**Setting it up:** the user needs an address in a domain with a real ending. The server rejects an identity for `example.test`, and it makes none by itself. Without a matching identity the adapter does not send.
+
+Not covered: a token, relative addresses and subdomains (scripted only), a server that pauses, large mailboxes, and any hosted provider.

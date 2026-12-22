@@ -108,7 +108,7 @@ Attachments and message bodies on demand need their own design before `content` 
 
 ## JMAP over loopback
 
-[D28](../research/protocol-trials.md#d28--jmap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/jmap.rs) in daemon tests. Its only constructor accepts a loopback port and a fixed JMAP account ID. Discovery must return that same account with Mail capability and an API URL on the same origin. The single scope is the account's Email collection. IDs are stored as `accountId/emailId` and membership lives in `Marks`, so a move is one update.
+[D28](../research/protocol-trials.md#d28--jmap-in-the-daemon-tests) implements the [Mailbox adapter](../../crates/daemon/src/mailbox/jmap.rs) in daemon tests. Since step 4 of the [connection design](connections.md#jmap-discovery-and-login) it connects with TLS, logs in with a password or a token and takes the primary mail account from discovery, also in the tests. [D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) tried it against Stalwart. The account needs the Mail capability. The single scope is the account's Email collection. IDs are stored as `accountId/emailId` and membership lives in `Marks`, so a move is one update.
 
 The first empty Email/get captures the Email state. Email/query sorts by receivedAt and continues from `anchor:state`. Only a complete scan publishes the state. A short page respects a server-clamped limit. Email/changes requests at most the smaller of the driver limit and maxObjectsInGet. Each call has a single method. A change in session state discards the uncommitted read page and allows one replay from its original position under fresh limits. A changed session never triggers a write replay.
 

@@ -47,7 +47,7 @@ fn prepare() -> Vec<Value> {
         query("Email/query", &[]),
         reply(
             "Email/import",
-            json!({"newState":"draft","created":{"out":{"id":"M","blobId":"blob","size":MESSAGE.len()}}}),
+            json!({"newState":"draft","created":{"out":{"id":"M","blobId":"stored","size":MESSAGE.len()}}}),
         ),
     ]
 }
@@ -263,6 +263,21 @@ fn lost_submission_needs_specific_positive_evidence_and_never_replays() {
                 json!({"emailIds":["M"],"identityIds":["me"]})
             );
         }
+        // Another account is the primary one by the time of the check. The same ids would name
+        // something else there, so it is not asked.
+        enqueue(&bench, 7, MESSAGE).await;
+        let mut other = capable();
+        other["primaryAccounts"][MAIL] = json!("b");
+        other["accounts"]["b"] = other["accounts"]["a"].clone();
+        let mut script = prepare();
+        script.push(json!("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"));
+        script.push(other);
+        let (mut transport, server) = peer(script).await;
+        let step = outbox::send_one(7, &mut transport, &bench.outbox()).await;
+        assert!(matches!(step, Step::Failed(Failure::AccessLost)));
+        server.await.unwrap();
+        let state = |s: &mut Store| Ok(s.outbox(7)?[0].recipients[0].state);
+        assert_eq!(bench.db(7).ask(state).await.unwrap(), Unknown);
     });
 }
 
@@ -295,6 +310,12 @@ fn draft_reuse_checks_blob_and_previous_submissions() {
                 expected == Accepted
             );
         }
+        // The server changed the message while it stored it.
+        let mut script = prepare();
+        let import = script.last_mut().unwrap();
+        import["methodResponses"][0][1]["created"]["out"]["size"] = json!(MESSAGE.len() + 1);
+        let calls = attempt(&bench, 4, script, Deferred).await;
+        assert_eq!(calls.last().unwrap()[0], "Email/import");
     });
 }
 
@@ -358,7 +379,7 @@ fn a_submission_pause_survives_restart_and_holds_sync_before_the_next_claim() {
         let (port, server) = serve(script).await;
         tokio::task::spawn_blocking(move || {
             for _ in 0..2 {
-                let adapter = || Jmap::loopback(port, "a");
+                let adapter = || jmap("localhost", port, false);
                 let session = Session::unlock(dir.clone(), pass(), vec![(1, adapter())], |_| {
                     Ok(vec![(1, adapter())])
                 })

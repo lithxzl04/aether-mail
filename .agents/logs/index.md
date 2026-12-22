@@ -133,3 +133,13 @@ T33 • 2026-12-22 • IMAP over TLS with a password login ([design](../design/c
 **Real server.** [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot): Dovecot 2.4.5 on loopback, with and without QRESYNC.
 
 Not tested: a hosted provider, a suspended computer (only a silent server), and flushing TLS data that the socket did not take at once.
+
+T34 • 2026-12-22 • JMAP over TLS with discovery and login ([design](../design/connections.md#jmap-discovery-and-login)), at base 835e878. `nix flake check --cores 2 --no-write-lock-file` passed, and its build ran 102 tests (8 core, 25 storage, 69 daemon, one storage measurement ignored) → cv1apvnj74a1bfjx49j8cjb0aj17gm3q-aetherd, on the remote builder. The built source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 102 tests in `nix develop` passed. A fresh `cargo audit` found no vulnerabilities in 172 packages and the known chrono warning. The lockfile gained the 14 packages that the design expected. The installed daemon still has 71 third-party packages, without reqwest, imap-next or ring.
+
+**Tests.** All JMAP tests now use TLS, and the scripted server checks the login on every request. New ones cover which addresses may get the login, redirects and their limit, addresses relative to where the session was found, Basic and Bearer, 401 at discovery and during a session, a missing or changed primary account, a certificate for another name (the server gets no request), and a session kept from the last round.
+
+**Deliberate faults** in a scratch copy each failed a test: a subdomain check without the dot, a redirect followed unchecked, an address resolved against the wrong base, an upload without the login, no short limit on a kept session, a change sent on a kept session, evidence from another account, a stored draft of another size, and the old demand for the same blob ID. The limit for one call was 20 seconds instead of 5 minutes in that copy. The first version of the evidence test could not have noticed its fault and was rewritten.
+
+**Real server.** [D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart): Stalwart 0.15.5 on loopback. It found that no message could be sent there, which is fixed.
+
+Not tested: a hosted provider, a token at a real server, a host with several addresses, and a suspended computer (only a silent server).

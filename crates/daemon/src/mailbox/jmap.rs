@@ -1,13 +1,17 @@
-//! JMAP Mail over loopback only. One Email state per account, with mailbox membership in
-//! Marks. See ADR-0009 and trials D15–27. No credentials or provider URLs in this trial.
+//! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
+//! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    Batch, Coverage, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES, Position, Refusal,
-    Written,
+    Batch, CALL_LIMIT, Coverage, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES, Position,
+    Refusal, Written,
 };
-use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol};
-use reqwest::{Client, RequestBuilder, Url, header, redirect, retry};
+use crate::tls::{self, CONNECT_LIMIT};
+use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
+use aether_storage::Server;
+use reqwest::{Client, RequestBuilder, Response, Url, header, redirect, retry};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, mem, sync::Arc, time::Duration};
+use tokio_rustls::rustls::ClientConfig;
+use zeroize::Zeroizing;
 
 mod submission;
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
@@ -15,23 +19,40 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
 pub(super) const PAGES_PER_ROUND: usize = 256;
+const REDIRECTS: usize = 3;
 
 type Result<T> = std::result::Result<T, Failure>;
 
 pub(super) struct Jmap {
-    port: u16,
-    account: String,
+    tls: Arc<ClientConfig>,
+    login: Arc<Login>,
     session: Option<Session>,
     pages_left: usize,
     failure: Option<Failure>,
 }
 
+/// Every request needs it.
+struct Login {
+    server: Server,
+    secret: Zeroizing<String>,
+    /// `secret` is an access token.
+    token: bool,
+}
+
 struct Session {
     http: Client,
+    login: Arc<Login>,
+    /// The address made from the account's settings. It decides where the login may go.
+    home: Url,
+    /// Where the session was found. Relative addresses start here.
+    base: Url,
     api: Url,
     account: String,
     state: String,
     stale: bool,
+    /// Kept from the last round. A connection that died while the computer slept gives no
+    /// other sign than silence.
+    idle: bool,
     max_get: usize,
     max_request: usize,
     writable: bool,
@@ -86,28 +107,41 @@ fn marks(email: &Value) -> Result<Marks> {
     })
 }
 
-// D26. Measure both dates on the server clock and reject ambiguous headers.
+/// A header that must not be ambiguous.
+fn one(headers: &header::HeaderMap, name: header::HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+// D26. Measure both dates on the server clock.
 fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
-    let one = |name| {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next()?.to_str().ok()?;
-        values.next().is_none().then_some(value)
-    };
     if !headers.contains_key(header::RETRY_AFTER) {
         return Some(Duration::ZERO);
     }
-    let value = one(header::RETRY_AFTER)?;
+    let value = one(headers, header::RETRY_AFTER)?;
     if value.bytes().all(|b| b.is_ascii_digit()) {
         let wait = Duration::from_secs(value.parse().ok()?);
         return (wait.as_millis() <= i64::MAX as u128).then_some(wait);
     }
-    let sent = httpdate::parse_http_date(one(header::DATE)?).ok()?;
+    let sent = httpdate::parse_http_date(one(headers, header::DATE)?).ok()?;
     let until = httpdate::parse_http_date(value).ok()?;
     Some(until.duration_since(sent).unwrap_or_default())
 }
 
+async fn send(request: RequestBuilder) -> Result<Response> {
+    let sent = request.send().await;
+    sent.map_err(|error| match tls::untrusted(&error) {
+        true => Untrusted,
+        false => Interrupted,
+    })
+}
+
 async fn exchange(request: RequestBuilder) -> Result<Value> {
-    let mut response = request.send().await.map_err(|_| Interrupted)?;
+    decode(send(request).await?).await
+}
+
+async fn decode(mut response: Response) -> Result<Value> {
     match response.status().as_u16() {
         200 => {}
         401 => return Err(LoginRefused),
@@ -136,30 +170,64 @@ async fn exchange(request: RequestBuilder) -> Result<Value> {
 }
 
 impl Jmap {
-    pub(super) fn loopback(port: u16, account: &str) -> Self {
+    /// Opens no connection. `token` says that the secret is an access token.
+    pub(super) fn new(
+        tls: Arc<ClientConfig>,
+        server: Server,
+        secret: Zeroizing<String>,
+        token: bool,
+    ) -> Self {
         Self {
-            port,
-            account: account.to_owned(),
+            tls,
+            login: Arc::new(Login {
+                server,
+                secret,
+                token,
+            }),
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,
         }
     }
 
-    async fn connect(&mut self, folder: &str) -> Result<&mut Session> {
-        if folder != self.account {
-            return Err(AccessLost);
-        }
+    async fn connect(&mut self) -> Result<&mut Session> {
         if self.session.as_ref().is_none_or(|s| s.stale) {
-            self.session = Some(Session::discover(self.port, folder).await?);
+            self.session = Some(Session::discover(&self.tls, &self.login).await?);
         }
         self.session.as_mut().ok_or(Interrupted)
     }
+
+    async fn enter(&mut self, folder: &str) -> Result<&mut Session> {
+        let session = self.connect().await?;
+        // The login may have another account by now.
+        (session.account == folder)
+            .then_some(session)
+            .ok_or(AccessLost)
+    }
 }
 
-fn endpoint(origin: &Url, value: &str) -> Result<Url> {
-    let url = Url::parse(value).map_err(|_| Protocol)?;
-    if url.origin() != origin.origin()
+impl Login {
+    fn sign(&self, request: RequestBuilder) -> RequestBuilder {
+        // The library does not wipe the header it makes.
+        match self.token {
+            true => request.bearer_auth(self.secret.as_str()),
+            false => request.basic_auth(&self.server.user, Some(self.secret.as_str())),
+        }
+    }
+}
+
+/// An address from the server, if the login may go there: by HTTPS to the account's host or a
+/// subdomain of it, on the account's port.
+pub(super) fn endpoint(home: &Url, base: &Url, value: &str) -> Result<Url> {
+    let url = base.join(value).map_err(|_| Protocol)?;
+    // An IP address is not a domain, so it has no subdomains.
+    let below = home.domain().zip(url.domain()).is_some_and(|(home, host)| {
+        host.strip_suffix(home)
+            .is_some_and(|start| start.ends_with('.'))
+    });
+    if url.scheme() != "https"
+        || !(below || url.host_str() == home.host_str())
+        || url.port_or_known_default() != home.port_or_known_default()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -170,21 +238,42 @@ fn endpoint(origin: &Url, value: &str) -> Result<Url> {
 }
 
 impl Session {
-    async fn discover(port: u16, account: &str) -> Result<Self> {
-        if !id(account) {
-            return Err(AccessLost);
-        }
+    async fn discover(tls: &Arc<ClientConfig>, login: &Arc<Login>) -> Result<Self> {
+        // Unlike IMAP and SMTP, all addresses of the host share the limit for connecting.
         let http = Client::builder()
+            .tls_backend_preconfigured(ClientConfig::clone(tls))
+            .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
             .retry(retry::never())
-            .timeout(super::CALL_LIMIT)
+            .connect_timeout(CONNECT_LIMIT)
+            .timeout(CALL_LIMIT)
             .build()
             .map_err(|_| Interrupted)?;
-        let origin = Url::parse(&format!("http://127.0.0.1:{port}/.well-known/jmap"))
-            .map_err(|_| Protocol)?;
-        let doc = exchange(http.get(origin.clone())).await?;
-        let api = endpoint(&origin, string(&doc["apiUrl"])?)?;
+        let Server { host, port, .. } = &login.server;
+        let home =
+            Url::parse(&format!("https://{host}:{port}/.well-known/jmap")).map_err(|_| Protocol)?;
+        let mut base = home.clone();
+        let mut redirects = 0;
+        let doc = loop {
+            let response = send(login.sign(http.get(base.clone()))).await?;
+            if !response.status().is_redirection() {
+                break decode(response).await?;
+            }
+            redirects += 1;
+            if redirects > REDIRECTS {
+                return Err(Protocol);
+            }
+            let next = one(response.headers(), header::LOCATION).ok_or(Protocol)?;
+            base = endpoint(&home, &base, next)?;
+        };
+        let api = endpoint(&home, &base, string(&doc["apiUrl"])?)?;
+        // shortcut: a login without a primary mail account cannot connect. Let the user choose
+        // one if a server turns up that names none.
+        let account = doc["primaryAccounts"][MAIL].as_str().ok_or(AccessLost)?;
+        if !id(account) {
+            return Err(Protocol);
+        }
         let remote = &doc["accounts"][account];
         if !doc["capabilities"][MAIL].is_object()
             || !remote["accountCapabilities"][MAIL].is_object()
@@ -209,10 +298,14 @@ impl Session {
         };
         Ok(Self {
             http,
+            login: login.clone(),
+            home,
+            base,
             api,
             account: account.to_owned(),
             state: string(&doc["state"])?.to_owned(),
             stale: false,
+            idle: false,
             max_get: positive("maxObjectsInGet")? as usize,
             max_request: positive("maxSizeRequest")? as usize,
             writable: !remote["isReadOnly"].as_bool().ok_or(Protocol)?,
@@ -233,11 +326,9 @@ impl Session {
         if body.len() > self.max_request.min(PAGE_BYTES) {
             return Err(Protocol);
         }
-        Ok(self
-            .http
-            .post(self.api.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body))
+        let request = self.http.post(self.api.clone());
+        let request = request.header(header::CONTENT_TYPE, "application/json");
+        Ok(self.login.sign(request).body(body))
     }
 
     // A changed session invalidates a read. A valid write receipt still counts (D18, D19).
@@ -274,7 +365,11 @@ impl Session {
     }
 
     async fn read(&mut self, method: &str, args: Value) -> Result<Value> {
-        let envelope = exchange(self.request(method, args)?).await?;
+        let mut request = self.request(method, args)?;
+        if mem::take(&mut self.idle) {
+            request = request.timeout(CONNECT_LIMIT);
+        }
+        let envelope = exchange(request).await?;
         let (error, reply) = self.unpack(envelope, method)?;
         if self.stale {
             return Err(Interrupted);
@@ -431,7 +526,7 @@ impl Session {
         };
         let envelope = match exchange(request).await {
             Ok(reply) => reply,
-            Err(failure @ (Paused(_) | LoginRefused | AccessLost)) => {
+            Err(failure @ (Paused(_) | LoginRefused | AccessLost | Untrusted)) => {
                 return Written::NotSent(failure);
             }
             Err(_) => return Written::Unknown,
@@ -489,10 +584,12 @@ fn email_id<'a>(folder: &str, remote: &'a str) -> Option<&'a str> {
 
 impl Mailbox for Jmap {
     async fn folders(&mut self) -> Result<Vec<String>> {
-        let account = self.account.clone();
-        self.connect(&account).await?;
         self.pages_left = PAGES_PER_ROUND;
-        Ok(vec![account])
+        // Every round starts here.
+        let kept = self.session.as_ref().is_some_and(|s| !s.stale);
+        let session = self.connect().await?;
+        session.idle = kept;
+        Ok(vec![session.account.clone()])
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
@@ -501,7 +598,7 @@ impl Mailbox for Jmap {
         }
         self.pages_left = self.pages_left.checked_sub(1).ok_or(Interrupted)?;
         for attempt in 0..2 {
-            let session = self.connect(folder).await?;
+            let session = self.enter(folder).await?;
             let size = limit.min(session.max_get);
             let page = match from {
                 Position::Start => session.scan(None, size).await,
@@ -524,7 +621,12 @@ impl Mailbox for Jmap {
         let Some(key) = email_id(folder, &change.id).filter(|_| keyword(&change.flag)) else {
             return Written::Refused(Refusal::Invalid);
         };
-        match self.connect(folder).await {
+        // A change lost in a dead connection may have happened, and the user might have to
+        // settle it. So it never goes first on an old one.
+        if self.session.as_ref().is_some_and(|s| s.idle) {
+            self.session = None;
+        }
+        match self.enter(folder).await {
             Ok(session) => session.set(key, change).await,
             Err(error) => Written::NotSent(error),
         }
@@ -532,7 +634,7 @@ impl Mailbox for Jmap {
 
     async fn observe(&mut self, folder: &str, remote: &str) -> Result<Option<Marks>> {
         let key = email_id(folder, remote).ok_or(Protocol)?;
-        let session = self.connect(folder).await?;
+        let session = self.enter(folder).await?;
         match session.get(&[key], false).await?.pop() {
             Some((_, Item::Mark(marks))) => Ok(Some(marks)),
             Some((_, Item::Gone)) => Ok(None),

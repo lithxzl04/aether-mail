@@ -1,6 +1,6 @@
 # Production connections: TLS, login and server pauses • approved • 2026-12-22
 
-Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 to 3 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 to 4 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
 Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
 
@@ -25,7 +25,7 @@ Built in step 2 ([tls.rs](../../crates/daemon/src/tls.rs)), and used by the adap
 - Without any authority in the store every connection fails, and the account says so.
 - Revoked certificates are not detected. That is already true for SMTP, and rustls-platform-verifier would not change it on Linux.
 
-Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. The first command on a connection kept from the last round also gets 30 seconds instead of 5 minutes, because a connection that died during suspend gives no other sign.
+Each address of a host gets 30 seconds for TCP and TLS together, like SMTP. **JMAP differs:** reqwest gives all addresses of a host 30 seconds together, and does not try the next one after a failed TLS handshake. The first command on a connection kept from the last round also gets 30 seconds instead of 5 minutes, because a connection that died during suspend gives no other sign.
 
 ## IMAP login
 
@@ -50,16 +50,22 @@ A server with a passing fault and no code therefore stops the account until the 
 
 ## JMAP discovery and login
 
+Built in step 4 ([jmap.rs](../../crates/daemon/src/mailbox/jmap.rs)), in daemon tests only until step 5.
+
 1. The user enters the host, such as `api.fastmail.com`. There is no DNS SRV lookup: it needs a resolver library, and unauthenticated DNS would then choose who gets the secret.
 2. GET `/.well-known/jmap` with the credentials, following at most three redirects by hand.
-3. Take the account from `primaryAccounts` for mail. Today the tests pass a fixed one.
+3. Take the account from `primaryAccounts` for mail. A login without one cannot connect. If the server names another account later, that one syncs and sends, and the first one's mail stays as it was.
 4. Resolve `apiUrl` and `uploadUrl` against the address of the session, because Cyrus sends a relative one by default.
 
 A token is sent as `Bearer` and a password as `Basic`. Which one it is comes from the account, since Fastmail takes only tokens and self-hosted servers often take passwords.
 
-**Where the secret may go.** A redirect, `apiUrl` or `uploadUrl` must be HTTPS, without user info, on the account's port, and on its host or a subdomain. Anything else is `Protocol` and nothing is sent. The adapter's present rule, the same origin, is too strict: a Fastmail account was reported with its API on `phl.api.fastmail.com`. Downloads come from another domain there and need their own rule when message bodies are designed.
+**Where the secret may go.** A redirect, `apiUrl` or `uploadUrl` must be HTTPS, without user info, on the account's port, and on its host or a subdomain. Anything else is `Protocol` and nothing is sent. The same origin would be too strict: a Fastmail account was reported with its API on `phl.api.fastmail.com`. Downloads come from another domain there and need their own rule when message bodies are designed.
 
 The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects or retries. A user who needs a proxy cannot connect yet.
+
+**A session kept from the last round** may sit on a connection that died. Its first read gets 30 seconds. A flag change never goes first on it but starts a new session, because a round sends nothing before the change. A change lost that way would stay unknown, and the user might have to settle it. IMAP needs no such rule, since every round starts with LIST.
+
+**After a lost reply to a send,** the evidence check only counts if the new session has the same account.
 
 ## Secrets
 
@@ -132,7 +138,7 @@ Each step ends with the usual checks, and only uses loopback servers and synthet
 1. **Storage and pauses:** done ([T31](../logs/index.md)). Schema v7, the migration with its restore trial, the pause rule in storage and driver, and deleting synced mail with an account.
 2. **TLS:** done ([T32](../logs/index.md)). The shared configuration, connecting with it, and `Untrusted` for IMAP, JMAP and SMTP.
 3. **IMAP:** done ([T33](../logs/index.md)). TLS and login, tested with every answer above, and tried by hand against a [real server](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) on loopback.
-4. **JMAP:** TLS, discovery and login. Tests: redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session.
+4. **JMAP:** done ([T34](../logs/index.md)). TLS, discovery and login, tested with redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session. Tried by hand against a [real server](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) on loopback, which found a bug in sending.
 5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.
 
 The installed daemon still syncs no stored account after step 5. That starts with a real profile in backlog I.
@@ -141,5 +147,6 @@ The installed daemon still syncs no stored account after step 5. That starts wit
 
 - **iCloud probably has no QRESYNC.** It does not list it before login, and only a login can tell for sure. Then every changed flag costs a full scan of its folder. This is the main reason to have IMAP at all, so the UID comparison (a contract change) should come right after this work.
 - **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
+- **A JMAP send that was interrupted after its draft was stored** may never go out by itself. The next attempt only reuses the draft if it has the blob ID of the new upload, and Stalwart shows that the two can differ ([D33](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)). It never sends twice. The choice is between downloading the draft to compare it, which needs a rule for downloads, and storing a second draft.
 - **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

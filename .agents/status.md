@@ -24,4 +24,6 @@ The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-ov
 
 The second step is done too ([T32](logs/index.md)): one TLS configuration for IMAP and JMAP, and a status that says when a certificate is not trusted, also for SMTP.
 
-The third step is done ([T33](logs/index.md)): the IMAP adapter connects with TLS and logs in with a password. It passes its tests and worked against a local Dovecot ([D32](research/protocol-trials.md#d32--the-imap-adapter-against-dovecot)). It is still built for tests only. JMAP over TLS with a login is next.
+The third step is done ([T33](logs/index.md)): the IMAP adapter connects with TLS and logs in with a password. It passes its tests and worked against a local Dovecot ([D32](research/protocol-trials.md#d32--the-imap-adapter-against-dovecot)). It is still built for tests only.
+
+The fourth step is done ([T34](logs/index.md)): the JMAP adapter finds its session over TLS and logs in with a password or a token. A run against a local Stalwart ([D33](research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart)) found and fixed a bug that kept it from sending there. It is also built for tests only. Using both adapters for stored accounts is next.

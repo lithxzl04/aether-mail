@@ -1,4 +1,4 @@
-//! Loopback JMAP submission. Only content() may issue EmailSubmission/set.
+//! JMAP submission. Only content() may issue EmailSubmission/set.
 //! A lost delivery reply allows one read-only check while the attempt is still held.
 use super::*;
 use crate::outbox::{Opened, Transport};
@@ -127,12 +127,9 @@ impl Session {
         upload: Url,
         bytes: &[u8],
     ) -> Result<String> {
-        let request = self
-            .http
-            .post(upload)
-            .header(header::CONTENT_TYPE, "message/rfc822")
-            .body(bytes.to_vec());
-        let blob = exchange(request).await?;
+        let request = self.http.post(upload);
+        let request = request.header(header::CONTENT_TYPE, "message/rfc822");
+        let blob = exchange(self.login.sign(request).body(bytes.to_vec())).await?;
         if blob["accountId"] != self.account
             || blob["size"] != bytes.len()
             || blob["type"] != "message/rfc822"
@@ -176,7 +173,9 @@ impl Session {
         let Creation::Created(row) = creation(&response)? else {
             return Err(Protocol);
         };
-        if row["blobId"] != blob_id || row["size"] != bytes.len() {
+        // The stored message can get another blob id than the upload, as at Stalwart (D33). The
+        // receipt is for this very import, so the size is enough to notice changed bytes.
+        if row["size"] != bytes.len() {
             return Err(Protocol);
         }
         Ok(key(&row["id"])?.to_owned())
@@ -194,7 +193,7 @@ impl Session {
         if expanded.contains(['{', '}']) {
             return Err(Protocol);
         }
-        let url = endpoint(&self.api, &expanded)?;
+        let url = endpoint(&self.home, &self.base, &expanded)?;
         let identities = self
             .records("Identity/get", json!({"properties":["id","email"]}))
             .await?;
@@ -300,7 +299,7 @@ impl Transport for Jmap {
             return Opened::NotSent(all(550));
         };
         let prepared = async {
-            let session = Session::discover(self.port, &self.account).await?;
+            let session = Session::discover(&self.tls, &self.login).await?;
             session.prepare(attempt, header).await
         }
         .await;
@@ -332,10 +331,14 @@ impl Transport for Jmap {
         // Do not replay the submission. The durable sending phase survives cancellation
         // during this check as unknown, including a lock or crash after remote acceptance.
         let check = async {
-            let mut fresh = Session::discover(self.port, &self.account).await?;
+            let mut fresh = Session::discover(&self.tls, &self.login).await?;
+            // The same ids would name something else in another account.
+            if fresh.account != session.account {
+                return Err(AccessLost);
+            }
             fresh.evidence(&submission).await
         };
-        match tokio::time::timeout(super::super::CALL_LIMIT, check).await {
+        match tokio::time::timeout(CALL_LIMIT, check).await {
             Ok(Ok(true)) => Some(reply(250)),
             Ok(Err(error)) => {
                 self.failure = Some(error);

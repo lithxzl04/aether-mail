@@ -1,31 +1,66 @@
-//! Scripted HTTP peers for the JMAP adapter. The first two tests also run the daemon's
+//! Scripted HTTPS peers for the JMAP adapter. The first two tests also run the daemon's
 //! sync driver and storage thread, so a wrong cursor or a repeated write is observable.
 use super::{Bench, run};
-use crate::mailbox::{
-    Failure, Mailbox, Mutation, Position, Refusal, Stop, Written, jmap::Jmap, round,
+use crate::{
+    mailbox::{
+        Failure, Mailbox, Mutation, Position, Refusal, Stop, Written,
+        jmap::{Jmap, endpoint},
+        round,
+    },
+    tls::{
+        CONNECT_LIMIT,
+        tests::{serving, trusting},
+    },
 };
-use aether_storage::{Operation, Page};
+use aether_storage::{Operation, Page, Server};
+use reqwest::Url;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::timeout,
 };
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use zeroize::Zeroizing;
 
 mod submission;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+/// The user `me` with the password `synthetic password`.
+const BASIC: &str = "Basic bWU6c3ludGhldGljIHBhc3N3b3Jk";
+const DISCOVER: &str = "GET /.well-known/jmap";
+
+/// The test certificate is for localhost only.
+fn jmap(host: &str, port: u16, token: bool) -> Jmap {
+    let server = Server {
+        host: host.into(),
+        port,
+        starttls: false,
+        user: "me".into(),
+    };
+    let secret = Zeroizing::new("synthetic password".into());
+    Jmap::new(trusting(), server, secret, token)
+}
 
 fn session(limit: usize) -> Value {
     json!({"state":"session","apiUrl":"/api","capabilities":{
         (CORE):{"maxSizeRequest":8192,"maxObjectsInGet":limit,"maxObjectsInSet":1,
         "maxConcurrentRequests":1,"maxCallsInRequest":1}, (MAIL):{}},
+        "primaryAccounts":{(MAIL):"a"},
         "accounts":{"a":{"accountCapabilities":{(MAIL):{}},"isReadOnly":false}}})
 }
+
+fn redirect(to: &str) -> Value {
+    json!(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+}
+
+const REFUSED: &str = "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n";
 
 fn reply(name: &str, mut args: Value) -> Value {
     if name != "error" {
@@ -49,53 +84,93 @@ fn delta(old: &str, new: &str, created: &[&str], updated: &[&str], destroyed: &[
     )
 }
 
+type Connection = BufReader<TlsStream<TcpStream>>;
+
+async fn accept(listener: &TcpListener) -> Connection {
+    let (socket, _) = listener.accept().await.unwrap();
+    BufReader::new(TlsAcceptor::from(serving()).accept(socket).await.unwrap())
+}
+
+struct Request {
+    /// Method and path.
+    line: String,
+    login: String,
+    mime: bool,
+    body: Vec<u8>,
+}
+
+/// `None` once the client has closed the connection.
+async fn receive(conn: &mut Connection) -> Option<Request> {
+    let mut line = String::new();
+    // Dropping the client ends the connection without a TLS goodbye.
+    if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return None;
+    }
+    let mut request = Request {
+        line: line.strip_suffix(" HTTP/1.1\r\n").unwrap().to_owned(),
+        login: String::new(),
+        mime: false,
+        body: vec![],
+    };
+    loop {
+        line.clear();
+        assert_ne!(conn.read_line(&mut line).await.unwrap(), 0);
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            assert_eq!(line, "\r\n");
+            break;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" => request.login = value.to_owned(),
+            "content-type" => request.mime = value == "message/rfc822",
+            "content-length" => request.body = vec![0; value.parse().unwrap()],
+            _ => {}
+        }
+    }
+    assert!(request.body.len() <= 8192);
+    conn.read_exact(&mut request.body).await.unwrap();
+    Some(request)
+}
+
+async fn answer(conn: &mut Connection, answer: Value, close: bool) {
+    let raw = match answer {
+        Value::String(raw) => raw,
+        _ => {
+            let body = answer.to_string();
+            let len = body.len();
+            let close = if close { "Connection: close\r\n" } else { "" };
+            format!("HTTP/1.1 200 OK\r\n{close}Content-Length: {len}\r\n\r\n{body}")
+        }
+    };
+    conn.write_all(raw.as_bytes()).await.unwrap();
+    // TLS can hold back what the socket did not take at once.
+    conn.flush().await.unwrap();
+}
+
 // One connection per response, as in experiments/protocols/tests/jmap.rs. Strings are raw
 // HTTP replies, including deliberate truncation. Keep the requests for assertions.
 async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
     let (port, server) = serve(script).await;
-    (Jmap::loopback(port, "a"), server)
+    (jmap("localhost", port, false), server)
 }
 
 async fn serve(script: Vec<Value>) -> (u16, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         timeout(Duration::from_secs(10), async {
             let mut calls = vec![];
-            for mut answer in script {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut conn = BufReader::new(socket);
-                let mut line = String::new();
-                conn.read_line(&mut line).await.unwrap();
-                let discovery = line == "GET /.well-known/jmap HTTP/1.1\r\n";
-                let upload = line == "POST /upload/a HTTP/1.1\r\n";
-                if !discovery && !upload {
-                    assert_eq!(line, "POST /api HTTP/1.1\r\n");
-                }
-                let mut length = 0;
-                let mut mime = false;
-                loop {
-                    line.clear();
-                    assert_ne!(conn.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
+            for response in script {
+                let mut conn = accept(&listener).await;
+                let request = receive(&mut conn).await.unwrap();
+                assert_eq!(request.login, BASIC);
+                match request.line.as_str() {
+                    DISCOVER => {}
+                    "POST /upload/a" => {
+                        assert!(request.mime);
+                        calls.push(json!(["upload", String::from_utf8(request.body).unwrap()]));
                     }
-                    mime |= line
-                        .trim()
-                        .eq_ignore_ascii_case("content-type: message/rfc822");
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = v.trim().parse().unwrap();
-                    }
-                }
-                if !discovery {
-                    assert!((1..=8192).contains(&length));
-                    let mut body = vec![0; length];
-                    conn.read_exact(&mut body).await.unwrap();
-                    if upload {
-                        assert!(mime);
-                        calls.push(json!(["upload", String::from_utf8(body).unwrap()]));
-                    } else {
-                        let mut request: Value = serde_json::from_slice(&body).unwrap();
+                    "POST /api" => {
+                        let mut request: Value = serde_json::from_slice(&request.body).unwrap();
                         assert_eq!(request["methodCalls"].as_array().unwrap().len(), 1);
                         let call = request["methodCalls"][0].take();
                         let method = call[0].as_str().unwrap();
@@ -110,30 +185,17 @@ async fn serve(script: Vec<Value>) -> (u16, JoinHandle<Vec<Value>>) {
                         assert_eq!(call[2], "0");
                         calls.push(call);
                     }
+                    // Where a redirect led.
+                    other => calls.push(json!(other)),
                 }
-                if answer["apiUrl"] == "/api" {
-                    answer["apiUrl"] = json!(format!("http://{addr}/api"));
-                }
-                if answer["uploadUrl"] == "/upload/{accountId}" {
-                    answer["uploadUrl"] = json!(format!("http://{addr}/upload/{{accountId}}"));
-                }
-                let raw = match answer {
-                    Value::String(raw) => raw,
-                    _ => {
-                        let body = answer.to_string();
-                        let len = body.len();
-                        let head = "HTTP/1.1 200 OK\r\nConnection: close";
-                        format!("{head}\r\nContent-Length: {len}\r\n\r\n{body}")
-                    }
-                };
-                conn.write_all(raw.as_bytes()).await.unwrap();
+                answer(&mut conn, response, true).await;
             }
             calls
         })
         .await
         .unwrap()
     });
-    (addr.port(), server)
+    (port, server)
 }
 
 fn mail(key: &str) -> Value {
@@ -423,8 +485,13 @@ fn discovery_rejects_unsafe_destinations_and_invalid_bodies() {
         for response in [
             remote,
             session(0),
+            redirect("https://other.invalid/"),
+            redirect("http://localhost/"),
+            // The port of the script is never this one.
+            redirect("https://localhost:1/"),
+            json!("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"),
             json!(
-                "HTTP/1.1 302 Found\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
             ),
             json!("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n"),
         ] {
@@ -487,5 +554,225 @@ fn only_a_matched_receipt_settles_a_write_and_server_pauses_survive_parsing() {
             assert_eq!(jmap.write("a", &change).await, expected);
             assert_eq!(server.await.unwrap().len(), 1);
         }
+    });
+}
+
+#[test]
+fn the_login_only_goes_to_the_account_s_host_and_below() {
+    let url = |text: &str| Url::parse(text).unwrap();
+    let home = url("https://mail.example.test/.well-known/jmap");
+    let base = url("https://eu.mail.example.test/session/doc");
+    let resolved = |value: &str| endpoint(&home, &base, value).map(String::from);
+    for (value, expected) in [
+        (
+            "https://mail.example.test/api",
+            "https://mail.example.test/api",
+        ),
+        (
+            "https://MAIL.example.test:443/api",
+            "https://mail.example.test/api",
+        ),
+        (
+            "https://a.b.mail.example.test/",
+            "https://a.b.mail.example.test/",
+        ),
+        ("/api", "https://eu.mail.example.test/api"),
+        ("api?x=1", "https://eu.mail.example.test/session/api?x=1"),
+        // Looks like user info for another host, but the host ends at the backslash.
+        (
+            "https://mail.example.test\\@other.test/",
+            "https://mail.example.test/@other.test/",
+        ),
+    ] {
+        assert_eq!(resolved(value).as_deref(), Ok(expected), "{value}");
+    }
+    for value in [
+        "https://evil-mail.example.test/",
+        "https://evilmail.example.test/",
+        "https://example.test/",
+        "https://mail.example.test.evil.test/",
+        "https://mail.example.test:8443/",
+        "http://mail.example.test/",
+        "http://mail.example.test:443/",
+        "//other.test/",
+        "https://me@mail.example.test/",
+        "https://:secret@mail.example.test/",
+        "https://mail.example.test@other.test/",
+        "https://mail.example.test/#part",
+        "https://",
+        "data:,x",
+    ] {
+        assert_eq!(resolved(value), Err(Failure::Protocol), "{value}");
+    }
+    // An address has no subdomains, and a port other than 443 has to be kept.
+    let home = url("https://127.0.0.1:8443/");
+    let allowed = |value: &str| endpoint(&home, &home, value).is_ok();
+    assert!(allowed("/api") && allowed("https://127.0.0.1:8443/api"));
+    assert!(!allowed("https://1.127.0.0.1:8443/") && !allowed("https://127.0.0.1/"));
+    assert!(!allowed("https://localhost:8443/"));
+}
+
+#[test]
+fn redirects_are_followed_up_to_a_limit_and_move_relative_addresses() {
+    run(async {
+        // Only right if it is resolved against where the session was found.
+        let mut found = session(3);
+        found["apiUrl"] = json!("api");
+        let (mut jmap, server) = peer(vec![
+            redirect("/one/two"),
+            redirect("three"),
+            redirect("/session"),
+            found,
+            delta("old", "new", &[], &[], &[]),
+        ])
+        .await;
+        assert_eq!(jmap.folders().await.unwrap(), ["a"]);
+        jmap.page("a", Position::Since("old"), 3).await.unwrap();
+        let calls = server.await.unwrap();
+        let path = ["GET /one/two", "GET /one/three", "GET /session"];
+        assert_eq!(calls[..3], path);
+        assert_eq!(calls[3][0], "Email/changes");
+
+        let (mut jmap, server) = peer(vec![redirect("/.well-known/jmap"); 4]).await;
+        assert_eq!(jmap.folders().await, Err(Failure::Protocol));
+        server.await.unwrap();
+    });
+}
+
+#[test]
+fn a_token_is_sent_as_bearer() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut jmap = jmap("localhost", listener.local_addr().unwrap().port(), true);
+        let server = tokio::spawn(async move {
+            let mut conn = accept(&listener).await;
+            let request = receive(&mut conn).await.unwrap();
+            answer(&mut conn, session(3), true).await;
+            request.login
+        });
+        assert_eq!(jmap.folders().await.unwrap(), ["a"]);
+        assert_eq!(server.await.unwrap(), "Bearer synthetic password");
+    });
+}
+
+#[test]
+fn a_refused_login_is_not_repeated() {
+    let change = Mutation {
+        id: "a/A".into(),
+        flag: "$seen".into(),
+        on: true,
+    };
+    run(async {
+        let bench = Bench::new();
+        // Another request would find nobody and end as interrupted.
+        let (mut jmap, server) = peer(vec![json!(REFUSED)]).await;
+        let refused = Err(Stop::Server(Failure::LoginRefused));
+        assert_eq!(round(&bench.db(1), &mut jmap).await, refused);
+        server.await.unwrap();
+        // The secret was changed during a session.
+        let (mut jmap, server) = peer(vec![session(3), json!(REFUSED)]).await;
+        assert_eq!(round(&bench.db(1), &mut jmap).await, refused);
+        server.await.unwrap();
+        let (mut jmap, server) = peer(vec![session(3), json!(REFUSED)]).await;
+        let written = jmap.write("a", &change).await;
+        assert_eq!(written, Written::NotSent(Failure::LoginRefused));
+        server.await.unwrap();
+    });
+}
+
+#[test]
+fn the_primary_account_is_used_and_may_change_between_sessions() {
+    run(async {
+        for (primary, expected) in [
+            (json!({}), Failure::AccessLost),
+            (json!({(CORE):"a"}), Failure::AccessLost),
+            (json!({(MAIL):"unknown"}), Failure::AccessLost),
+            (json!({(MAIL):"a/b"}), Failure::Protocol),
+        ] {
+            let mut doc = session(3);
+            doc["primaryAccounts"] = primary;
+            let (mut jmap, server) = peer(vec![doc]).await;
+            assert_eq!(jmap.folders().await, Err(expected));
+            server.await.unwrap();
+        }
+        let mut other = session(3);
+        other["primaryAccounts"][MAIL] = json!("b");
+        other["accounts"]["b"] = other["accounts"]["a"].clone();
+        let (mut jmap, server) = peer(vec![session(3), other]).await;
+        assert_eq!(jmap.folders().await.unwrap(), ["a"]);
+        jmap.disconnect();
+        let page = jmap.page("a", Position::Start, 3).await;
+        assert_eq!(page.err(), Some(Failure::AccessLost));
+        assert_eq!(jmap.folders().await.unwrap(), ["b"]);
+        server.await.unwrap();
+    });
+}
+
+#[test]
+fn a_server_without_a_trusted_certificate_never_gets_the_login() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The certificate is for another name.
+        let mut jmap = jmap("127.0.0.1", listener.local_addr().unwrap().port(), false);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            // The client may be gone before or after the handshake looks complete here.
+            match TlsAcceptor::from(serving()).accept(socket).await {
+                Ok(stream) => receive(&mut BufReader::new(stream)).await.is_none(),
+                Err(_) => true,
+            }
+        });
+        assert_eq!(jmap.folders().await, Err(Failure::Untrusted));
+        assert!(server.await.unwrap(), "the server was asked");
+    });
+}
+
+#[test]
+fn a_session_kept_from_the_last_round_is_not_trusted_to_be_alive() {
+    let change = Mutation {
+        id: "a/A".into(),
+        flag: "$seen".into(),
+        on: true,
+    };
+    let since = Position::Since("s");
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut jmap = jmap("localhost", listener.local_addr().unwrap().port(), false);
+        let server = tokio::spawn(async move {
+            // Answers the first round, and then only reads.
+            let mut dead = accept(&listener).await;
+            for response in [session(3), delta("s", "s", &[], &[], &[])] {
+                receive(&mut dead).await.unwrap();
+                answer(&mut dead, response, false).await;
+            }
+            assert_eq!(receive(&mut dead).await.unwrap().line, "POST /api");
+            assert!(receive(&mut dead).await.is_none());
+            // The next round, which keeps its session again.
+            let mut kept = accept(&listener).await;
+            receive(&mut kept).await.unwrap();
+            answer(&mut kept, session(3), false).await;
+            // The write does not use it.
+            let mut conn = accept(&listener).await;
+            for response in [
+                session(3),
+                reply("Email/set", json!({"newState":"t","updated":{"A":null}})),
+            ] {
+                receive(&mut conn).await.unwrap();
+                answer(&mut conn, response, false).await;
+            }
+            assert!(receive(&mut kept).await.is_none());
+        });
+        jmap.folders().await.unwrap();
+        jmap.page("a", since, 3).await.unwrap();
+        jmap.folders().await.unwrap();
+        let start = Instant::now();
+        let page = jmap.page("a", since, 3).await;
+        assert_eq!(page.err(), Some(Failure::Interrupted));
+        assert!(start.elapsed() < 2 * CONNECT_LIMIT);
+        jmap.disconnect();
+        jmap.folders().await.unwrap();
+        jmap.folders().await.unwrap();
+        assert_eq!(jmap.write("a", &change).await, Written::Done);
+        server.await.unwrap();
     });
 }

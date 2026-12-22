@@ -116,7 +116,8 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
     pub trait Stream: Read + Write + Send {}
     impl<T: Read + Write + Send> Stream for T {}
 
-    pub fn encrypt(socket: &Socket) -> Box<dyn Stream> {
+    /// Serves the test certificate.
+    pub fn serving() -> Arc<ServerConfig> {
         let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
         let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
@@ -125,7 +126,11 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
             .with_no_client_auth()
             .with_single_cert(vec![certificate], key)
             .unwrap();
-        let tls = ServerConnection::new(Arc::new(config)).unwrap();
+        Arc::new(config)
+    }
+
+    pub fn encrypt(socket: &Socket) -> Box<dyn Stream> {
+        let tls = ServerConnection::new(serving()).unwrap();
         Box::new(StreamOwned::new(tls, socket.try_clone().unwrap()))
     }
 
