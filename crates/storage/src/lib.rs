@@ -16,6 +16,23 @@ pub struct Store {
     _lock: File,
 }
 
+/// Stops the statement running on the owner thread from another thread.
+/// The surrounding transaction fails and rolls back. Has no effect between
+/// statements, so repeat it until the owner stops. Harmless after close.
+pub struct Interrupter(rusqlite::InterruptHandle);
+
+impl Interrupter {
+    pub fn interrupt(&self) {
+        self.0.interrupt();
+    }
+}
+
+impl Store {
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter(self.db.get_interrupt_handle())
+    }
+}
+
 /// Deliberately omit SQL text, file paths, cursor values and payloads.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

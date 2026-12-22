@@ -1,7 +1,7 @@
 //! One unlocked profile: a storage thread plus a network runtime thread.
 //! See ADR-0005 for lock ordering and cancellation.
 use aether_core::Scope;
-use aether_storage::{Change, Error, Page, Store};
+use aether_storage::{Change, Error, Interrupter, Page, Store};
 use std::{
     future::Future,
     io,
@@ -168,6 +168,7 @@ pub struct Session {
     events: mpsc::Sender<Event>,
     lock_requested: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
+    interrupter: Option<Interrupter>,
     cancel: Option<oneshot::Sender<()>>,
     network: Option<(JoinHandle<()>, std_mpsc::Receiver<()>)>,
 }
@@ -194,7 +195,7 @@ impl Session {
                 drop(pass);
                 match result {
                     Ok(store) => {
-                        if ready.send(Ok(())).is_ok() {
+                        if ready.send(Ok(store.interrupter())).is_ok() {
                             write_events(store, rx, &flag, count);
                         }
                     }
@@ -207,12 +208,14 @@ impl Session {
             events,
             lock_requested,
             writer: Some(writer),
+            interrupter: None,
             cancel: None,
             network: None,
         };
-        opened
+        let interrupter = opened
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
+        session.interrupter = Some(interrupter);
 
         let (cancel, cancelled) = oneshot::channel();
         let (done, finished) = std_mpsc::channel();
@@ -251,7 +254,16 @@ impl Session {
         // A full queue wakes the writer without this event.
         let _ = self.events.try_send(Event::Lock);
         let stored = match self.writer.take() {
-            Some(writer) => writer.join().map_err(|_| io::Error::other("worker failed")),
+            Some(writer) => {
+                // One interrupt can fall between two statements and do nothing.
+                if let Some(interrupter) = self.interrupter.take() {
+                    while !writer.is_finished() {
+                        interrupter.interrupt();
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                writer.join().map_err(|_| io::Error::other("worker failed"))
+            }
             None => Ok(()),
         };
         drop(self.cancel.take());
@@ -335,6 +347,51 @@ pub(crate) mod tests {
         assert!(start.elapsed() < LOCK_DEADLINE);
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "socket closed on lock");
         assert!(Store::unlock(&dir, PASS).is_ok());
+    }
+
+    #[test]
+    fn lock_rolls_back_a_long_storage_transaction() {
+        let (_tmp, dir, pass) = profile();
+        let scope = Scope { account: 1, id: 1 };
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let items: Vec<_> = (0..3000)
+            .map(|item| {
+                let words = (0..1200).map(|w| format!("w{:x} ", (w * 7919 + item * 31) % 50_000));
+                (item.to_string(), words.collect::<String>())
+            })
+            .collect();
+        let changes: Vec<_> = items
+            .iter()
+            .map(|(id, body)| Change::Put { id, body })
+            .collect();
+        let base = store.checkpoint(scope).unwrap();
+        let base = store
+            .apply(&base, Page::Complete("old".into()), &changes)
+            .unwrap();
+        let reset = store.apply(&base, Page::Reset, &[]).unwrap();
+        let before = store.search(scope, "w0").unwrap();
+        assert!(!before.is_empty());
+        drop(store);
+
+        // The first snapshot replaces all 3000 indexed messages in one transaction.
+        let session = Session::unlock(dir.clone(), pass, synthetic()).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        assert!(matches!(session.lock().unwrap(), Closed::Locked));
+        let elapsed = start.elapsed();
+        println!("locked after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let kept = store.checkpoint(scope).unwrap();
+        assert_eq!((kept.revision(), kept.cursor()), (reset.revision(), None));
+        assert_eq!(store.search(scope, "w0").unwrap(), before);
+        assert!(store.search(scope, "synthetic").unwrap().is_empty());
+        let start = Instant::now();
+        synchronize(&mut store, 0, "synthetic alpha").unwrap();
+        println!("uninterrupted transaction {:?}", start.elapsed());
+        assert_eq!(store.search(scope, "synthetic").unwrap(), ["1"]);
+        assert!(store.search(scope, "w0").unwrap().is_empty());
     }
 
     #[test]

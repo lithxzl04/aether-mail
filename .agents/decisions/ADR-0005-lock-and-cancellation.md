@@ -13,6 +13,6 @@ Decisions:
   - That trade is stricter than the proposal's wording: lock latency now includes one unlock KDF in the worst case.
 - **Adapter pages.** Start at 125 changes or 1 MiB, not the proposed 500 or 4 MiB, which T12 measured at up to 2.4 s. This is a contract for future adapters: nothing enforces it yet, and the synthetic providers are far below it. The writer checks `lock_requested` before every event.
 
-Known gap: the deadline does not cover the storage step, because publishing a scope is one unbounded transaction ([W2](../findings/daemon-review.md)). Resolve this before live adapters.
+**Storage interrupt, added 2026-12-22 with user approval.** Lock calls `Store::interrupter` repeatedly until the writer exits, so a long transaction rolls back instead of delaying the lock. `LOCK_DEADLINE` still covers only the network step. The storage step has no timeout, because replying before the store closes would be false. Remaining limits are in [W2 and W9](../findings/daemon-review.md).
 
-Verification: [T12](../logs/index.md). Revisit when live adapters arrive, when there are many accounts (one current-thread runtime may then become a bottleneck), or if measurements break the deadline.
+Verification: [T12 and T13](../logs/index.md). Revisit when live adapters arrive, when there are many accounts (one current-thread runtime may then become a bottleneck), or if measurements break the deadline.

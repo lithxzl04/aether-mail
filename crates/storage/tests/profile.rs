@@ -243,9 +243,15 @@ fn page_and_publish_commit_time() {
         let start = std::time::Instant::now();
         db.apply(&base, Page::Complete("done".into()), &[]).unwrap();
         let publish = start.elapsed();
+        let base = db.checkpoint(scope).unwrap();
+        let base = db.apply(&base, Page::Reset, &[]).unwrap();
+        let start = std::time::Instant::now();
+        db.apply(&base, Page::Complete("empty".into()), &[])
+            .unwrap();
+        let replace = start.elapsed();
         pages.sort();
         println!(
-            "{count} x 8 KiB: median {:?} max {:?}, publish {} messages {publish:?}",
+            "{count} x 8 KiB: median {:?} max {:?}, publish {} messages {publish:?}, remove them {replace:?}",
             (pages[9] + pages[10]) / 2,
             pages[19],
             count * 20

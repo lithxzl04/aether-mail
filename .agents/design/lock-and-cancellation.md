@@ -38,7 +38,7 @@ Alternatives rejected:
 - Adapters bound each page before it reaches the writer, starting at 500 changes or 4 MiB of bodies, whichever comes first. Measure before fixing these. Full scans already page through `Page::More` with staged rows ([storage behaviour](sync-engine.md)), so no storage change is needed.
 - JMAP: request `maxChanges` at the cap. `hasMoreChanges` pages natively ([D5](../research/protocol-trials.md)).
 - IMAP: a CONDSTORE or QRESYNC change set larger than the cap cannot be paged as one Delta, because `apply` advances the cursor. Either fetch it in UID ranges with the modseq cursor held until the last range, which needs a staged-delta storage API and is a storage interface change, or fall back to `Page::Reset` and a `More` rescan. The fallback is recommended first because it already exists and is tested. Measure rescan cost before deciding.
-- **Wrong, see [W2](../findings/daemon-review.md):** publishing a scope is one transaction that the page cap does not bound, and 4 MiB pages miss the deadline. Original text: Worst-case lock latency becomes one capped transaction plus close. Measure it with the cap and a full 8-event queue on this host.
+- **Wrong, see [W2](../findings/daemon-review.md):** publishing a scope is one transaction that the page cap does not bound, and 4 MiB pages miss the deadline. Lock now interrupts the transaction instead. Original text: Worst-case lock latency becomes one capped transaction plus close. Measure it with the cap and a full 8-event queue on this host.
 
 ## 4 • Provider cancellation (W1)
 
