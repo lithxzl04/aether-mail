@@ -340,7 +340,7 @@ pub(crate) mod tests {
         mailbox::{Batch, Failure, Mutation, Position, Written},
         outbox::Request,
     };
-    use aether_storage::{Change, Marks, Outgoing, Page, Reply};
+    use aether_storage::{Change, Envelope, Marks, Outgoing, Page, Reply};
     use std::{io::Read, net::TcpListener, time::Instant};
     use tokio::{io::AsyncReadExt, net::TcpStream};
 
@@ -458,12 +458,13 @@ pub(crate) mod tests {
                 (item.to_string(), words.collect::<String>())
             })
             .collect();
-        let none = Marks::default();
+        let (blank, none) = (Envelope::default(), Marks::default());
         let changes: Vec<_> = items
             .iter()
             .map(|(id, body)| Change::Put {
                 id,
                 body,
+                envelope: &blank,
                 marks: &none,
             })
             .collect();

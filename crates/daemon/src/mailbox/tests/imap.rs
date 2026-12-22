@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use aether_core::Scope;
-use aether_storage::{Change, Marks, Operation, OperationState, Page, Store};
+use aether_storage::{Change, Envelope, Marks, Operation, OperationState, Page, Store};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -148,7 +148,7 @@ fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure>
         Coverage::Compare { cursor, after } => format!("compare {cursor} after {after}"),
     };
     let change = |(id, item): (String, _)| match (short(&id), item) {
-        (id, Item::Put(text, marks)) => format!("{id} put {text} {:?}", marks.flags),
+        (id, Item::Put(text, _, marks)) => format!("{id} put {text} {:?}", marks.flags),
         (id, Item::Mark(marks)) => format!("{id} mark {:?}", marks.flags),
         (id, Item::Gone) => format!("{id} gone"),
     };
@@ -357,10 +357,11 @@ async fn store_at(db: &Db, uids: &'static [u32], cursor: String) -> Scope {
         let scope = store.bind(account, "INBOX")?;
         let base = store.checkpoint(scope)?;
         let ids: Vec<_> = uids.iter().map(|uid| format!("42/{uid:010}")).collect();
-        let marks = Marks::default();
+        let (blank, marks) = (Envelope::default(), Marks::default());
         let put = |id| Change::Put {
             id,
             body: "text",
+            envelope: &blank,
             marks: &marks,
         };
         let changes: Vec<_> = ids.iter().map(|id| put(id)).collect();
@@ -976,6 +977,7 @@ fn an_empty_folder_and_one_with_old_ids_end_up_current() {
             let put = Change::Put {
                 id: "42/4",
                 body: "a",
+                envelope: &Envelope::default(),
                 marks: &Marks::default(),
             };
             store.apply(&base, Page::Complete("42 0 10 77".into()), &[put])?;

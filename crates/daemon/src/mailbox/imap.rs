@@ -1,8 +1,8 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    Batch, CALL_LIMIT, Coverage, Failure, Item, Mailbox, Marks, Mutation, Position, Refusal,
-    Written,
+    Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, Position,
+    Refusal, Written,
 };
 use crate::{
     outbox::since_1970,
@@ -441,6 +441,16 @@ fn marks(flags: BTreeSet<String>) -> Marks {
         flags,
         ..Marks::default()
     }
+}
+
+// shortcut: no sender and no time, so these messages sort last. Ask for them once the MIME parser
+// for message bodies is chosen, which can read their names.
+fn put(subject: String, flags: BTreeSet<String>) -> Item {
+    let envelope = Envelope {
+        subject: subject.clone(),
+        ..Envelope::default()
+    };
+    Item::Put(subject, envelope, marks(flags))
 }
 
 fn code_name(code: Option<&Code<'_>>) -> String {
@@ -1034,7 +1044,7 @@ impl Connection {
                     if ahead.count_new {
                         ahead.at.count = ahead.at.count.saturating_add(1);
                     }
-                    changes.push((uid, Item::Put(subject, marks(flags))));
+                    changes.push((uid, put(subject, flags)));
                 }
                 Reply::End(end) => {
                     done(&end)?;
@@ -1084,7 +1094,7 @@ impl Connection {
             Ok(())
         })
         .await?;
-        let put = |(uid, (text, flags))| (uid, Item::Put(text, marks(flags)));
+        let put = |(uid, (text, flags))| (uid, put(text, flags));
         Ok(found.into_iter().map(put).collect())
     }
 

@@ -7,7 +7,7 @@ use crate::{
     session::Event,
 };
 use aether_core::Scope;
-use aether_storage::{Change, Error, Marks, OperationState, Page, Refusal, Store};
+use aether_storage::{Change, Envelope, Error, Marks, OperationState, Page, Place, Refusal, Store};
 use std::{future::Future, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -63,7 +63,7 @@ pub enum Coverage {
 }
 
 pub enum Item {
-    Put(String, Marks),
+    Put(String, Envelope, Marks),
     /// Only in a delta, for a message that existed at the cursor.
     Mark(Marks),
     Gone,
@@ -136,6 +136,18 @@ impl Mutation {
 pub trait Mailbox: Send + 'static {
     /// The account's folders, each by whatever the adapter needs to find it again.
     fn folders(&mut self) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
+    /// The mailboxes inside a folder that was just listed. By default it is the only one.
+    fn mailboxes(
+        &mut self,
+        folder: &str,
+    ) -> impl Future<Output = Result<Vec<Place>, Failure>> + Send {
+        let own = Place {
+            remote: String::new(),
+            name: folder.to_owned(),
+            role: (folder == "INBOX").then(|| "inbox".to_owned()),
+        };
+        async { Ok(vec![own]) }
+    }
     /// At most `limit` changes. The caller commits them before it asks for more.
     fn page(
         &mut self,
@@ -315,6 +327,8 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
     for folder in call(mailbox.folders()).await? {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
+        let places = call(mailbox.mailboxes(&folder)).await?;
+        db.ask(move |store| store.describe(scope, &places)).await?;
         let queue = push(db, mailbox, &folder, scope).await;
         let done = match queue {
             // A change that cannot be sent must not stop new mail from arriving.
@@ -435,7 +449,13 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
         .map(|(id, item)| {
             id.len()
                 + match item {
-                    Item::Put(body, marks) => body.len() + size(marks),
+                    Item::Put(
+                        body,
+                        Envelope {
+                            sender, subject, ..
+                        },
+                        marks,
+                    ) => body.len() + sender.len() + subject.len() + size(marks),
                     Item::Mark(marks) => size(marks),
                     Item::Gone => 0,
                 }
@@ -467,7 +487,12 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
         let changes: Vec<_> = changes
             .iter()
             .map(|(id, item)| match item {
-                Item::Put(body, marks) => Change::Put { id, body, marks },
+                Item::Put(body, envelope, marks) => Change::Put {
+                    id,
+                    body,
+                    envelope,
+                    marks,
+                },
                 Item::Mark(marks) => Change::Mark { id, marks },
                 Item::Gone => Change::Delete { id },
             })
@@ -579,7 +604,14 @@ impl Mailbox for Synthetic {
         match from {
             Position::Start => Ok(Batch {
                 coverage: Coverage::Full(cursor),
-                changes: vec![("1".into(), Item::Put(self.body.into(), Marks::default()))],
+                changes: vec![("1".into(), {
+                    let envelope = Envelope {
+                        sender: "Synthetic <synthetic@example.test>".into(),
+                        subject: self.body.into(),
+                        received: 1_798_000_000,
+                    };
+                    Item::Put(self.body.into(), envelope, Marks::default())
+                })],
             }),
             Position::Since(SYNTHETIC_CURSOR) => Ok(Batch {
                 coverage: Coverage::Delta {

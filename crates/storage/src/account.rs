@@ -229,7 +229,7 @@ impl Store {
             // them.
             tx.execute("INSERT INTO search(search) VALUES('optimize')", [])?;
         }
-        for table in ["scope", "intent", "submission", "pause"] {
+        for table in ["mailbox", "scope", "intent", "submission", "pause"] {
             tx.execute(&format!("DELETE FROM {table} WHERE account=?"), [key])?;
         }
         tx.execute("DELETE FROM account WHERE id=?", [id])?;
@@ -242,7 +242,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, Marks, Operation, Outgoing, Page, Resolution};
+    use crate::{Change, Envelope, Marks, Operation, Outgoing, Page, Resolution};
 
     fn server(host: &str) -> Server {
         Server {
@@ -377,6 +377,7 @@ mod tests {
             let put = Change::Put {
                 id: "1",
                 body: word,
+                envelope: &Envelope::default(),
                 marks: &Marks::default(),
             };
             db.apply(&base, Page::Complete("done".into()), &[put])
@@ -403,6 +404,8 @@ mod tests {
             "scope",
             "message",
             "message_text",
+            "mailbox",
+            "placed",
             "intent",
         ] {
             assert_eq!(rows(&db, table), 1, "{table}");

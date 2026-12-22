@@ -17,7 +17,7 @@ pub use outbox::{
     Resolution, Submission,
 };
 pub use profile::RecoveryKey;
-pub use sync::{Change, Marks, Operation, OperationState, Page, Refusal};
+pub use sync::{Change, Envelope, Marks, Operation, OperationState, Page, Place, Refusal};
 
 pub struct Store {
     db: Connection,
@@ -98,6 +98,7 @@ mod tests {
                     &[Change::Put {
                         id: "7",
                         body: "durable",
+                        envelope: &Envelope::default(),
                         marks: &Marks::default(),
                     }],
                 )

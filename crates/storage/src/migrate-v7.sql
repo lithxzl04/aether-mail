@@ -1,4 +1,5 @@
--- Turns a v6 profile into v7 (ADR-0011). Must end with the tables of schema.sql.
+-- Turns a v6 profile into v7 (ADR-0011). With migrate-v8.sql after it, it must end with the
+-- tables of a new profile.
 BEGIN IMMEDIATE;
 CREATE TABLE server (
     account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,

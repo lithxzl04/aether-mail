@@ -1,8 +1,8 @@
 //! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    Batch, CALL_LIMIT, Coverage, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES, Position,
-    Refusal, Written,
+    Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES,
+    Place, Position, Refusal, Written,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
@@ -423,7 +423,12 @@ impl Session {
                     Value::Null => "",
                     value => string(value)?,
                 };
-                Item::Put(format!("{subject}\n{}", string(&email["preview"])?), marks)
+                let envelope = Envelope {
+                    subject: subject.to_owned(),
+                    ..Envelope::default()
+                };
+                let text = format!("{subject}\n{}", string(&email["preview"])?);
+                Item::Put(text, envelope, marks)
             } else {
                 Item::Mark(marks)
             };
@@ -601,6 +606,10 @@ impl Mailbox for Jmap {
         let session = self.connect().await?;
         session.idle = kept;
         Ok(vec![session.account.clone()])
+    }
+
+    async fn mailboxes(&mut self, _: &str) -> Result<Vec<Place>> {
+        Ok(Vec::new())
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {

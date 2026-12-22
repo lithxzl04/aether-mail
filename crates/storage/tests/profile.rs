@@ -1,7 +1,7 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
-    Account, Change, Error, Marks, Operation, OperationState, Outgoing, Page, RecipientState,
-    Refusal, Reply, Server, Servers, Store,
+    Account, Change, Envelope, Error, Marks, Operation, OperationState, Outgoing, Page,
+    RecipientState, Refusal, Reply, Server, Servers, Store,
 };
 use std::{
     collections::BTreeSet,
@@ -21,9 +21,15 @@ static NONE: Marks = Marks {
     flags: BTreeSet::new(),
     mailboxes: BTreeSet::new(),
 };
+static BLANK: Envelope = Envelope {
+    sender: String::new(),
+    subject: String::new(),
+    received: 0,
+};
 const PUT: Change = Change::Put {
     id: "7",
     body: "aetherprivatecanary",
+    envelope: &BLANK,
     marks: &NONE,
 };
 
@@ -113,6 +119,7 @@ fn scoped_replay_rollback_and_reset() {
             &[Change::Put {
                 id: "7",
                 body: "unrelated",
+                envelope: &BLANK,
                 marks: &NONE,
             }],
         )
@@ -146,6 +153,7 @@ fn scoped_replay_rollback_and_reset() {
             &[Change::Put {
                 id: "9",
                 body: "staged",
+                envelope: &BLANK,
                 marks: &NONE,
             }],
         )
@@ -161,6 +169,7 @@ fn scoped_replay_rollback_and_reset() {
         &[Change::Put {
             id: "8",
             body: "replacement",
+            envelope: &BLANK,
             marks: &NONE,
         }],
     )
@@ -406,9 +415,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
     ));
 
     // v1 to v5 profiles are refused, not migrated (ADR-0006 to ADR-0010). Future versions too.
-    // ADR-0011 migrates v6.
+    // ADR-0011 migrates v6 and ADR-0018 v7.
     let file = path.join("profile.db");
-    for version in [1, 2, 3, 4, 5, 8] {
+    for version in [1, 2, 3, 4, 5, 9] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
@@ -453,7 +462,7 @@ fn dump(db: &rusqlite::Connection) -> (BTreeSet<String>, Vec<String>) {
 }
 
 #[test]
-fn a_v6_profile_becomes_v7_and_can_go_back() {
+fn a_v6_profile_is_upgraded_and_can_go_back() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("profile");
     let key = Store::create(&dir, PASS).unwrap();
@@ -564,10 +573,10 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
             assert!(left <= longest && left > longest - Duration::from_secs(30));
         }
         assert_eq!(db.outbox(3).unwrap()[0].recipients[0].attempts, 1);
-        assert_eq!(
-            db.search(Scope { account: 3, id: 1 }, "aethermigrated"),
-            Ok(vec!["m1".into()])
-        );
+        // v6 kept no sender or date, so the mail is fetched again.
+        let inbox = Scope { account: 3, id: 1 };
+        assert_eq!(db.search(inbox, "aethermigrated"), Ok(Vec::new()));
+        assert_eq!(db.checkpoint(inbox).unwrap().cursor(), None);
         drop(db);
         assert!(!staging.exists());
 
@@ -575,7 +584,7 @@ fn a_v6_profile_becomes_v7_and_can_go_back() {
         let (schema, rows) = dump(&new);
         assert_eq!(schema, fresh);
         let same = |rows: &[String]| -> Vec<String> {
-            let changed = ["account ", "server ", "pause "];
+            let changed = ["account ", "server ", "pause ", "message", "scope "];
             let kept = rows
                 .iter()
                 .filter(|row| !changed.iter().any(|t| row.starts_with(t)));
@@ -697,6 +706,7 @@ fn page_and_publish_commit_time() {
                 .map(|(id, body)| Change::Put {
                     id,
                     body,
+                    envelope: &BLANK,
                     marks: &NONE,
                 })
                 .collect();
@@ -724,4 +734,82 @@ fn page_and_publish_commit_time() {
             count * 20
         );
     }
+}
+
+#[test]
+fn a_v7_profile_loses_only_its_synced_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    let key = Store::create(&dir, PASS).unwrap();
+    let file = dir.join("profile.db");
+    let open = || {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.key(Some("main"), key.expose(), false).unwrap();
+        db
+    };
+    let (fresh, _) = dump(&open());
+    fs::remove_file(&file).unwrap();
+    let old = open();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    old.execute_batch(include_str!("schema-v6.sql")).unwrap();
+    old.execute_batch(include_str!("../src/migrate-v7.sql"))
+        .unwrap();
+    old.execute_batch(
+        "INSERT INTO account VALUES(3,'a@example.test','synthetic a',0);
+        INSERT INTO server VALUES(3,'smtp','localhost',465,0,'a');
+        INSERT INTO scope VALUES(x'0000000000000003',x'0000000000000001',x'0000000000000009',
+            'cursor',NULL,4,5,'INBOX');
+        INSERT INTO message VALUES(1,x'0000000000000003',x'0000000000000001','m1','seen','',1,5);
+        INSERT INTO message_text VALUES(1,'aethermigrated words');
+        INSERT INTO intent VALUES
+            (1,x'0000000000000003',x'0000000000000001',x'01010101010101010101010101010101',
+                x'0102','pending',5,0,0,NULL),
+            (2,x'0000000000000003',x'0000000000000001',x'02020202020202020202020202020202',
+                x'0102','refused',5,0,0,'gone');
+        INSERT INTO submission VALUES(1,x'0000000000000003',x'02020202020202020202020202020202',
+            'a@example.test','idle',1);
+        INSERT INTO submission_chunk VALUES(1,0,x'0304');
+        INSERT INTO submission_recipient VALUES(1,'to@example.test','queued',0,99,0,NULL,NULL);
+        CREATE TABLE placed(a);",
+    )
+    .unwrap();
+    let before = dump(&old);
+    drop(old);
+
+    // One that fails changes nothing.
+    assert!(Store::unlock(&dir, PASS).is_err());
+    let old = open();
+    assert!(dump(&old) == before);
+    old.execute_batch("DROP TABLE placed").unwrap();
+    drop(old);
+
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let inbox = db.bind(3, "INBOX").unwrap();
+    assert_eq!(inbox, Scope { account: 3, id: 1 });
+    let base = db.checkpoint(inbox).unwrap();
+    assert_eq!((base.revision(), base.cursor()), (9, None));
+    assert_eq!(db.search(inbox, "aethermigrated"), Ok(Vec::new()));
+    let (change, state) = db.outstanding(inbox).unwrap().unwrap();
+    assert_eq!((change.id, state), ([1; 16], OperationState::Blocked));
+    assert_eq!(db.refused(inbox).unwrap().len(), 1);
+    // The mail comes back, and the outgoing mail was never touched.
+    db.apply(&base, Page::Complete("new".into()), &[PUT])
+        .unwrap();
+    assert_eq!(
+        db.search(inbox, "aetherprivatecanary"),
+        Ok(vec!["7".into()])
+    );
+    assert!(db.claim_submission(3, 1 << 40).unwrap().is_some());
+    drop(db);
+    let (schema, rows) = dump(&open());
+    assert_eq!(schema, fresh);
+    let kept = |rows: &[String]| -> Vec<String> {
+        let same = ["account ", "server ", "submission_chunk "];
+        let rows = rows
+            .iter()
+            .filter(|row| same.iter().any(|t| row.starts_with(t)));
+        rows.cloned().collect()
+    };
+    assert_eq!(kept(&rows), kept(&before.1));
+    assert!(!dir.join("profile.v6.db").exists());
 }

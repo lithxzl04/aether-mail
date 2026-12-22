@@ -199,7 +199,7 @@ impl Server {
             marks.flags.insert("$seen".into());
         }
         if text {
-            Item::Put(format!("all k{key}"), marks)
+            Item::Put(format!("all k{key}"), Envelope::default(), marks)
         } else {
             Item::Mark(marks)
         }
@@ -741,9 +741,18 @@ fn unusable_pages_commit_nothing_and_never_loop() {
         cursor: "s1".into(),
         after: after.into(),
     };
-    let put = |n: usize, body: &str| (n.to_string(), Item::Put(body.into(), Marks::default()));
+    let put = |n: usize, body: &str| {
+        let item = Item::Put(body.into(), Envelope::default(), Marks::default());
+        (n.to_string(), item)
+    };
     let mark = || vec![("9".to_owned(), Item::Mark(Marks::default()))];
     let huge = "x".repeat(PAGE_BYTES);
+    let subject = Envelope {
+        subject: huge.clone(),
+        ..Envelope::default()
+    };
+    let loud = Item::Put("x".into(), subject, Marks::default());
+    let loud = ("1".to_owned(), loud);
     let protocol = Err(Stop::Server(Failure::Protocol));
     let expired = Err(Stop::Server(Failure::Expired));
     let cases = [
@@ -758,6 +767,11 @@ fn unusable_pages_commit_nothing_and_never_loop() {
         ),
         (
             vec![page(delta("s2", false), vec![put(1, &huge)])],
+            Err(Stop::Server(Failure::Protocol)),
+            1,
+        ),
+        (
+            vec![page(delta("s2", false), vec![loud])],
             Err(Stop::Server(Failure::Protocol)),
             1,
         ),

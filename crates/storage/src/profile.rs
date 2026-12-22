@@ -115,6 +115,19 @@ fn connect(path: &Path, key: &str, create: bool) -> Result<Connection> {
     Ok(db)
 }
 
+const NEW: &str = concat!(
+    "BEGIN IMMEDIATE;",
+    include_str!("schema.sql"),
+    include_str!("mail.sql"),
+    "COMMIT;"
+);
+const V8: &str = concat!(
+    "BEGIN IMMEDIATE;",
+    include_str!("migrate-v8.sql"),
+    include_str!("mail.sql"),
+    "COMMIT;"
+);
+
 /// 0 if this is not a profile.
 fn version(db: &Connection) -> Result<i64> {
     let id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -171,13 +184,17 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     }
     let db = connect(&dir.join("profile.db"), key, create)?;
     if create {
-        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(NEW)?;
     }
-    let db = match version(&db)? {
-        7 => db,
-        6 => migrate(dir, key, db)?,
-        _ => return Err(Error::UnsupportedSchema),
+    let (db, found) = match version(&db)? {
+        6 => (migrate(dir, key, db)?, 7),
+        found => (db, found),
     };
+    match found {
+        8 => {}
+        7 => db.execute_batch(V8)?,
+        _ => return Err(Error::UnsupportedSchema),
+    }
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
         return Err(Error::UnsafeProfile);

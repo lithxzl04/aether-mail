@@ -20,6 +20,25 @@ pub struct Marks {
     pub mailboxes: BTreeSet<String>,
 }
 
+/// What a list shows of a message. Like the text, it never changes under the same ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Envelope {
+    pub sender: String,
+    pub subject: String,
+    /// When the server received it, in seconds since 1970.
+    pub received: i64,
+}
+
+/// A mailbox inside a scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The name that [`Marks::mailboxes`] uses, or empty where the scope itself is the mailbox.
+    pub remote: String,
+    pub name: String,
+    /// What it is for, as in RFC 8621, such as `inbox` or `trash`.
+    pub role: Option<String>,
+}
+
 /// A scan reuses the stored row of an ID whose content is unchanged, so an ID must never
 /// name a different message in a later protocol epoch. Include the epoch, such as an
 /// IMAP UIDVALIDITY, in the ID.
@@ -27,6 +46,7 @@ pub enum Change<'a> {
     Put {
         id: &'a str,
         body: &'a str,
+        envelope: &'a Envelope,
         marks: &'a Marks,
     },
     /// Replaces the marks of a stored message and keeps its text. Only in a Delta. Conflict if
@@ -78,14 +98,16 @@ pub struct Operation {
     pub payload: Vec<u8>,
 }
 
-// A NULL body, flags or mailboxes matches no row.
+// A NULL in any of these matches no row.
 macro_rules! same {
     () => {
-        "(flags IS ?5 AND mailboxes IS ?6 AND EXISTS(
+        "(flags IS ?5 AND mailboxes IS ?6 AND received IS ?9 AND sender IS ?10
+            AND subject IS ?11 AND EXISTS(
             SELECT 1 FROM message_text WHERE message=local_id AND body=?4))"
     };
 }
-// Per-ID statements, bound as account, scope, ID, body, flags, mailboxes, visible, generation.
+// Per-ID statements, bound as account, scope, ID, body, flags, mailboxes, visible, generation,
+// received, sender, subject.
 // `+seen` keeps SQLite from choosing index `dead`, which scans the whole scope for each
 // message (T14).
 const DROP_FUTURE: &str = concat!(
@@ -132,20 +154,27 @@ fn split(names: String) -> BTreeSet<String> {
     names.split_whitespace().map(str::to_owned).collect()
 }
 
-/// Text, flags and mailboxes as stored.
-type Content<'a> = (&'a str, String, String);
+/// Text, envelope, flags and mailboxes as stored.
+type Content<'a> = (&'a str, &'a Envelope, String, String);
 
 fn insert(
     tx: &Transaction,
     [account, folder]: [&[u8; 8]; 2],
     generation: i64,
     id: &str,
-    (body, flags, mailboxes): &Content,
+    (body, envelope, flags, mailboxes): &Content,
 ) -> Result<()> {
+    let Envelope {
+        sender,
+        subject,
+        received,
+    } = envelope;
     tx.execute(
-        "INSERT INTO message(account,scope,remote_id,flags,mailboxes,born,seen)
-        VALUES(?1,?2,?3,?4,?5,?6,?6)",
-        params![account, folder, id, flags, mailboxes, generation],
+        "INSERT INTO message(account,scope,remote_id,flags,mailboxes,born,seen,
+            received,sender,subject) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9)",
+        params![
+            account, folder, id, flags, mailboxes, generation, received, sender, subject
+        ],
     )?;
     tx.execute(
         "INSERT INTO message_text VALUES(last_insert_rowid(),?)",
@@ -167,19 +196,33 @@ fn stage(
     content: Option<&Content>,
 ) -> Result<()> {
     let [account, folder] = key;
-    let (body, flags, mailboxes) = match content {
-        Some((body, flags, mailboxes)) => (Some(body), Some(flags), Some(mailboxes)),
-        None => (None, None, None),
+    let (body, envelope, flags, mailboxes) = match content {
+        Some((body, envelope, flags, mailboxes)) => {
+            (Some(body), Some(envelope), Some(flags), Some(mailboxes))
+        }
+        None => (None, None, None, None),
     };
+    // Rows with seen < v are dead. Extending one would revive it before cleanup.
+    let row = params![
+        account,
+        folder,
+        id,
+        body,
+        flags,
+        mailboxes,
+        v,
+        g,
+        envelope.map(|e| e.received),
+        envelope.map(|e| &e.sender),
+        envelope.map(|e| &e.subject)
+    ];
     // Undo what this scan, or an abandoned one, recorded for the ID. Matching content is spared.
     for sql in [DROP_FUTURE, EXPIRE] {
-        tx.execute(sql, params![account, folder, id, body, flags, mailboxes, v])?;
+        tx.execute(sql, row)?;
     }
     let Some(content) = content else {
         return Ok(());
     };
-    // Rows with seen < v are dead. Extending one would revive it before cleanup.
-    let row = params![account, folder, id, body, flags, mailboxes, v, g];
     if tx.execute(EXTEND, row)? == 0 {
         insert(tx, key, g, id, content)?;
     }
@@ -261,6 +304,27 @@ impl Store {
         Ok(scopes.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Names the mailboxes of a bound scope and says what they are for. Others stay as they are.
+    pub fn describe(&mut self, scope: Scope, places: &[Place]) -> Result<()> {
+        let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
+        let tx = self.db.transaction()?;
+        for Place { remote, name, role } in places {
+            if remote.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(Error::InvalidInput);
+            }
+            // Every round describes them again, so an unchanged one must not be written.
+            tx.execute(
+                "INSERT INTO mailbox(account,scope,remote,name,role) VALUES(?,?,?,?,?)
+                ON CONFLICT(account,scope,remote) DO UPDATE
+                SET name=excluded.name,role=excluded.role
+                WHERE name!=excluded.name OR role IS NOT excluded.role",
+                params![account, folder, remote, name, role],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn checkpoint(&self, scope: Scope) -> Result<Checkpoint> {
         load(&self.db, scope)
     }
@@ -337,9 +401,15 @@ impl Store {
                 [account, folder],
             )?;
         }
+        let mut places = BTreeSet::new();
         for change in changes {
-            let (id, body, marks) = match change {
-                Change::Put { id, body, marks } => (*id, Some(*body), Some(*marks)),
+            let (id, text, marks) = match change {
+                Change::Put {
+                    id,
+                    body,
+                    envelope,
+                    marks,
+                } => (*id, Some((*body, *envelope)), Some(*marks)),
                 Change::Mark { id, marks } if !scan => (*id, None, Some(*marks)),
                 Change::Mark { .. } => return Err(Error::InvalidInput),
                 Change::Delete { id } => (*id, None, None),
@@ -351,17 +421,29 @@ impl Store {
                 .map(|m| Ok::<_, Error>((joined(&m.flags)?, joined(&m.mailboxes)?)))
                 .transpose()?;
             let key = [&account, &folder];
+            // `placed` can only refer to a mailbox that has a row. The adapter names it later.
+            let names = marks.iter().flat_map(|(_, names)| names.split(' '));
+            for name in names {
+                if !places.contains(name) {
+                    tx.execute(
+                        "INSERT INTO mailbox(account,scope,remote,name) VALUES(?1,?2,?3,?3)
+                        ON CONFLICT DO NOTHING",
+                        params![account, folder, name],
+                    )?;
+                    places.insert(name.to_owned());
+                }
+            }
             // A delta edits the visible inventory. No scan is active, so no future rows exist.
-            if let (None, Some((flags, mailboxes))) = (body, &marks) {
+            if let (None, Some((flags, mailboxes))) = (text, &marks) {
                 let row = params![account, folder, id, visible, flags, mailboxes];
                 if tx.execute(MARK, row)? == 0 {
                     return Err(Error::Conflict);
                 }
                 continue;
             }
-            let content = body
+            let content = text
                 .zip(marks)
-                .map(|(body, (flags, mailboxes))| (body, flags, mailboxes));
+                .map(|((body, envelope), (flags, mailboxes))| (body, envelope, flags, mailboxes));
             if scan {
                 stage(&tx, key, visible, generation, id, content.as_ref())?;
                 continue;
@@ -692,8 +774,48 @@ mod tests {
             let slow = plan.contains("INDEX dead") || plan.contains("TEMP B-TREE");
             assert!(unique && !slow, "{plan}");
         }
-        let plan = plan(&store, CLEAN);
-        assert!(plan.contains("INDEX dead"), "{plan}");
+        let clean = plan(&store, CLEAN);
+        assert!(clean.contains("INDEX dead"), "{clean}");
+        // As the triggers on `message` find their rows.
+        let triggered = "UPDATE placed SET seen=? WHERE received=? AND message=?
+            AND mailbox IN (SELECT mailbox FROM place WHERE message=?)";
+        let list = "SELECT received,message FROM placed WHERE mailbox=? AND born<=? AND seen>=?
+            ORDER BY received DESC,message DESC";
+        for (sql, seek) in [
+            (
+                triggered,
+                "PRIMARY KEY (mailbox=? AND received=? AND message=?)",
+            ),
+            (triggered, "m USING INTEGER PRIMARY KEY (rowid=?)"),
+            (triggered, "(account=? AND scope=?)"),
+            (list, "PRIMARY KEY (mailbox=?)"),
+        ] {
+            let plan = plan(&store, sql);
+            assert!(plan.contains(seek) && !plan.contains("SCAN"), "{plan}");
+            assert!(!plan.contains("ORDER BY"), "{plan}");
+        }
+    }
+
+    /// Differs with the text, so that a stale one shows.
+    fn envelope(body: &str) -> Envelope {
+        Envelope {
+            sender: format!("{body}@example.test"),
+            subject: format!("about {body}"),
+            received: body.bytes().map(i64::from).sum::<i64>() % 3,
+        }
+    }
+
+    /// The mailbox, time and ID of everything a reader finds in `placed`, newest first.
+    fn placed(store: &Store, scope: Scope) -> Vec<(String, i64, String)> {
+        let sql = "SELECT b.remote,p.received,m.remote_id FROM mailbox b
+            JOIN placed p ON p.mailbox=b.id JOIN message m ON m.local_id=p.message
+            JOIN scope s ON s.account=b.account AND s.id=b.scope
+            WHERE b.account=? AND b.scope=? AND p.born<=s.visible AND p.seen>=s.visible
+            ORDER BY b.remote,p.received DESC,m.remote_id";
+        let key = [scope.account.to_be_bytes(), scope.id.to_be_bytes()];
+        let mut stmt = store.db.prepare(sql).unwrap();
+        let rows = stmt.query_map(key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows.unwrap().map(|row| row.unwrap()).collect()
     }
 
     fn edit(model: &mut Model, page: &Edits) {
@@ -714,7 +836,7 @@ mod tests {
         store
             .db
             .prepare(
-                "SELECT remote_id,body,flags,mailboxes FROM message m
+                "SELECT remote_id,body,flags,mailboxes,sender,subject,received FROM message m
                 JOIN message_text ON message=local_id
                 JOIN scope s ON s.account=m.account AND s.id=m.scope WHERE m.account=? AND m.scope=?
                 AND born<=visible AND seen>=visible ORDER BY remote_id",
@@ -725,7 +847,14 @@ mod tests {
                     flags: split(r.get(2)?),
                     mailboxes: split(r.get(3)?),
                 };
-                Ok((r.get(0)?, (r.get(1)?, marks)))
+                let body: String = r.get(1)?;
+                let found = Envelope {
+                    sender: r.get(4)?,
+                    subject: r.get(5)?,
+                    received: r.get(6)?,
+                };
+                assert_eq!(found, envelope(&body));
+                Ok((r.get(0)?, (body, marks)))
             })
             .unwrap()
             .map(|row| row.unwrap())
@@ -776,10 +905,23 @@ mod tests {
                         marked += 1;
                     }
                 }
+                let envelopes: Vec<_> = page
+                    .iter()
+                    .map(|(_, new)| match new {
+                        Some((Some(body), _)) => envelope(body),
+                        _ => Envelope::default(),
+                    })
+                    .collect();
                 let changes: Vec<_> = page
                     .iter()
-                    .map(|(id, new)| match new {
-                        Some((Some(body), marks)) => Change::Put { id, body, marks },
+                    .zip(&envelopes)
+                    .map(|((id, new), envelope)| match new {
+                        Some((Some(body), marks)) => Change::Put {
+                            id,
+                            body,
+                            envelope,
+                            marks,
+                        },
                         Some((None, marks)) => Change::Mark { id, marks },
                         None => Change::Delete { id },
                     })
@@ -816,6 +958,19 @@ mod tests {
                 }
                 let model: Vec<_> = shown.clone().into_iter().collect();
                 assert_eq!(visible(&store, scope), model, "seed {seed} step {step}");
+                let mut lists: Vec<_> = model
+                    .iter()
+                    .flat_map(|(id, (body, marks))| {
+                        let names = marks.mailboxes.iter().cloned();
+                        let own = marks.mailboxes.is_empty().then(String::new);
+                        let received = envelope(body).received;
+                        names
+                            .chain(own)
+                            .map(move |name| (name, received, id.clone()))
+                    })
+                    .collect();
+                lists.sort_by(|a, b| (&a.0, b.1, &a.2).cmp(&(&b.0, a.1, &b.2)));
+                assert_eq!(placed(&store, scope), lists, "seed {seed} step {step}");
                 let mut walk: Vec<(String, Marks)> = Vec::new();
                 loop {
                     let after = walk.last().map_or("", |(id, _)| id);
@@ -876,6 +1031,8 @@ mod tests {
             store.db.query_row(&sql, [], |r| r.get(0)).unwrap()
         };
         assert_eq!(count("message"), count("message_text"));
+        assert_eq!(count("placed"), count("place"));
+        assert!(count("placed") > 50);
     }
 
     #[test]
@@ -887,6 +1044,7 @@ mod tests {
         let put = Change::Put {
             id: "1",
             body: &body,
+            envelope: &Envelope::default(),
             marks: &unread,
         };
         let base = store
@@ -939,6 +1097,118 @@ mod tests {
         assert_eq!(gone.err(), Some(Error::Conflict));
     }
 
+    #[test]
+    fn a_scan_replaces_a_message_whose_envelope_changed() {
+        let (_tmp, mut store) = open();
+        let scope = store.bind(1, "INBOX").unwrap();
+        let first = envelope("a");
+        let others = [
+            Envelope {
+                sender: "b".into(),
+                ..first.clone()
+            },
+            Envelope {
+                subject: "b".into(),
+                ..first.clone()
+            },
+            Envelope {
+                received: 77,
+                ..first.clone()
+            },
+        ];
+        for new in [&first, &first].into_iter().chain(&others) {
+            let base = store.checkpoint(scope).unwrap();
+            let base = store.apply(&base, Page::Reset, &[]).unwrap();
+            let put = Change::Put {
+                id: "1",
+                body: "same",
+                envelope: new,
+                marks: &Marks::default(),
+            };
+            store
+                .apply(&base, Page::Complete("s".into()), &[put])
+                .unwrap();
+            while store.clean(50).unwrap() {}
+            let found =
+                store
+                    .db
+                    .query_row("SELECT sender,subject,received FROM message", [], |r| {
+                        Ok(Envelope {
+                            sender: r.get(0)?,
+                            subject: r.get(1)?,
+                            received: r.get(2)?,
+                        })
+                    });
+            assert_eq!(found.as_ref(), Ok(new));
+            assert_eq!(
+                placed(&store, scope),
+                [("".into(), new.received, "1".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn mailboxes_get_names_and_roles() {
+        let (_tmp, mut store) = open();
+        let scope = store.bind(1, "account").unwrap();
+        let place = |remote: &str, name: &str, role: Option<&str>| Place {
+            remote: remote.into(),
+            name: name.into(),
+            role: role.map(str::to_owned),
+        };
+        let named = |store: &Store| -> Vec<Place> {
+            let mut stmt = store
+                .db
+                .prepare("SELECT remote,name,role FROM mailbox ORDER BY remote")
+                .unwrap();
+            let rows = stmt.query_map([], |r| {
+                Ok(Place {
+                    remote: r.get(0)?,
+                    name: r.get(1)?,
+                    role: r.get(2)?,
+                })
+            });
+            rows.unwrap().map(|row| row.unwrap()).collect()
+        };
+        // A message can arrive before its mailbox has a name.
+        let base = store.checkpoint(scope).unwrap();
+        let put = Change::Put {
+            id: "1",
+            body: "",
+            envelope: &envelope("a"),
+            marks: &marks(&[], &["m1", "m2"]),
+        };
+        store
+            .apply(&base, Page::Complete("s".into()), &[put])
+            .unwrap();
+        assert_eq!(
+            named(&store),
+            [place("m1", "m1", None), place("m2", "m2", None)]
+        );
+        let first = [
+            place("m1", "In box", Some("inbox")),
+            place("m3", "Sent", Some("sent")),
+        ];
+        store.describe(scope, &first).unwrap();
+        let writes = store.db.total_changes();
+        store.describe(scope, &first).unwrap();
+        assert_eq!(store.db.total_changes(), writes);
+        store
+            .describe(scope, &[place("m1", "In box", None)])
+            .unwrap();
+        assert_eq!(
+            named(&store),
+            [
+                place("m1", "In box", None),
+                place("m2", "m2", None),
+                place("m3", "Sent", Some("sent"))
+            ]
+        );
+        let refused = store.describe(scope, &[place("m 1", "x", None)]);
+        assert_eq!(refused, Err(Error::InvalidInput));
+        assert_eq!(placed(&store, scope).len(), 2);
+    }
+
     /// T16 left open whether the lock interrupt stops an FTS5 merge. `optimize` is one large
     /// merge of every segment.
     #[test]
@@ -951,13 +1221,14 @@ mod tests {
                 (i.to_string(), words.collect::<String>())
             })
             .collect();
-        let none = Marks::default();
+        let (blank, none) = (Envelope::default(), Marks::default());
         for (n, page) in items.chunks(125).enumerate() {
             let changes: Vec<_> = page
                 .iter()
                 .map(|(id, body)| Change::Put {
                     id,
                     body,
+                    envelope: &blank,
                     marks: &none,
                 })
                 .collect();
