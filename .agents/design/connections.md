@@ -1,6 +1,6 @@
 # Production connections: TLS, login and server pauses • approved • 2026-12-22
 
-Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Step 1 of the [order of work](#order-of-work) is built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Steps 1 and 2 of the [order of work](#order-of-work) are built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
 Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
 
@@ -18,7 +18,7 @@ The user approved all five as recommended.
 
 ## One TLS policy
 
-One function builds one rustls configuration at unlock, for IMAP and JMAP: aws-lc-rs, TLS 1.2 and 1.3, and the system's certificate authorities through rustls-native-certs. That is what lettre builds for SMTP. lettre cannot take a finished configuration, so SMTP keeps its own copy of the same policy.
+Built in step 2 ([tls.rs](../../crates/daemon/src/tls.rs)), and used by the adapters from steps 3 and 4 on. One function builds one rustls configuration at unlock, for IMAP and JMAP: aws-lc-rs, TLS 1.2 and 1.3, and the system's certificate authorities through rustls-native-certs. That is what lettre builds for SMTP. lettre cannot take a finished configuration, so SMTP keeps its own copy of the same policy.
 
 - There is no plaintext constructor, in tests either. The loopback tests get TLS with the certificate the SMTP tests use, so tests and production take the same path.
 - There is no option to skip verification. A private authority belongs in the system's store.
@@ -66,7 +66,7 @@ The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects
 
 ## Failures the user can see
 
-One new failure, `Untrusted`: the certificate is invalid, expired or for another name. It is retried with backoff, because a hotel network causes it too, and shown as `untrusted-certificate`. Today a bad certificate looks like a lost connection. The same state should go to SMTP, which has the [same gap](submission.md).
+Built in step 2. One new failure, `Untrusted`: the certificate is invalid, expired or for another name. It is retried with backoff, because a hotel network causes it too, and shown as `untrusted-certificate`. SMTP reports it the same way, as `outbox=3:untrusted-certificate`, until a later attempt gets past it. A server that only speaks an old TLS version is not a certificate problem and still looks like a lost connection.
 
 ## How a pause ends
 
@@ -127,7 +127,7 @@ Third-party packages built into the daemon on Linux, counted with cargo tree:
 Each step ends with the usual checks, and only uses loopback servers and synthetic secrets.
 
 1. **Storage and pauses:** done ([T31](../logs/index.md)). Schema v7, the migration with its restore trial, the pause rule in storage and driver, and deleting synced mail with an account.
-2. **TLS:** the shared configuration and `Untrusted`.
+2. **TLS:** done ([T32](../logs/index.md)). The shared configuration, connecting with it, and `Untrusted` for IMAP, JMAP and SMTP.
 3. **IMAP:** TLS and login. Tests: wrong certificate, wrong name, expired, no authorities, each login answer above, PREAUTH, no `AUTH=PLAIN`, login without SASL-IR, and no secret sent before the certificate is checked.
 4. **JMAP:** TLS, discovery and login. Tests: redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session.
 5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.

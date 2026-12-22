@@ -38,10 +38,11 @@ dependencies = [
  "lettre",
  "reqwest",
  "rustix",
- "rustls",
+ "rustls-native-certs",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

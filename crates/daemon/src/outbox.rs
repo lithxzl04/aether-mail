@@ -31,6 +31,9 @@ const OPEN_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(300)
 };
 
+/// What the status calls a server whose certificate is not trusted.
+pub const UNTRUSTED: &str = "untrusted-certificate";
+
 /// RCPT replies by address.
 pub type Replies = Vec<(String, Reply)>;
 
@@ -39,6 +42,8 @@ pub enum Opened<D> {
     Ready(D, Replies),
     /// The attempt ended before delivery. Lists the replies that name a recipient.
     NotSent(Replies),
+    /// The server's certificate is not valid for it, so nothing was sent.
+    Untrusted,
     /// The server does not accept the account's credentials.
     LoginRefused,
 }
@@ -67,6 +72,7 @@ pub trait Transport: Send + 'static {
 
 pub enum Outcome {
     NotSent(Replies),
+    Untrusted,
     LoginRefused,
     Final(Reply),
     Unknown,
@@ -130,6 +136,7 @@ pub async fn send_one<T: Transport>(account: u64, transport: &mut T, outbox: &Ou
             }
         }
         Ok(Opened::NotSent(replies)) => Outcome::NotSent(replies),
+        Ok(Opened::Untrusted) => Outcome::Untrusted,
         Ok(Opened::LoginRefused) => {
             outbox.send(Request::End(attempt, Outcome::LoginRefused));
             return Step::Failed(Failure::LoginRefused);
@@ -185,8 +192,9 @@ pub struct Queue {
     shield: Arc<Mutex<()>>,
     /// Attempts whose content may have been sent and whose outcome is not committed.
     sending: usize,
-    /// What keeps an account's mail from being sent until the next unlock: a step that could
-    /// not be stored, or refused credentials.
+    /// What keeps an account's mail from being sent. Until the next unlock: a step that could
+    /// not be stored, or refused credentials. Until a later attempt gets past it: a certificate
+    /// that is not trusted.
     pub problems: BTreeMap<u64, &'static str>,
 }
 
@@ -247,10 +255,17 @@ impl Queue {
         attempt: &Attempt,
         outcome: &Outcome,
     ) -> aether_storage::Result<()> {
+        let account = attempt.account;
+        if self.problems.get(&account) == Some(&UNTRUSTED) {
+            self.problems.remove(&account);
+        }
         match outcome {
             Outcome::Final(_) | Outcome::Unknown => self.sending = self.sending.saturating_sub(1),
             Outcome::LoginRefused => {
-                self.problems.insert(attempt.account, "login-refused");
+                self.problems.insert(account, "login-refused");
+            }
+            Outcome::Untrusted => {
+                self.problems.entry(account).or_insert(UNTRUSTED);
             }
             Outcome::NotSent(_) => {}
         }
@@ -260,7 +275,9 @@ impl Queue {
             Outcome::NotSent(replies) => {
                 (end(Ended::NotSent(&borrowed(replies))), Ended::NotSent(&[]))
             }
-            Outcome::LoginRefused => (end(Ended::NotSent(&[])), Ended::NotSent(&[])),
+            Outcome::Untrusted | Outcome::LoginRefused => {
+                (end(Ended::NotSent(&[])), Ended::NotSent(&[]))
+            }
             Outcome::Final(reply) => (end(Ended::Final(*reply)), Ended::Unknown),
             Outcome::Unknown => (end(Ended::Unknown), Ended::Unknown),
         };
@@ -750,6 +767,62 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn a_certificate_problem_shows_until_a_later_attempt_gets_past_it() {
+        /// Whether each attempt meets a certificate that is not trusted.
+        struct Certificates(Vec<bool>);
+        impl Transport for Certificates {
+            type Data = ();
+            async fn open(&mut self, _: &Attempt) -> Opened<()> {
+                match self.0.pop() {
+                    Some(true) => Opened::Untrusted,
+                    _ => Opened::NotSent(Vec::new()),
+                }
+            }
+            async fn content(&mut self, (): (), _: &[u8]) -> Option<Reply> {
+                unreachable!()
+            }
+        }
+        let (_tmp, dir, _) = profile();
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        for (account, id) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let out = Outgoing {
+                id: [id; 16],
+                sender: "me@example.test",
+                recipients: &["a"],
+                message: MESSAGE.as_bytes(),
+            };
+            store.queue(account, &out, 0).unwrap();
+        }
+        drop(store);
+        // Taken from the end: account 1 loses the problem, account 2 gets it.
+        let transports = vec![
+            (1, Certificates(vec![false, true])),
+            (2, Certificates(vec![true, false])),
+        ];
+        let session =
+            Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
+        thread::sleep(Duration::from_millis(1000));
+        let status = session.status().get();
+        assert!(
+            status.ends_with(" outbox=2:untrusted-certificate"),
+            "{status}"
+        );
+        assert!(matches!(session.lock().unwrap(), Closed::Locked));
+        let store = Store::unlock(&dir, PASS).unwrap();
+        for submission in store
+            .outbox(1)
+            .unwrap()
+            .iter()
+            .chain(&store.outbox(2).unwrap())
+        {
+            let RecipientStatus {
+                state, attempts, ..
+            } = submission.recipients[0];
+            assert_eq!((state, attempts), (RecipientState::Deferred, 1));
+        }
     }
 
     #[test]

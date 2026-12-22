@@ -864,7 +864,7 @@ fn a_pause_holds_the_account_across_sessions_and_ends() {
             assert_eq!(bench.states().last().unwrap(), "paused");
 
             // The next session is as quiet.
-            let next = Script::default();
+            let next = script(Failure::Interrupted);
             let calls = next.calls.clone();
             assert!(timeout(limit(200), poll(next)).await.is_err());
             assert!(calls.lock().unwrap().is_empty());
@@ -881,6 +881,30 @@ fn a_pause_holds_the_account_across_sessions_and_ends() {
         assert_eq!(saved().await, Ok(None));
         assert_eq!(bench.states().last().unwrap(), "login-refused");
     });
+}
+
+#[test]
+fn an_untrusted_certificate_is_shown_and_tried_again() {
+    let bench = Bench::new();
+    let script = Script {
+        pages: [Err(Failure::Untrusted)].into(),
+        ..Script::default()
+    };
+    run(async {
+        let poll = sync::<_, crate::smtp::Smtp>(1, script, bench.events(), None);
+        let mut poll = std::pin::pin!(poll);
+        for _ in 0..100 {
+            assert!(
+                timeout(Duration::from_millis(100), &mut poll)
+                    .await
+                    .is_err()
+            );
+            if bench.states().len() > 1 {
+                break;
+            }
+        }
+    });
+    assert_eq!(bench.states(), ["untrusted-certificate", "synced@1"]);
 }
 
 #[test]

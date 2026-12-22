@@ -69,6 +69,7 @@ enum Written {
 |Failure|Daemon's reaction|
 |---|---|
 |`Interrupted`|Reconnect and retry with backoff|
+|`Untrusted`|The certificate is not valid for the server, so nothing was sent. Like `Interrupted`, but status says `untrusted-certificate`|
 |`Paused(Option<Duration>)`|Hold back the login's sync, writes, checks and submissions for that long, saved across restarts (D25, D26). `None` is a delay that cannot be read and counts as 15 minutes. No pause is longer than 24 hours ([ADR-0011](../decisions/ADR-0011-connections.md))|
 |`Expired`|Reset the scope and scan again. Expired at `Start`, or twice in one round, is an error, so it cannot loop|
 |`LoginRefused`|Stop the account until the user acts, as SMTP does today|

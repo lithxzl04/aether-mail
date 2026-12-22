@@ -165,7 +165,7 @@ Limits:
 
 Limits:
 - The daemon connects for stored accounts ([ADR-0008](../decisions/ADR-0008-account-passwords.md)), but no command queues mail yet, so it still sends nothing. Token refresh waits for OAuth accounts.
-- A TLS or connection failure is retried like any other, and nothing tells the user that the certificate was the reason.
+- A TLS or connection failure is retried like any other and uses up one of the 8 attempts. If the certificate was the reason, status says so, as in `outbox=3:untrusted-certificate`, until a later attempt gets past it.
 - lettre does not wipe its copy of the credentials from memory. The transport keeps its own copy in a wiped buffer and makes lettre's only for the AUTH command.
 - An upload that breaks off before the end is unknown, although the server cannot have accepted it. This follows the lifecycle above and could be refined.
 - Tested only against a scripted loopback server, never a real one.

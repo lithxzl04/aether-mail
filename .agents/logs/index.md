@@ -113,3 +113,13 @@ T31 • 2026-12-22 • Schema v7, the first migration and pauses that end ([ADR-
 **Found.** `profile.db-wal` can remain after a lock, in v6 too, because the lock interrupts SQLite's last cleanup. The next unlock reads it, so nothing is lost. It matters when a copy is restored by hand.
 
 Not tested: a killed process or lost power during the migration, a full disk, and a profile too large for the 15 s that `aetherd unlock` waits.
+
+T32 • 2026-12-22 • One TLS configuration for IMAP and JMAP, and a status for a certificate that is not trusted ([design](../design/connections.md#one-tls-policy)), at base cff80f6. `nix flake check --cores 2 --no-write-lock-file` passed, and its build ran 92 tests (8 core, 25 storage, 59 daemon, one storage measurement ignored) → lamfccgwxbdhllk733f0vn712smnnkvr-aetherd, on the remote builder. The built source equals the committed one. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and a fresh `cargo audit` passed, with the known chrono warning. The installed daemon has the same 71 third-party packages as before, without ring.
+
+**Connecting** was tested on loopback with a trusted certificate, one for another name, an expired one, an empty authority store, the system's store, a server without TLS, one that closes and one that stays silent. By hand, `SSL_CERT_FILE` pointed the same code at a file with the test certificate: TLS 1.3 and 1.2 connected, TLS 1.1 did not, and a missing file gave `Untrusted`. No public server was contacted.
+
+**Deliberate faults.** Not looking inside `io::Error` for the reason, not clearing the problem after a later attempt, and ignoring a saved pause at unlock each failed a test.
+
+**Correction to T31.** Its pause test did not check that the next session stays quiet, because the scripted server it used records no calls. The code was right. The test now fails if the pause is ignored.
+
+Not tested: a network that intercepts TLS, and a server with several addresses of which only some have a valid certificate.

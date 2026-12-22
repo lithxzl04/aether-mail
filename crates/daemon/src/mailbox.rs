@@ -70,6 +70,9 @@ pub struct Batch {
 pub enum Failure {
     /// The connection failed, or the server is briefly unavailable without naming a delay.
     Interrupted,
+    /// The server's certificate is not valid for it, so nothing was sent. A network that asks
+    /// for a login first can cause it too.
+    Untrusted,
     /// The server asked for quiet. `None` if its delay cannot be read.
     Paused(Option<Duration>),
     /// The position means nothing to the server any more. Only a new scan helps.
@@ -264,6 +267,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
             }
             Stop::Server(Failure::LoginRefused) => return db.show("login-refused").await,
             Stop::Server(Failure::Interrupted) => format!("backoff-{failures}"),
+            Stop::Server(Failure::Untrusted) => outbox::UNTRUSTED.into(),
             Stop::Server(Failure::Expired | Failure::AccessLost | Failure::Protocol) => {
                 format!("protocol-error-{failures}")
             }

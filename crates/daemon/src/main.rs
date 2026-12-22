@@ -6,6 +6,7 @@ mod mailbox;
 mod outbox;
 mod session;
 mod smtp;
+mod tls;
 
 use aether_storage::{Error, Store};
 use mailbox::{Mailbox, synthetic};

@@ -12,7 +12,10 @@ getrandom = "0.4"
 # native-tls, connection pool or lookup of the host name.
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 rustix = { version = "1.1", features = ["net", "process"] }
-tokio = { version = "1.55", default-features = false, features = ["rt", "sync", "time"] }
+# TLS for IMAP and JMAP (ADR-0011), with the features lettre already enables.
+rustls-native-certs = "0.8"
+tokio = { version = "1.55", default-features = false, features = ["net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 zeroize = "1.9"
 
 [dev-dependencies]
@@ -22,7 +25,5 @@ reqwest = { version = "=0.13.5", default-features = false }
 serde_json = "=1.0.157"
 # Loopback IMAP only. Without the default features the adapter does its own socket I/O.
 imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
-# The TLS side of the loopback server, with the features lettre already enables.
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tempfile = "3"
-tokio = { version = "1.55", default-features = false, features = ["io-util", "net"] }
+tokio = { version = "1.55", default-features = false, features = ["io-util"] }

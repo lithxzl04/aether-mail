@@ -1,6 +1,9 @@
 //! SMTP submission over TLS (ADR-0007 step 3). Drives lettre's connection one command at a
 //! time, because its `send` hides which recipients were accepted (D13).
-use crate::outbox::{Opened, Replies, Transport};
+use crate::{
+    outbox::{Opened, Replies, Transport},
+    tls::{CONNECT_LIMIT, untrusted},
+};
 use aether_storage::{Account, Attempt, Reply, Server, Servers};
 use lettre::{
     Address,
@@ -22,8 +25,6 @@ use std::{
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
-/// Per resolved address, so an unreachable IPv6 address still leaves time for IPv4.
-const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// Content is written in blocks of this size.
 const BLOCK: usize = 64 << 10;
 /// RFC 5321 §4.5.3.2.5: longest wait for one block to be written.
@@ -107,21 +108,21 @@ impl Smtp {
     }
 
     /// An encrypted connection and the server's reply to EHLO.
-    async fn connect(&self) -> Option<(AsyncSmtpConnection, Response)> {
+    async fn connect(&self) -> Result<(AsyncSmtpConnection, Response), Error> {
         // An address literal for localhost. The real host name would identify this machine.
         let me = ClientId::default();
         let implicit = (self.security == Security::Implicit).then(|| self.tls.clone());
         let server = (self.host.as_str(), self.port);
         let connecting =
             AsyncSmtpConnection::connect_tokio1(server, Some(CONNECT_LIMIT), &me, implicit, None);
-        let mut connection = connecting.await.ok()?;
+        let mut connection = connecting.await?;
         if !connection.is_encrypted() {
             // Fails if the server does not offer STARTTLS or sends anything early.
-            connection.starttls(self.tls.clone(), &me).await.ok()?;
+            connection.starttls(self.tls.clone(), &me).await?;
         }
         // lettre drops the SIZE line of its own EHLO, so ask again.
-        let hello = connection.command(Ehlo::new(me)).await.ok()?;
-        Some((connection, hello))
+        let hello = connection.command(Ehlo::new(me)).await?;
+        Ok((connection, hello))
     }
 
     async fn login(&self, connection: &mut AsyncSmtpConnection) -> Login {
@@ -152,8 +153,10 @@ impl Transport for Smtp {
     type Data = AsyncSmtpConnection;
 
     async fn open(&mut self, attempt: &Attempt) -> Opened<AsyncSmtpConnection> {
-        let Some((mut connection, hello)) = self.connect().await else {
-            return Opened::NotSent(Vec::new());
+        let (mut connection, hello) = match self.connect().await {
+            Ok(connected) => connected,
+            Err(error) if untrusted(&error) => return Opened::Untrusted,
+            Err(_) => return Opened::NotSent(Vec::new()),
         };
         let unsent = match self.login(&mut connection).await {
             Login::Done => match envelope(&mut connection, &hello, attempt).await {
@@ -361,47 +364,18 @@ mod tests {
         Closed, Session,
         tests::{PASS, pass, profile},
     };
+    use crate::tls::tests::{CERTIFICATE, Stream, encrypt};
     use aether_storage::{Outgoing, RecipientState, Store};
     use lettre::transport::smtp::client::{Certificate, CertificateStore};
-    use rustls::{
-        ServerConfig, ServerConnection, StreamOwned,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    };
     use std::{
-        io::{BufRead, BufReader, Read, Write},
+        io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
-        sync::Arc,
         thread::{self, JoinHandle},
         time::Instant,
     };
 
-    /// Synthetic, made for this test: self-signed for `localhost`, valid until 2126. The key
-    /// protects nothing.
-    const CERTIFICATE: &str = "\
------BEGIN CERTIFICATE-----\n\
-MIIBrjCCAVSgAwIBAgIUNNDioQIUecJwlyJPu9K/29BxTlYwCgYIKoZIzj0EAwIw\n\
-JzElMCMGA1UEAwwcQWV0aGVyIHN5bnRoZXRpYyB0ZXN0IHNlcnZlcjAgFw0yNjEy\n\
-MjIwNzMxMDVaGA8yMTI2MTEyODA3MzEwNVowJzElMCMGA1UEAwwcQWV0aGVyIHN5\n\
-bnRoZXRpYyB0ZXN0IHNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMp4\n\
-ub8zSmByq3mevXyu6eAo+WJ/VSiGHLFPQO6dqbHm3+jHn+MJrn9yme0tG8ev/vSQ\n\
-/sklgKmkqFKwPOmG5s+jXDBaMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAOBgNVHQ8B\n\
-Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFPZm2xzWv/Sx\n\
-meID4G5Nbd1hDZ2gMAoGCCqGSM49BAMCA0gAMEUCIQD9XJ6BfEp/Dq47UBh6VEjW\n\
-+fBD1gyKVpZE0kvojPriIwIgRQD1iAusl2lsUUCiuw6rrFEYpd6BeEACZAeiUeRK\n\
-VMw=\n\
------END CERTIFICATE-----\n";
-    const KEY: &str = "\
------BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgEDtyxF7wVAkt4sha\n\
-UqhuNJX9r8F6xnFE3rmJKrcKkJihRANCAATKeLm/M0pgcqt5nr18rungKPlif1Uo\n\
-hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
------END PRIVATE KEY-----\n";
-
     const MESSAGE: &str = "Subject: synthetic\r\n\r\n.starts with a dot\r\n";
     const EIGHT_BIT: &str = "Subject: synthetic\r\n\r\nna\u{ef}ve\r\n";
-
-    trait Stream: Read + Write + Send {}
-    impl<T: Read + Write + Send> Stream for T {}
 
     /// What the server says. The defaults accept everything over implicit TLS.
     #[derive(Clone, Copy)]
@@ -434,18 +408,8 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
         ..ACCEPT
     };
 
-    fn encrypt(socket: &TcpStream) -> BufReader<Box<dyn Stream>> {
-        let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
-            .unwrap();
-        let tls = ServerConnection::new(Arc::new(config)).unwrap();
-        BufReader::new(Box::new(StreamOwned::new(tls, socket.try_clone().unwrap())))
+    fn encrypted(socket: &TcpStream) -> BufReader<Box<dyn Stream>> {
+        BufReader::new(encrypt(socket))
     }
 
     /// Serves one connection and returns every line it received, with `tls` where a
@@ -458,7 +422,7 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
             let (socket, _) = listener.accept().unwrap();
             let mut stream: BufReader<Box<dyn Stream>> = if script.implicit {
                 log.push("tls".into());
-                encrypt(&socket)
+                encrypted(&socket)
             } else {
                 BufReader::new(Box::new(socket.try_clone().unwrap()))
             };
@@ -496,7 +460,7 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
                     }
                     "STARTTLS" => {
                         let _ = stream.get_mut().write_all(script.starttls.as_bytes());
-                        stream = encrypt(&socket);
+                        stream = encrypted(&socket);
                         log.push("tls".into());
                         answer.clear();
                         continue;
@@ -810,7 +774,10 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
         let session =
             Session::unlock(dir.clone(), pass(), synthetic(), |_| Ok(transports)).unwrap();
         thread::sleep(Duration::from_secs(2));
-        assert!(!session.status().get().contains("outbox"));
+        // The server for another name is the fifth.
+        let problems = " outbox=5:untrusted-certificate,100:untrusted-certificate";
+        let status = session.status().get();
+        assert!(status.ends_with(problems), "{status}");
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
 
         let store = Store::unlock(&dir, PASS).unwrap();
