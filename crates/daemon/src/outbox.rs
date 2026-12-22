@@ -161,9 +161,14 @@ fn retry_delay(tries: u32, random: u64) -> u64 {
 }
 
 fn now() -> u64 {
+    since_1970().as_secs()
+}
+
+/// Zero if the clock is set before that.
+pub fn since_1970() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs())
+        .unwrap_or_default()
 }
 
 /// Interrupts the storage thread, but not while it commits the outcome of an attempt. An

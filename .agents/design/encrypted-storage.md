@@ -41,3 +41,17 @@ Recommend explicit passphrase unlock, offline recovery and pause on session lock
 profile.db contains messages, FTS, checkpoints, intents, outgoing mail, and accounts with their passwords ([ADR-0008](../decisions/ADR-0008-account-passwords.md)). SQLCipher runs with `secure_delete` on, so a replaced password is overwritten in the database file. Filesystem snapshots and SSD wear levelling can still keep old encrypted pages. key.db contains the profile secret inside another encrypted database. Creation is exclusive. Unlock requires existing files, owner-private permissions, a directory lock, SQLCipher 4, key verification and supported profile application ID and schema. The service must drop Store to lock. Application lifecycle handling is still required. The guard assumes a trusted parent and does not defend against a malicious same-UID process.
 
 Store::recover opens the existing data with the code before writing a new wrapper. It reopens the encrypted staging database and checks the secret before renaming and syncing the directory. This is not data-key rotation. A crash can leave encrypted staging files or incomplete initial profiles. Never automatically delete them or retry creation over existing files. No recovery UI, keychain integration, backup manager, attachment store or session listener exists yet.
+
+## Migration from v6
+
+Opening a v6 profile, with the passphrase or the recovery code, turns it into v7 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)):
+
+1. Move the write-ahead log into `profile.db` and close it.
+2. Copy it, open the copy with the key, and run SQLite's integrity check on every page. Then name it `profile.v6.db`.
+3. Change `profile.db` in one transaction.
+
+A failure or crash at any point leaves a usable v6 profile, and the next unlock tries again. It needs free space for a second copy.
+
+**Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.v6.db` over `profile.db`. The log can remain after a lock, and it belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
+
+Everything since the migration is lost that way, including the record of sent mail. A message that was queued in the copy and sent since would be **sent again**. There is no restore command for this reason.

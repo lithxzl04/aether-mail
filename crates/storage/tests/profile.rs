@@ -1,9 +1,14 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
     Account, Change, Error, Marks, Operation, OperationState, Outgoing, Page, RecipientState,
-    Refusal, Reply, Store,
+    Refusal, Reply, Server, Servers, Store,
 };
-use std::{collections::BTreeSet, fs, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::PermissionsExt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use zeroize::Zeroizing;
 
 const PASS: &str = "synthetic profile passphrase";
@@ -334,11 +339,14 @@ fn outbox_survives_restart_without_plaintext() {
     db.queue(1, &out, 0).unwrap();
     let account = Account {
         address: "aetheraddresscanary@example.test".into(),
-        host: "aetherhostcanary.example.test".into(),
-        port: 465,
-        starttls: false,
-        user: "aetherusercanary".into(),
-        password: Zeroizing::new("aetherpasswordcanary".into()),
+        secret: Zeroizing::new("aetherpasswordcanary".into()),
+        token: false,
+        servers: Servers::Smtp(Server {
+            host: "aetherhostcanary.example.test".into(),
+            port: 465,
+            starttls: false,
+            user: "aetherusercanary".into(),
+        }),
     };
     db.add_account(&account).unwrap();
     let attempt = db.claim_submission(1, 0).unwrap().unwrap();
@@ -385,8 +393,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
     ));
 
     // v1 to v5 profiles are refused, not migrated (ADR-0006 to ADR-0010). Future versions too.
+    // ADR-0011 migrates v6.
     let file = path.join("profile.db");
-    for version in [1, 2, 3, 4, 5, 7] {
+    for version in [1, 2, 3, 4, 5, 8] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
@@ -398,6 +407,176 @@ fn refuse_other_versions_and_symlinked_profiles() {
         ));
         assert_eq!(fs::read(&file).unwrap(), before);
     }
+}
+
+/// Every row of the tables that hold user data, and the schema without its spacing and comments.
+fn dump(db: &rusqlite::Connection) -> (BTreeSet<String>, Vec<String>) {
+    let list = |sql: &str| -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let schema = list("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL");
+    let schema = schema.iter().map(|sql| {
+        let lines = sql.lines().map(|line| line.split("--").next().unwrap());
+        let sql: String = lines.collect();
+        sql.replace([' ', '"'], "")
+    });
+    let mut rows = Vec::new();
+    for table in list("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") {
+        // SQLite's own tables for the search index differ with every rebuild.
+        if table.starts_with("search") {
+            continue;
+        }
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let width = stmt.column_count();
+        let mut found = stmt.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values = (0..width).map(|i| row.get::<_, rusqlite::types::Value>(i).unwrap());
+            rows.push(format!("{table} {:?}", values.collect::<Vec<_>>()));
+        }
+    }
+    (schema.collect(), rows)
+}
+
+#[test]
+fn a_v6_profile_becomes_v7_and_can_go_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    let key = Store::create(&dir, PASS).unwrap();
+    let file = dir.join("profile.db");
+    let open = |path: &std::path::Path| {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.key(Some("main"), key.expose(), false).unwrap();
+        db
+    };
+    let version = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let (fresh, _) = dump(&open(&file));
+
+    // Rows as v6 wrote them. Account 5 was removed, so 6 is the next id.
+    fs::remove_file(&file).unwrap();
+    let old = open(&file);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    old.execute_batch(include_str!("schema-v6.sql")).unwrap();
+    old.pragma_update(None, "journal_mode", "WAL").unwrap();
+    old.execute_batch(
+        "INSERT INTO account VALUES
+            (3,'a@example.test','smtp.example.test',465,0,'a','synthetic a'),
+            (4,'b@example.test','localhost',587,1,'bee','synthetic b');
+        UPDATE sqlite_sequence SET seq=5 WHERE name='account';
+        INSERT INTO pause VALUES(x'0000000000000001',60000), (x'0000000000000003',NULL),
+            (x'0000000000000004',9223372036854775807);
+        INSERT INTO scope VALUES(x'0000000000000003',x'0000000000000001',x'0000000000000002',
+            'cursor',NULL,1,1,'INBOX');
+        INSERT INTO message VALUES(1,x'0000000000000003',x'0000000000000001','m1','seen','',1,
+            9223372036854775807);
+        INSERT INTO message_text VALUES(1,'aethermigrated words');
+        INSERT INTO intent VALUES(1,x'0000000000000003',x'0000000000000001',
+            x'01010101010101010101010101010101',x'0102','uncertain',1,2,3000,NULL);
+        INSERT INTO submission VALUES(1,x'0000000000000003',x'02020202020202020202020202020202',
+            'a@example.test','idle',1);
+        INSERT INTO submission_chunk VALUES(1,0,x'0304');
+        INSERT INTO submission_recipient VALUES(1,'to@example.test','deferred',1,99,0,451,NULL);",
+    )
+    .unwrap();
+    let before = dump(&old);
+
+    // What cannot be copied or changed stays v6 and usable.
+    let staging = dir.join("profile.v6.new");
+    fs::create_dir(&staging).unwrap();
+    // As after a crash: closing would move the write-ahead log into the file.
+    let log = dir.join("profile.db-wal");
+    let crashed = [&file, &log].map(|path| fs::read(path).unwrap());
+    drop(old);
+    fs::write(&file, &crashed[0]).unwrap();
+    fs::write(&log, &crashed[1]).unwrap();
+    assert!(Store::unlock(&dir, PASS).is_err());
+    fs::remove_dir(&staging).unwrap();
+    let old = open(&file);
+    old.execute_batch("CREATE TABLE pause_v6(a)").unwrap();
+    drop(old);
+    assert!(Store::unlock(&dir, PASS).is_err());
+    let old = open(&file);
+    assert_eq!(version(&old), 6);
+    old.execute_batch("DROP TABLE pause_v6").unwrap();
+    assert!(dump(&old) == before);
+    drop(old);
+
+    // The second round restores the copy that the first one kept.
+    let backup = dir.join("profile.v6.db");
+    for round in 0..2 {
+        let db = Store::unlock(&dir, PASS).unwrap();
+        let accounts: Vec<_> = db.accounts().unwrap();
+        let accounts = accounts.iter().map(|(id, account)| {
+            let Servers::Smtp(smtp) = &account.servers else {
+                panic!("not an SMTP account");
+            };
+            let Server {
+                host,
+                port,
+                starttls,
+                user,
+            } = smtp;
+            let (address, secret, token) = (&account.address, &*account.secret, account.token);
+            format!("{id} {address} {host} {port} {starttls} {user} {secret} {token}")
+        });
+        assert_eq!(
+            accounts.collect::<Vec<_>>(),
+            [
+                "3 a@example.test smtp.example.test 465 false a synthetic a false",
+                "4 b@example.test localhost 587 true bee synthetic b false",
+            ],
+            "{round}"
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        for (account, wait) in [(1, 60), (3, 15 * 60), (4, 24 * 60 * 60)] {
+            let left = db.pause(account, now).unwrap().unwrap();
+            let longest = Duration::from_secs(wait);
+            assert!(left <= longest && left > longest - Duration::from_secs(30));
+        }
+        assert_eq!(db.outbox(3).unwrap()[0].recipients[0].attempts, 1);
+        assert_eq!(
+            db.search(Scope { account: 3, id: 1 }, "aethermigrated"),
+            Ok(vec!["m1".into()])
+        );
+        drop(db);
+        assert!(!staging.exists());
+
+        let new = open(&file);
+        let (schema, rows) = dump(&new);
+        assert_eq!(schema, fresh);
+        let same = |rows: &[String]| -> Vec<String> {
+            let changed = ["account ", "server ", "pause "];
+            let kept = rows
+                .iter()
+                .filter(|row| !changed.iter().any(|t| row.starts_with(t)));
+            kept.cloned().collect()
+        };
+        assert_eq!(same(&rows), same(&before.1));
+        drop(new);
+        let copy = open(&backup);
+        assert_eq!(version(&copy), 6);
+        assert!(dump(&copy) == before);
+        drop(copy);
+        fs::copy(&backup, &file).unwrap();
+    }
+    let mut db = Store::recover(&dir, key.expose(), "another synthetic passphrase").unwrap();
+    assert_eq!(db.remove_account("b@example.test"), Ok(true));
+    let account = Account {
+        address: "c@example.test".into(),
+        secret: Zeroizing::new("synthetic c".into()),
+        token: true,
+        servers: Servers::Jmap(Server {
+            host: "localhost".into(),
+            port: 443,
+            starttls: false,
+            user: "c".into(),
+        }),
+    };
+    assert_eq!(db.add_account(&account), Ok(6));
 }
 
 /// Measurement, not a pass criterion: a pending lock waits for the current transaction.

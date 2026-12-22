@@ -226,7 +226,7 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
 
     // Nothing else can queue mail yet, so the test does it in the profile.
     let mut db = Store::unlock(&profile, PASS).unwrap();
-    let passwords = db.accounts().unwrap().into_iter().map(|(_, a)| a.password);
+    let passwords = db.accounts().unwrap().into_iter().map(|(_, a)| a.secret);
     let passwords: Vec<_> = passwords.map(|p| p.to_string()).collect();
     assert_eq!(passwords, ["changed mail password", PASSWORD]);
     for (id, sender) in [(3, "a@example.test"), (4, "b@example.test")] {

@@ -29,7 +29,7 @@ Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-p
 
 Open:
 - OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
-- Before real accounts (backlog I): a profile that is not synthetic and shows its recovery code, a tested migration for the next schema, and the D-Bus lock triggers.
+- Before real accounts (backlog I): a profile that is not synthetic and shows its recovery code, a rule for the copy that a migration keeps, and the D-Bus lock triggers.
 - Nothing checks a login when an account is added. A wrong password shows only when mail is due.
 
 ## Protocol research • 2026-12-22
@@ -90,13 +90,20 @@ The [IMAP adapter](#loopback-imap--2026-12-22) followed. Production HTTP, TLS, a
 
 ## Loopback IMAP • 2026-12-22
 
-The last step of the [order of work](design/provider-interface.md#order-of-work) is done in daemon tests ([design](design/provider-interface.md#imap-over-loopback), [D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). imap-next 0.3.4 is approved as a dev-dependency only. Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::imap` in the Nix shell.
+The last step of the [order of work](design/provider-interface.md#order-of-work) is done in daemon tests ([design](design/provider-interface.md#imap-over-loopback), [D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). imap-next 0.3.4 is still a dev-dependency, and approved for the installed daemon since [ADR-0011](decisions/ADR-0011-connections.md). Run `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::imap` in the Nix shell.
 
 The driver follow-up from the JMAP review is fixed: a queued write that ends in `NotSent(Protocol)` or `NotSent(Expired)` no longer holds up every pull.
 
 Open, each needing the user's decision:
-- the [connection proposal](design/connections.md), with five decisions: libraries, IMAP login, where a JMAP secret may go, how a pause ends, and migrating to schema v7
 - how to compare UIDs on large servers without QRESYNC, which needs a contract change
 - who owns the OAuth registration (backlog H)
 
 The UI comparison (backlog G) depends on none of these. f0578e2 and earlier are pushed.
+
+## Connections to real servers • 2026-12-22
+
+[ADR-0011](decisions/ADR-0011-connections.md) approves the [design](design/connections.md). Step 1 of its [order of work](design/connections.md#order-of-work) is done ([T31](logs/index.md)). Next is step 2, one TLS configuration for IMAP and JMAP and a visible failure for a certificate that is not trusted.
+
+Good to know:
+- The migration leaves `profile.v6.db` beside the profile, with old passwords in it. [Going back](design/encrypted-storage.md#migration-from-v6) can send mail twice.
+- [migrate-v7.sql](../crates/storage/src/migrate-v7.sql) must end with the same tables as schema.sql. A test compares them, using the old schema in `crates/storage/tests/schema-v6.sql`.

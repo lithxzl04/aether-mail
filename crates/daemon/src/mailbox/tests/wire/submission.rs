@@ -1,14 +1,14 @@
 //! JMAP submission through the daemon's priority queue and the encrypted recipient ledger.
 use super::*;
 use crate::{
-    outbox::{self, Step},
+    outbox::{self, Step, since_1970},
     session::{
         Closed, Session,
         tests::{PASS, pass, profile},
     },
 };
 use aether_storage::{
-    Outgoing, Pause,
+    Outgoing,
     RecipientState::{self, *},
     Store,
 };
@@ -373,10 +373,9 @@ fn a_submission_pause_survives_restart_and_holds_sync_before_the_next_claim() {
                 }
                 assert!(matches!(session.lock().unwrap(), Closed::Locked));
                 let store = Store::unlock(&dir, PASS).unwrap();
-                assert_eq!(
-                    store.pause(1).unwrap(),
-                    Some(Pause::For(Duration::from_secs(120)))
-                );
+                let left = store.pause(1, since_1970()).unwrap().unwrap();
+                let asked = Duration::from_secs(120);
+                assert!(left <= asked && left > asked - Duration::from_secs(30));
                 let ledger = store.outbox(1).unwrap();
                 assert_eq!(ledger[0].recipients[0].state, Unknown);
                 assert_eq!(ledger[1].recipients[0].attempts, 0);

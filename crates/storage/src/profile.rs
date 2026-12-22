@@ -83,6 +83,42 @@ fn connect(path: &Path, key: &str, create: bool) -> Result<Connection> {
     Ok(db)
 }
 
+/// 0 if this is not a profile.
+fn version(db: &Connection) -> Result<i64> {
+    let id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(if id == 0x41455448 { version } else { 0 })
+}
+
+/// Turns a v6 profile into v7. First keeps a checked copy as `profile.v6.db`, which opens with the
+/// same passphrase and recovery code. After any failure the profile is still v6.
+// shortcut: nothing deletes that copy, and it holds old passwords and mail. Decide when it may
+// go before real accounts (backlog I).
+fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
+    // Leaves no write-ahead log, so that the file alone is the whole profile.
+    let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    if mode != "delete" {
+        return Err(Error::Busy);
+    }
+    drop(db);
+    let file = dir.join("profile.db");
+    // A crash can leave this one behind. The next try overwrites it.
+    let staging = dir.join("profile.v6.new");
+    fs::copy(&file, &staging)?;
+    let copy = connect(&staging, key, false)?;
+    let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if check != "ok" || version(&copy)? != 6 {
+        return Err(Error::Unreadable);
+    }
+    drop(copy);
+    File::open(&staging)?.sync_all()?;
+    fs::rename(staging, dir.join("profile.v6.db"))?;
+    File::open(dir)?.sync_all()?;
+    let db = connect(&file, key, false)?;
+    db.execute_batch(include_str!("migrate-v7.sql"))?;
+    Ok(db)
+}
+
 fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::InvalidInput);
@@ -91,11 +127,11 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     if create {
         db.execute_batch(include_str!("schema.sql"))?;
     }
-    let id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if id != 0x41455448 || version != 6 {
-        return Err(Error::UnsupportedSchema);
-    }
+    let db = match version(&db)? {
+        7 => db,
+        6 => migrate(dir, key, db)?,
+        _ => return Err(Error::UnsupportedSchema),
+    };
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
         return Err(Error::UnsafeProfile);

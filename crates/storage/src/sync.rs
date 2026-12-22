@@ -203,7 +203,8 @@ pub(crate) fn millis(wait: Duration) -> i64 {
 
 impl Store {
     /// The scope of a remote folder, created on first use. `remote` is whatever the adapter
-    /// needs to find the folder again. A scope is never deleted, so its id is never reused.
+    /// needs to find the folder again. A scope is only deleted with its account, so its id is
+    /// never reused.
     pub fn bind(&mut self, account: u64, remote: &str) -> Result<Scope> {
         if remote.is_empty() {
             return Err(Error::InvalidInput);

@@ -825,49 +825,59 @@ fn a_write_that_cannot_be_sent_does_not_stop_reading() {
 }
 
 #[test]
-fn a_pause_holds_the_account_across_sessions() {
+fn a_pause_holds_the_account_across_sessions_and_ends() {
     let bench = Bench::new();
     let db = bench.db(1);
-    let saved = || db.ask(|store| store.pause(1));
+    let saved = || db.ask(|store| store.pause(1, since_1970()));
+    let set = |pause, now| db.ask(move |store| store.set_pause(1, pause, now));
     let poll = |script| sync::<_, crate::smtp::Smtp>(1, script, bench.events(), None);
+    let script = |answer| Script {
+        pages: [Err(answer)].into(),
+        ..Script::default()
+    };
     let limit = |time| Duration::from_millis(time);
     run(async {
-        // Longer than the first retry, which waits a second at most.
-        let script = || Script {
-            pages: [Err(Failure::Paused(Some(limit(1100))))].into(),
-            ..Script::default()
-        };
-        let paused = script();
-        let calls = paused.calls.clone();
-        assert!(timeout(limit(400), poll(paused)).await.is_err());
-        assert_eq!(calls.lock().unwrap().len(), 1);
-        assert_eq!(saved().await, Ok(Some(Pause::For(limit(1100)))));
-        assert_eq!(bench.states(), ["paused"]);
+        for (asked, longest) in [
+            (Some(limit(60_000)), limit(60_000)),
+            (None, UNREADABLE_PAUSE),
+            (Some(Duration::MAX), LONGEST_PAUSE),
+        ] {
+            set(None, since_1970()).await.unwrap();
+            let paused = script(Failure::Paused(asked));
+            let calls = paused.calls.clone();
+            let mut session = std::pin::pin!(poll(paused));
+            let mut left = None;
+            for _ in 0..200 {
+                assert!(timeout(limit(100), &mut session).await.is_err());
+                left = saved().await.unwrap();
+                if left.is_some() {
+                    break;
+                }
+            }
+            let left = left.expect("a saved pause");
+            assert!(
+                left <= longest && left > longest - limit(30_000),
+                "{left:?}"
+            );
+            assert!(timeout(limit(200), &mut session).await.is_err());
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert_eq!(bench.states().last().unwrap(), "paused");
 
-        // Each session waits it again in full. What was left of it, 700 ms, would be too short.
-        for (time, called) in [(900, false), (1600, true)] {
-            let next = script();
+            // The next session is as quiet.
+            let next = Script::default();
             let calls = next.calls.clone();
-            let session = timeout(limit(time), poll(next));
-            assert!(session.await.is_err());
-            assert_eq!(!calls.lock().unwrap().is_empty(), called, "{time}");
+            assert!(timeout(limit(200), poll(next)).await.is_err());
+            assert!(calls.lock().unwrap().is_empty());
         }
 
-        // An unreadable delay has no end, also in later sessions.
-        let set = |pause| db.ask(move |store| store.set_pause(1, pause));
-        set(Some(Pause::Unreadable)).await.unwrap();
-        let held = script();
-        let calls = held.calls.clone();
-        assert!(timeout(limit(200), poll(held)).await.is_err());
-        assert!(calls.lock().unwrap().is_empty());
-
-        // A refused login ends the task, so the credentials are not tried again.
-        set(None).await.unwrap();
-        let refused = Script {
-            pages: [Err(Failure::LoginRefused)].into(),
-            ..Script::default()
-        };
-        timeout(limit(2000), poll(refused)).await.unwrap();
+        // It waits only for what is left, half a second of a minute, so locking does not make a
+        // pause longer. A refused login ends the task: the credentials are not tried again.
+        let start = std::time::Instant::now();
+        let begun = since_1970() - limit(59_500);
+        set(Some(limit(60_000)), begun).await.unwrap();
+        let refused = script(Failure::LoginRefused);
+        timeout(limit(20_000), poll(refused)).await.unwrap();
+        assert!(start.elapsed() > limit(450));
         assert_eq!(saved().await, Ok(None));
         assert_eq!(bench.states().last().unwrap(), "login-refused");
     });

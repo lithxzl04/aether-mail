@@ -4,7 +4,7 @@
 
 [W9](design/inventory-replacement.md) is fixed in schema v2 ([T17](logs/index.md)): replacing 10,000 indexed messages takes 1.9 ms instead of 28.6 s, and cleanup runs in lock-interruptible turns. v1 profiles are refused. Core dumps are off ([T15](logs/index.md)). The outgoing mail queue ([ADR-0007](decisions/ADR-0007-outgoing-mail.md)) has its storage in schema v3 ([T19](logs/index.md)) and its daemon task, tested against loopback SMTP ([T21](logs/index.md)). The SMTP transport over TLS is implemented and tested the same way ([T23](logs/index.md)). JMAP submission waits for backlog C. Mail accounts and their passwords are stored in the encrypted profile, schema v4, and the daemon connects with them ([ADR-0008](decisions/ADR-0008-account-passwords.md), [T24](logs/index.md)). v3 profiles are refused.
 
-The [adapter contract](design/provider-interface.md) is approved ([ADR-0009](decisions/ADR-0009-adapter-contract.md)). Its storage is schema v6 ([T26, T27](logs/index.md)), which refuses older profiles. The daemon's sync task implements the contract, including changes, checks of unknown outcomes, server pauses and refused changes ([ADR-0010](decisions/ADR-0010-refused-changes.md)). Its only adapter is synthetic, and no command queues changes.
+The [adapter contract](design/provider-interface.md) is approved ([ADR-0009](decisions/ADR-0009-adapter-contract.md)). Its storage is in the schema since v6 ([T26, T27](logs/index.md)). The daemon's sync task implements the contract, including changes, checks of unknown outcomes, server pauses and refused changes ([ADR-0010](decisions/ADR-0010-refused-changes.md)). Its only adapter is synthetic, and no command queues changes.
 
 ## JMAP over loopback • 2026-12-22
 
@@ -16,4 +16,8 @@ The daemon tests now also use a [JMAP adapter](design/provider-interface.md#jmap
 
 ## IMAP over loopback • 2026-12-22
 
-The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-over-loopback), with and without QRESYNC ([D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). A change that cannot be sent no longer stops its folder, or the folders after it, from syncing. The installed daemon is unchanged apart from that fix. Backlog C has no adapter left to build. Production TLS and login are [proposed](design/connections.md), not approved.
+The daemon tests also use an [IMAP adapter](design/provider-interface.md#imap-over-loopback), with and without QRESYNC ([D30](research/protocol-trials.md#d30--imap-in-the-daemon-tests), [T30](logs/index.md)). A change that cannot be sent no longer stops its folder, or the folders after it, from syncing. The installed daemon is unchanged apart from that fix. Backlog C has no adapter left to build. Production TLS and login are [approved](design/connections.md) and not built yet.
+
+## Schema v7 • 2026-12-22
+
+[ADR-0011](decisions/ADR-0011-connections.md) approves how to connect to real servers. Its first step is done ([T31](logs/index.md)): accounts can hold IMAP, SMTP and JMAP servers, v6 profiles are migrated, and every server pause ends. `aetherd account add` still takes only an SMTP server. TLS for the adapters is next.

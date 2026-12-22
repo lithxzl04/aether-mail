@@ -19,3 +19,5 @@
 [ADR-0009](ADR-0009-adapter-contract.md) approves the adapter contract, schema v5 and one login per account.
 
 [ADR-0010](ADR-0010-refused-changes.md) gives changes the server refused their own state, in schema v6.
+
+[ADR-0011](ADR-0011-connections.md) approves TLS, login and pause rules for real servers and their libraries, and adds schema v7 with the first migration.

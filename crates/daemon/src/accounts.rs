@@ -1,7 +1,7 @@
 //! `aetherd account`: edits mail accounts directly in the locked profile (ADR-0008), so no
 //! password crosses the control socket. The daemon reads accounts at the next unlock.
 use crate::{secrets, unlock_error};
-use aether_storage::{Account, Error, Store};
+use aether_storage::{Account, Error, Server, Servers, Store};
 use std::{io, path::Path};
 
 const USAGE: &str = "usage: aetherd account list
@@ -36,14 +36,18 @@ pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
         ["list"] => {
             let [pass] = secrets()?;
             for (id, account) in open(profile, &pass)?.accounts().map_err(failed)? {
-                let Account {
-                    address,
+                let address = account.address;
+                // `add` only knows SMTP servers yet.
+                let (Servers::Smtp(server)
+                | Servers::Imap { smtp: server, .. }
+                | Servers::Jmap(server)) = account.servers;
+                let Server {
                     host,
                     port,
+                    starttls,
                     user,
-                    ..
-                } = account;
-                let security = if account.starttls { "starttls" } else { "tls" };
+                } = server;
+                let security = if starttls { "starttls" } else { "tls" };
                 println!("{id} {address} {host}:{port} {security} {user}");
             }
             Ok(())
@@ -64,11 +68,14 @@ pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
             let [pass, password] = secrets()?;
             let account = Account {
                 address: address.into(),
-                host: host.into(),
-                port,
-                starttls: security == "starttls",
-                user: (*user.first().unwrap_or(&address)).into(),
-                password,
+                secret: password,
+                token: false,
+                servers: Servers::Smtp(Server {
+                    host: host.into(),
+                    port,
+                    starttls: security == "starttls",
+                    user: (*user.first().unwrap_or(&address)).into(),
+                }),
             };
             let added = open(profile, &pass)?.add_account(&account);
             let id = added.map_err(|error| match error {
@@ -80,7 +87,7 @@ pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
         }
         ["password", address] => {
             let [pass, password] = secrets()?;
-            let changed = open(profile, &pass)?.set_password(address, &password);
+            let changed = open(profile, &pass)?.set_secret(address, &password);
             found(changed.map_err(failed)?)
         }
         ["remove", address] => {

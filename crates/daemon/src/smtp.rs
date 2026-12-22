@@ -1,7 +1,7 @@
 //! SMTP submission over TLS (ADR-0007 step 3). Drives lettre's connection one command at a
 //! time, because its `send` hides which recipients were accepted (D13).
 use crate::outbox::{Opened, Replies, Transport};
-use aether_storage::{Account, Attempt, Reply};
+use aether_storage::{Account, Attempt, Reply, Server, Servers};
 use lettre::{
     Address,
     transport::smtp::{
@@ -44,7 +44,7 @@ pub enum Security {
 pub enum Secret {
     /// Sent with AUTH PLAIN.
     Password(Zeroizing<String>),
-    /// An OAuth 2.0 access token, sent with XOAUTH2. No account can store one yet, because the
+    /// An OAuth 2.0 access token, sent with XOAUTH2. No SMTP server has one yet, because the
     /// owner of the OAuth registration is undecided (ADR-0008).
     #[cfg_attr(not(test), expect(dead_code))]
     Token(Zeroizing<String>),
@@ -59,21 +59,31 @@ pub struct Smtp {
     tls: TlsParameters,
 }
 
-/// A transport for every stored account. Blocks on files, and opens no connection.
+/// A transport for every stored account with an SMTP server. Blocks on files, and opens no
+/// connection.
 pub fn connect(accounts: Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, Smtp)>> {
     let transport = |(id, account): (u64, Account)| {
-        let security = match account.starttls {
+        let Server {
+            host,
+            port,
+            starttls,
+            user,
+        } = match account.servers {
+            Servers::Smtp(smtp) | Servers::Imap { smtp, .. } => smtp,
+            Servers::Jmap(_) => return None,
+        };
+        let security = match starttls {
             true => Security::StartTls,
             false => Security::Implicit,
         };
-        let secret = Secret::Password(account.password);
-        let smtp = Smtp::new(account.host, account.port, security, account.user, secret);
+        // Storage refuses a token for these accounts.
+        let smtp = Smtp::new(host, port, security, user, Secret::Password(account.secret));
         // Only a TLS library without any protocol version fails here. A missing certificate
         // store does not. It makes every connection fail.
         let failed = aether_storage::Error::Io(std::io::ErrorKind::Other);
-        Ok((id, smtp.map_err(|_| failed)?))
+        Some(smtp.map(|smtp| (id, smtp)).map_err(|_| failed))
     };
-    accounts.into_iter().map(transport).collect()
+    accounts.into_iter().filter_map(transport).collect()
 }
 
 impl Smtp {
@@ -879,15 +889,27 @@ hhyxT0Dunamx5t/ox5/jCa5/cpntLRvHr/70kP7JJYCppKhSsDzphubP\n\
 
     #[test]
     fn stored_accounts_become_transports() {
-        let account = |starttls| Account {
-            address: "me@example.test".into(),
-            host: "smtp.example.test".into(),
+        let server = |host: &str, starttls| Server {
+            host: host.into(),
             port: 2525,
             starttls,
             user: "me".into(),
-            password: Zeroizing::new("synthetic password".into()),
         };
-        let transports = connect(vec![(3, account(false)), (4, account(true))]).unwrap();
+        let account = |servers| Account {
+            address: "me@example.test".into(),
+            secret: Zeroizing::new("synthetic password".into()),
+            token: false,
+            servers,
+        };
+        let smtp = Servers::Smtp(server("smtp.example.test", false));
+        let imap = Servers::Imap {
+            imap: server("imap.example.test", false),
+            smtp: server("smtp.example.test", true),
+        };
+        let jmap = Servers::Jmap(server("jmap.example.test", false));
+        // JMAP sends through its own connection.
+        let accounts = vec![(3, account(smtp)), (4, account(imap)), (5, account(jmap))];
+        let transports = connect(accounts).unwrap();
         let expected = [(3, Security::Implicit), (4, Security::StartTls)];
         for ((id, smtp), (account, security)) in transports.iter().zip(expected) {
             assert!(*id == account && smtp.security == security);

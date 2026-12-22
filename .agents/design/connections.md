@@ -1,12 +1,14 @@
-# Production connections: TLS, login and server pauses • proposal • 2026-12-22
+# Production connections: TLS, login and server pauses • approved • 2026-12-22
 
-Not approved. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
+Approved in [ADR-0011](../decisions/ADR-0011-connections.md). Step 1 of the [order of work](#order-of-work) is built, the rest is not. It turns the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settles how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
 Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
 
-## Decisions for the user
+## Decisions
 
-|#|Question|Recommendation|
+The user approved all five as recommended.
+
+|#|Question|Decision|
 |---|---|---|
 |1|Which libraries go into the installed daemon?|The ones the tests already use: imap-next, reqwest, tokio-rustls, httpdate and serde_json. Accept the chrono warning for now|
 |2|Which ways to connect to IMAP?|TLS from the first byte only, with AUTHENTICATE PLAIN. No STARTTLS and no LOGIN command|
@@ -72,20 +74,22 @@ One new failure, `Untrusted`: the certificate is invalid, expired or for another
 - **Longer than 24 hours:** 24 hours.
 - After that the next request goes out as normal. If the server still refuses, a new pause starts. The worst case is one request per 15 minutes or per day.
 
-This removes `Pause::Unreadable` and the state that nothing could end. For comparison, urllib3 cuts a delay at 6 hours, and go-retryablehttp falls back to its own backoff if it cannot read one.
+Built in step 1. It removed `Pause::Unreadable` and the state that nothing could end. For comparison, urllib3 cuts a delay at 6 hours, and go-retryablehttp falls back to its own backoff if it cannot read one.
 
-**A flaw to fix with it.** A saved pause starts again in full at every unlock, because D22 trusts no clock across a restart. Someone who locks Aether every evening would never reach the end of a 24-hour pause. So save the end as wall-clock time together with the length, and wait for whichever is shorter. A clock set back cannot make the wait longer than the server asked, and a clock set forward costs one early request. The outbox already uses the wall clock for its retries.
+**A flaw fixed with it.** A saved pause used to start again in full at every unlock, because D22 trusts no clock across a restart. Someone who locks Aether every evening would never have reached the end of a 24-hour pause. So the end is saved as wall-clock time together with the length, and the shorter wait counts. A clock set back cannot make the wait longer than the server asked, and a clock set forward costs one early request. The outbox already uses the wall clock for its retries.
+
+Within one session the wait still uses the monotonic clock, which stands still during suspend. The pause is then longer by that time, until a lock at suspend (backlog I) ends the session.
 
 ## Accounts, schema v7
 
-An account now has one SMTP server. It needs an IMAP server beside it, or a JMAP server that does both jobs:
+Built in step 1. An account used to have one SMTP server. It needs an IMAP server beside it, or a JMAP server that does both jobs ([schema](../../crates/storage/src/schema.sql)):
 
 ```sql
 CREATE TABLE server (
-    account INTEGER NOT NULL REFERENCES account(id),
+    account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
     protocol TEXT NOT NULL CHECK(protocol IN ('imap','smtp','jmap')),
     host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-    starttls INTEGER NOT NULL CHECK(starttls IN (0,1)),
+    starttls INTEGER NOT NULL CHECK(starttls=0 OR (starttls=1 AND protocol='smtp')),
     user TEXT NOT NULL,
     PRIMARY KEY(account, protocol)
 ) STRICT;
@@ -93,11 +97,11 @@ CREATE TABLE server (
 
 - Allowed sets: `smtp`, `imap` with `smtp`, or `jmap` alone. `starttls` is only allowed for `smtp`.
 - The user name belongs to the server. iCloud wants the part before the @ for IMAP and the full address for SMTP.
-- `account` keeps the address and one secret, and gains whether that is a password or a token.
+- `account` keeps the address and one secret, and gains whether that is a password or a token. Only a JMAP account can have a token.
 - `pause` gets the end of the pause.
-- Removing an account must also delete its synced mail, which it does not do yet.
+- Removing an account also deletes its synced mail and that mail's words in the search index.
 
-**Migration.** Existing SMTP settings move to `server` in one transaction. ADR-0003 asks for a verified backup, a migration and a restore trial, so the closed profile is copied first and the copy is opened before anything changes. The other choice, refusing v6 as every version did so far, saves that work once. But backlog I needs a tested migration anyway, and it is safest to try with synthetic data.
+**Migration** ([how it works and how to go back](encrypted-storage.md#migration-from-v6)). Existing SMTP settings move to `server` in one transaction. ADR-0003 asks for a verified backup, a migration and a restore trial, so the closed profile is copied first and the copy is opened before anything changes. The other choice, refusing v6 as every version did so far, saves that work once. But backlog I needs a tested migration anyway, and it is safest to try with synthetic data.
 
 ## Libraries
 
@@ -122,8 +126,8 @@ Third-party packages built into the daemon on Linux, counted with cargo tree:
 
 Each step ends with the usual checks, and only uses loopback servers and synthetic secrets.
 
-1. **Storage:** schema v7, the migration with its restore trial, pause ends, and deleting synced mail with an account.
-2. **TLS and pauses:** the shared configuration, `Untrusted`, and the pause rule in the driver.
+1. **Storage and pauses:** done ([T31](../logs/index.md)). Schema v7, the migration with its restore trial, the pause rule in storage and driver, and deleting synced mail with an account.
+2. **TLS:** the shared configuration and `Untrusted`.
 3. **IMAP:** TLS and login. Tests: wrong certificate, wrong name, expired, no authorities, each login answer above, PREAUTH, no `AUTH=PLAIN`, login without SASL-IR, and no secret sent before the certificate is checked.
 4. **JMAP:** TLS, discovery and login. Tests: redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session.
 5. **Session:** build each account's adapters from its stored servers, and extend `aetherd account add`. One session can then hold JMAP accounts, which send through the sync task, and IMAP accounts, which send through their own. Today that is fixed for a whole session.
@@ -134,4 +138,5 @@ The installed daemon still syncs no stored account after step 5. That starts wit
 
 - **iCloud probably has no QRESYNC.** It does not list it before login, and only a login can tell for sure. Then every changed flag costs a full scan of its folder. This is the main reason to have IMAP at all, so the UID comparison (a contract change) should come right after this work.
 - **One message the parser rejects stops its folder.** Real servers do send such answers. The [latest report](https://github.com/duesee/imap-codec/issues/761) is about QQ Mail's dates, which the adapter does not request, but a subject or an address could cause the same. The adapter has to step over such a message and show it.
+- **The copy that a migration keeps** holds old passwords and mail, and nothing deletes it.
 - The other items of backlog I: a real profile that shows its recovery code, and locking when the desktop session locks.

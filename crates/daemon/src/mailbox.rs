@@ -3,11 +3,11 @@
 //! to call it, what to commit and what an unknown outcome means.
 //! See ADR-0009, ADR-0010 and .agents/design/provider-interface.md.
 use crate::{
-    outbox::{self, Outbox, Step, Transport},
+    outbox::{self, Outbox, Step, Transport, since_1970},
     session::Event,
 };
 use aether_core::Scope;
-use aether_storage::{Change, Error, Marks, OperationState, Page, Pause, Refusal, Store};
+use aether_storage::{Change, Error, Marks, OperationState, Page, Refusal, Store};
 use std::{future::Future, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -22,6 +22,10 @@ const CALL_LIMIT: Duration = Duration::from_secs(300);
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
 const PAGE: usize = if cfg!(test) { 3 } else { 125 };
 const PAGE_BYTES: usize = 1 << 20;
+/// Bounds on a server's pause (ADR-0011), so that every pause ends: for one whose length cannot be
+/// read, and for one far too long.
+const UNREADABLE_PAUSE: Duration = Duration::from_secs(15 * 60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Reads spent on a change with an unknown outcome before the user has to decide (D21).
 const CHECKS: u32 = 3;
 
@@ -208,7 +212,10 @@ pub async fn sync<M: Mailbox, T: Transport>(
     mut submission: Option<(T, Outbox)>,
 ) {
     let db = Db { account, events };
-    match db.ask(move |store| store.pause(account)).await {
+    match db
+        .ask(move |store| store.pause(account, since_1970()))
+        .await
+    {
         Ok(Some(pause)) => hold(&db, pause).await,
         Ok(None) => {}
         Err(Stop::Locked) => return,
@@ -247,10 +254,10 @@ pub async fn sync<M: Mailbox, T: Transport>(
             Stop::Locked => return,
             Stop::Storage => "storage-error".into(),
             Stop::Server(Failure::Paused(wait)) => {
-                let pause = wait.map_or(Pause::Unreadable, |wait| Pause::For(wait.max(retry)));
+                let pause = wait.unwrap_or(UNREADABLE_PAUSE).clamp(retry, LONGEST_PAUSE);
                 // If this cannot be saved, the pause still holds until the next unlock.
                 let _ = db
-                    .ask(move |store| store.set_pause(account, Some(pause)))
+                    .ask(move |store| store.set_pause(account, Some(pause), since_1970()))
                     .await;
                 hold(&db, pause).await;
                 continue;
@@ -267,17 +274,14 @@ pub async fn sync<M: Mailbox, T: Transport>(
 }
 
 /// Nothing is sent to the server until the pause is over.
-async fn hold(db: &Db, pause: Pause) {
+async fn hold(db: &Db, pause: Duration) {
     db.show("paused").await;
-    match pause {
-        Pause::For(wait) => sleep(wait).await,
-        // shortcut: nothing ends this pause. The user has to decide what may before live
-        // accounts (ADR-0009).
-        Pause::Unreadable => std::future::pending().await,
-    }
-    // If this fails, the next unlock waits once more.
+    sleep(pause).await;
+    // If this fails, the next unlock finds a pause that is over.
     let account = db.account;
-    let _ = db.ask(move |store| store.set_pause(account, None)).await;
+    let _ = db
+        .ask(move |store| store.set_pause(account, None, since_1970()))
+        .await;
 }
 
 /// Brings every folder up to date once. Returns the account's state for the user. After any

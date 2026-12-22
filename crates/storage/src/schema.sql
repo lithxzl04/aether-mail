@@ -69,17 +69,24 @@ CREATE TABLE submission_recipient (
     PRIMARY KEY(submission,address)
 ) STRICT;
 -- Mail accounts (ADR-0008). An id is never used again, so nothing a removed account left behind
--- can reach a later one. 1 and 2 belong to the daemon's synthetic accounts.
+-- can reach a later one. 1 and 2 belong to the daemon's synthetic accounts. `secret` is a
+-- password, or an access token if `token` is 1.
 CREATE TABLE account (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    address TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-    starttls INTEGER NOT NULL CHECK(starttls IN (0,1)),
-    user TEXT NOT NULL, password TEXT NOT NULL
+    address TEXT NOT NULL UNIQUE COLLATE NOCASE, secret TEXT NOT NULL,
+    token INTEGER NOT NULL DEFAULT 0 CHECK(token IN (0,1))
 ) STRICT;
 INSERT INTO sqlite_sequence VALUES('account',2);
--- What was left of a server's pause when it was saved, in milliseconds. NULL if the server's
--- delay could not be read.
-CREATE TABLE pause (account BLOB PRIMARY KEY, wait INTEGER) STRICT;
-PRAGMA user_version=6;
+-- An account has smtp, imap and smtp, or jmap alone (ADR-0011).
+CREATE TABLE server (
+    account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    protocol TEXT NOT NULL CHECK(protocol IN ('imap','smtp','jmap')),
+    host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+    starttls INTEGER NOT NULL CHECK(starttls=0 OR (starttls=1 AND protocol='smtp')),
+    user TEXT NOT NULL,
+    PRIMARY KEY(account,protocol)
+) STRICT;
+-- How long a server asked for quiet and when that ends since 1970, both in milliseconds.
+CREATE TABLE pause (account BLOB PRIMARY KEY, wait INTEGER NOT NULL, until INTEGER NOT NULL) STRICT;
+PRAGMA user_version=7;
 COMMIT;

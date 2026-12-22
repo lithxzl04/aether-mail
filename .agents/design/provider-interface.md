@@ -69,7 +69,7 @@ enum Written {
 |Failure|Daemon's reaction|
 |---|---|
 |`Interrupted`|Reconnect and retry with backoff|
-|`Paused(Option<Duration>)`|Hold back the login's sync, writes, checks and submissions for that long, saved across restarts (D25, D26). `None` is a delay that cannot be read. How such a pause ends is undecided|
+|`Paused(Option<Duration>)`|Hold back the login's sync, writes, checks and submissions for that long, saved across restarts (D25, D26). `None` is a delay that cannot be read and counts as 15 minutes. No pause is longer than 24 hours ([ADR-0011](../decisions/ADR-0011-connections.md))|
 |`Expired`|Reset the scope and scan again. Expired at `Start`, or twice in one round, is an error, so it cannot loop|
 |`LoginRefused`|Stop the account until the user acts, as SMTP does today|
 |`AccessLost`|Skip this folder until the next poll, keep its messages and intents, and tell the user|
@@ -97,7 +97,7 @@ Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 
 1. **`release`** puts a claimed intent back for `NotSent`. After a reset it becomes blocked instead of pending, because its base is gone. It is refused once the intent has been checked, since only a write that may have left is checked.
 2. **`bind`** gives a remote folder its scope number, the same one every time. `bound` lists them.
-3. **`set_pause` and `pause`** hold the remaining wait, or that it is unreadable. The caller compares overlapping pauses, because only it knows how much time has passed.
+3. **`set_pause` and `pause`** hold the wait and when it ends on the wall clock (since schema v7). What is left is never more than the wait. The caller compares overlapping pauses, because only it knows how much time has passed.
 4. **`save_check`** keeps the spent reads and the wait on the intent itself. One change per call means one intent per check, so D24's list of IDs is not needed. Claiming starts the record at zero in the same write, as D23 requires. Reads cannot go down.
 5. **Marks** are columns of `message`, and the text is in `message_text`. A change of marks writes neither the text nor the search index. In a full scan, a message with changed marks still gets a new row with its text.
 
@@ -139,7 +139,7 @@ Known limits, to settle before live accounts:
 
 ## Order of work
 
-1. Storage, schema v5 and v6: done.
+1. Storage, schema v5 to v7: done.
 2. The trait in the daemon: done, still synthetic.
 3. JMAP sync and submission against loopback scripts are done ([T28 and T29](../logs/index.md)).
 4. The IMAP adapter against loopback scripts is done ([T30](../logs/index.md)), with imap-next as a dev-dependency.
@@ -148,7 +148,7 @@ Live accounts remain backlog I.
 
 ## Still open
 
-Before live accounts: how a pause ends when its delay is unreadable or far too long.
+Before live accounts: the rest of the [connection design](connections.md#order-of-work).
 
 Known limits of the sync task:
 

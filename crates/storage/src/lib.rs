@@ -10,7 +10,7 @@ mod sync;
 use rusqlite::Connection;
 use std::fs::File;
 
-pub use account::{Account, Pause};
+pub use account::{Account, Server, Servers};
 pub use outbox::{
     Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
     Resolution, Submission,
