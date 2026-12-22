@@ -21,6 +21,9 @@ Follow .agents/design/security.md. Validate TLS and input, minimize scopes, use 
 
 Study primary sources before adoption. Compare maintenance, licensing including native dependencies, security history, stability, compatibility, cost and alternatives. Record dated evidence and gaps per .agents/README.md, including failures and rejected approaches. Cite borrowed work and respect licenses. Popularity is insufficient.
 
+## Build storage
+Never let build output reach the Nix store. Do not use `path:` flake references (`nix develop path:.`, `nix build path:.` or `path:` in getFlake): they copy the whole folder, including target/ and ignored files, on every change. Use plain `nix develop`, `nix flake check` and `nix build --no-link`, which copy tracked files only. Run `git add -N` on a new file that Nix must see. Keep Cargo output at the target-dir set in the local, untracked .cargo/config.toml. If that disk is missing, stop and ask. Do not override the setting or build inside the repository.
+
 ## Verification and handoff
 Use .agents/testing/strategy.md and relevant matrices. Only use synthetic data for destructive checks. Once provisioned, run nix develop, cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, cargo test --workspace --locked, cargo audit, nix flake check and nix build as applicable. See research/linux-integration.md under .agents for prerequisites. Report actual commands, outcomes and skipped checks. Never claim unmeasured performance.
 

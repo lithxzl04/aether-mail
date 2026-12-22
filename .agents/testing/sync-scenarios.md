@@ -19,7 +19,7 @@
 
 ## Scripted protocol responses • 2026-12-22
 
-Run `nix develop path:. -c cargo test --locked -p aether-core --test protocols`. [Fixtures](../../crates/core/tests/protocols.rs) exercise [P1 and P4](../research/protocols.md) through real checkpoint transitions.
+Run `nix develop -c cargo test --locked -p aether-core --test protocols`. [Fixtures](../../crates/core/tests/protocols.rs) exercise [P1 and P4](../research/protocols.md) through real checkpoint transitions.
 
 - IMAP uses a complete UID inventory, including repeated observations and a disconnect before tagged OK. Retain the old view until success. UIDVALIDITY change immediately invalidates the cursor and blocks a pending delete even if its UID reappears. A complete scan detects deletion below the highest UID.
 - JMAP uses Email/changes oldState, newState, created, destroyed and hasMoreChanges. Resume at the intermediate state, reject duplicate pages and mismatched oldState. A cannotCalculateChanges response retains local intent and the visible inventory until replacement. Reject stale rebuilds and late errors.

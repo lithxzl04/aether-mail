@@ -65,3 +65,7 @@ Open:
 [D25 login-wide pause](research/protocol-trials.md#d25--one-pause-for-the-whole-login) sends every JMAP call and session rediscovery through one gate per login. A 429 or 503 on any of them holds back all of them, for every account on that login and across a restart. Refused writes stay Ready and waiting checks spend no read. All 53 automated protocol tests passed. An unreadable delay, including an HTTP date, stops the login with no way to resume. Next candidate for backlog C is therefore Retry-After dates, which need a parser and a rule for a wrong local clock.
 
 [D26 Retry-After dates](research/protocol-trials.md#d26--retry-after-dates) measures a date from the response's own Date header, so the local clock is not used. httpdate 1.0.4 was approved for the protocol trials only. All 54 automated protocol tests passed. This closes D25's date gap, but a delay that is still unreadable, or readable and absurdly long, has no way to resume. That needs the user's decision before backlog C can fix the adapter contract's throttle rules.
+
+## Build storage • 2026-12-22
+
+Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.

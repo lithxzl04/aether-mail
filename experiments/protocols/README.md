@@ -3,7 +3,7 @@
 Independent Cargo workspace with a separate lockfile. Uses the repository's pinned Nix shell. From the repository root run
 
 ```sh
-nix develop path:.
+nix develop
 cd experiments/protocols
 cargo test --locked -j 2
 cargo fmt --all -- --check

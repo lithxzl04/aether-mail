@@ -4,16 +4,16 @@ Linux email and calendar client in early development. The Rust sync core, encryp
 
 ## Development on x86_64 Linux
 
-Use Nix with flakes enabled. The explicit path includes untracked sources before the first commit. Keep private files outside the project because Nix copies path inputs to its store.
+Use Nix with flakes enabled. Nix copies the tracked files to its store, so run `git add -N` on a new file before Nix needs it. Do not use `path:.`, which copies everything in the folder, including build output and private files.
 
 ```sh
-nix develop path:. -c cargo test --workspace --locked
-nix flake check path:.
-nix build path:. --no-link
-nix develop path:. -c cargo audit
+nix develop -c cargo test --workspace --locked
+nix flake check
+nix build --no-link
+nix develop -c cargo audit
 ```
 
-The flake checks formatting, Clippy, tests and the release library build with frozen Cargo resolution. The audit refreshes RustSec separately over the network. Once sources are tracked, use the Git flake default by omitting `path:.`.
+The flake checks formatting, Clippy, tests and the release library build with frozen Cargo resolution. The audit refreshes RustSec separately over the network. To build on another disk, set `build.target-dir` in `.cargo/config.toml`, which Git ignores.
 
 See [design](.agents/architecture.md) and [test limits](.agents/testing/sync-scenarios.md).
 
@@ -22,13 +22,13 @@ See [design](.agents/architecture.md) and [test limits](.agents/testing/sync-sce
 The integration test runs the full lifecycle in temporary directories and needs no credentials.
 
 ```sh
-nix develop path:. -c cargo test --locked -p aetherd
+nix develop -c cargo test --locked -p aetherd
 ```
 
 For manual testing, run these commands in one terminal. The subshell isolates both XDG paths. Use only the disposable test phrase shown below. The synthetic initializer deliberately discards the recovery code.
 
 ```sh
-nix build path:.
+nix build
 (
   export XDG_RUNTIME_DIR="$(mktemp -d)"
   export XDG_DATA_HOME="$XDG_RUNTIME_DIR"
@@ -52,7 +52,7 @@ Account 1 should reach `synced@1` while account 2 backs off twice. Both should t
 ## Storage tests
 
 ```sh
-nix develop path:. -c cargo test --locked -p aether-storage
+nix develop -c cargo test --locked -p aether-storage
 ```
 
 SQLCipher may report page authentication errors during deliberate wrong-key tests. Check the final test result. Use only synthetic profiles. The [storage contract](.agents/design/encrypted-storage.md) covers key handling and limits. Anyone with the recovery code can open the profile. Keep it separate from the database and backups. A passphrase change alone cannot revoke that code.

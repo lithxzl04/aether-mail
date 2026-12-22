@@ -3,7 +3,7 @@
 Run from the repository root. This uses the pinned Nix input and creates private temporary fixtures. No user database, provider connection, global install or application dependency is involved.
 
 ```sh
-nix shell --impure --expr 'let p = (builtins.getFlake ("path:" + toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux; in [ p.sqlcipher p.python3 ]' -c python3 experiments/storage/probe.py
+nix shell --impure --expr 'let p = (builtins.getFlake ("git+file:" + toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux; in [ p.sqlcipher p.python3 ]' -c python3 experiments/storage/probe.py
 ```
 
 Only the child SQLCipher process is killed. The script uses synthetic values in SQL sent over stdin. Do not adapt this key transport for production. Run with assertions enabled and a trusted temporary directory. See [findings](../../.agents/research/encrypted-storage.md) for scope.
