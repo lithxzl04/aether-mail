@@ -542,3 +542,41 @@ Both runs passed, including a repeat after tightening the deletion checks.
 |Reconnect and poll again|Same inventory and unchanged checkpoint.|
 
 The temporary harness follows [D32](#d32--the-imap-adapter-against-dovecot) and is outside the repository. The [scripted cases](../../crates/daemon/src/mailbox/tests/imap.rs) retain coverage for the wire commands and interruptions. Neither hosted providers nor large real mailboxes were tested. The daily interval and clock reversal were checked with scripted cursors.
+
+## D37 • Answers the parser rejects
+
+2026-12-23 • For the [proposal](../design/rejected-answers.md). Measured with imap-next 0.3.4 and imap-codec 2.0.0-alpha.10 in a temporary test in a copy of the tree, with answers written for this purpose. A research agent collected the reports. Those marked ✓ were then read again directly. No mail provider was contacted.
+
+**What the parser does.** Each answer was followed by `* 99 EXPUNGE`. That one was read correctly every time, also after an answer over the size limit.
+
+|Part|Rejected|Accepted|
+|---|---|---|
+|ENVELOPE|UTF-8 in quotes, a quote or a backslash without escape, a line break in quotes, a subject without quotes, `()` or `""` for no address, an address with 3 parts, 9 fields instead of 10, a subject of 2 MiB (over our limit)|tab in quotes, address groups, UTF-8 with a length|
+|`BODY[HEADER.FIELDS (SUBJECT)]`|a NUL byte, no space before the bracket, UTF-8 in quotes|UTF-8, Latin-1, quotes, bare LF, empty, `NIL`, `<0>`, quoted or lower-case names|
+|FLAGS|`]`, `[`, `%`, `(`, UTF-8, two spaces, a space at the end, quotes, `\*`|usual keywords|
+|Other|UID 0, `MODSEQ (0)`, unknown items, unknown answers, `* FLAGS` with an odd flag, UTF-8 in the text of OK or in a folder name|odd PERMANENTFLAGS, unknown codes|
+
+A line break in a quoted subject gave two rejected answers. The second one was the rest of the subject.
+
+**Cost** on Dovecot 2.4.5, loopback, 5,000 synthetic messages with 6 Received lines and 5 recipients, second pass over the same 1,600 messages, one run:
+
+|Request|Time per 1,000|Size per 1,000|
+|---|---|---|
+|ENVELOPE|32 to 88 ms|514 kB|
+|Subject, at most 4 KiB|19 to 21 ms|138 kB|
+|Date, from, to, subject, message ID|23 to 24 ms|447 kB|
+
+The library writes the field name without quotes. That matters: [Tencent Exmail ✓](https://github.com/godwit-email/godwit/issues/388) and [DavMail ✓](https://github.com/kenn-io/msgvault/issues/958) send an empty header for a quoted one.
+
+**Reports:**
+- Proton Mail Bridge writes [names with raw UTF-8 ✓](https://github.com/modern-email/defects/issues/38) and [wrong escapes ✓](https://github.com/pimalaya/himalaya/issues/817) in ENVELOPE. The second one shows ENVELOPE before UID.
+- iCloud does not escape [quotes in a Message-ID ✓](https://github.com/floatpane/matcha/issues/1797). One message kept that inbox from loading.
+- Zoho sends [the tag `(!)` ✓](https://bugzilla.mozilla.org/show_bug.cgi?id=2087842) as `FLAGS (... (!)) UID 8476`, so with the UID last. Thunderbird logs out and starts over.
+- Gmail sends [FLAGS after the header ✓](https://github.com/pewdiepie-archdaemon/odysseus/issues/3784), so the order is not fixed.
+- `\*` [was seen in FLAGS ✓](https://github.com/modern-email/defects/issues/44).
+
+**Other clients.** [neomutt ✓](https://github.com/neomutt/neomutt/blob/main/imap/message.c), [K-9 ✓](https://github.com/thunderbird/thunderbird-android/blob/main/mail/protocols/imap/src/main/java/com/fsck/k9/mail/store/imap/RealImapFolder.kt) and Thunderbird ask for header fields. Geary, Mailspring and aerc ask for ENVELOPE. The older clients give no reason. aerc shows an entry with an error for such a message.
+
+**Reading a rejected answer.** A prototype of the proposed reader took 21 rejected answers. It gave the right UID or none, also for the Zoho log and the [mailcrane case ✓](https://github.com/mailcrane/mailcrane/issues/1994), where a flag looks like a UID. It gave none for a stray bracket, an unknown item before the UID, UID 0, and a header in quotes.
+
+Not found: servers that ignore the size limit on a header, and a server that sends a folder name the parser rejects. High confidence for the parser, medium for how common each defect is.

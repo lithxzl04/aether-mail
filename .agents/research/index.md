@@ -70,3 +70,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D35 What servers without QRESYNC offer](protocol-trials.md#d35--what-servers-without-qresync-offer) finds that iCloud lists QRESYNC after login but does not confirm it, that Gmail has only CONDSTORE, and what a comparison with stored messages costs.
 
 [D36 Dovecot without QRESYNC](protocol-trials.md#d36--dovecot-without-qresync) compares the encrypted store with a second IMAP client, with CONDSTORE on and off.
+
+[D37 Answers the parser rejects](protocol-trials.md#d37--answers-the-parser-rejects) measures which IMAP answers stop a folder, what a header request costs instead of ENVELOPE, and whether the UID can be read from a rejected answer.
