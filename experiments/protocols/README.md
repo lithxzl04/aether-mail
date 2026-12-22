@@ -34,3 +34,5 @@ D22 extends `set::checks::`. A JSON string models the saved episode record. The 
 D25 adds [`set::checks::throttle::`](tests/jmap/set/throttle.rs). One clock per login holds the server's pause. The scripts throttle sync, a flag write and session rediscovery in turn, and any connection during the pause fails the test.
 
 D26 extends the same tests with Retry-After dates, measured from the response's Date header with httpdate.
+
+Run `cargo test --locked --offline --test contract` for D27. It drives JMAP and IMAP models through one page contract into the real encrypted store, with random edits, lost pages and resets. It needs the Nix shell for SQLCipher.

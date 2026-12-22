@@ -69,3 +69,7 @@ Open:
 ## Build storage • 2026-12-22
 
 Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.
+
+## Adapter contract proposed • 2026-12-22
+
+Backlog C has a full [adapter contract](design/provider-interface.md), backed by [D27](research/protocol-trials.md#d27--one-page-contract-over-the-real-store). It waits for the user's approval, and so does schema v5, which it needs. Nothing under crates/ changed. After approval the order is schema v5, the trait in the daemon, the JMAP adapter, then F step 4. How an unreadable or very long server pause ends stays open.

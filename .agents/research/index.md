@@ -50,3 +50,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D25 One pause for the whole login](protocol-trials.md#d25--one-pause-for-the-whole-login) covers a server delay shared by sync, flag writes, flag checks and rediscovery.
 
 [D26 Retry-After dates](protocol-trials.md#d26--retry-after-dates) covers delays given as dates, measured from the server's own Date header, and the httpdate review.
+
+[D27 One page contract over the real store](protocol-trials.md#d27--one-page-contract-over-the-real-store) tests the proposed adapter contract with JMAP and IMAP models under random faults, and reverses D15's notFound rule.

@@ -348,3 +348,24 @@ Mutation checks, in a scratch copy. Measuring from the local clock, using it whe
 Limits. An unreadable delay still pauses the login with no way to resume, and no status says so. A readable but absurd date can pause it for years. httpdate rejects a leap second (:60), which HTTP allows. A proxy that rewrites Date but not Retry-After would skew the wait.
 
 Next candidate: how a login leaves a pause that is unreadable or far too long. This is a product choice (a manual resume, a capped automatic retry, or both) and needs the user's decision.
+
+## D27 • One page contract over the real store
+
+2026-12-22 • [Model trial](../../experiments/protocols/tests/contract.rs) extending 804ae57, supporting the proposed [adapter contract](../design/provider-interface.md). High confidence that the page rules converge on these models. The servers are in-memory models, so this adds no wire evidence.
+
+**Setup.** One driver commits pages from two adapters into the encrypted store. The JMAP model pages changes and queries. The IMAP model has UID windows, epochs and an undivided QRESYNC report. Pages hold 3 changes. Each of 40 seeds ran both models for 60 random steps: edits, edits between two requests of one page, lost history or a new UIDVALIDITY, reconnects, and pages that arrived but were never committed. That gave 165 resets, 510 lost pages and 209 split deltas. When the server went quiet, IDs, flags and contents all matched it.
+
+**Findings.**
+
+- **D15's notFound rule can loop forever.** [RFC 8620 §5.2](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.2) lets a server divide changes over pages, so an ID can be created in one and destroyed in a later one. Email/get then says notFound on every replay. With the rule in place, seed 3 made no progress even against a quiet server. The contract treats notFound for a requested ID in the checked account as a deletion.
+- **Paging a JMAP scan by position lost messages.** Continuing after an anchor ID did not. A vanished anchor restarts the scan.
+- **An IMAP report longer than a page keeps the old cursor until its last page.** Storing the new cursor early lost changes, as D9 predicted.
+- **The daemon must reconnect after `Expired` too.** The first draft did not, and the IMAP model then committed the rest of an old epoch's report under the new epoch. It healed at the next poll, but the wrong rows were visible until then.
+- **"No more changes" is as old as the report.** A message that arrived while a split report was being read appears at the next poll. The first version of the test took this for a loss.
+- **The store cannot release a claimed intent.** A write refused before it left stays uncertain, and queueing it again changes nothing. D25 needs this, so schema v5 should add it.
+
+Mutation checks, in scratch copies. Each failed the trial: the new IMAP cursor on the first partial page, no reconnect after a lost page, no reconnect after `Expired` (caught only after an epoch check was added), scan cursors taken at the end for each protocol, notFound rejecting the page, paging by position, and no page cap.
+
+**Dependencies.** The isolated workspace gained aether-storage by path, plus tempfile. All 11 new lock entries have the versions the main workspace already uses.
+
+Limits. No async, cancellation, network or timing. Writes, content download and scope discovery are written in the contract but not exercised here. The JMAP model returns changes oldest first, although servers may start with the newest. IMAP servers without QRESYNC, and `EXPUNGE` during a scan (D11), are not modelled. Bodies are one short line, and the 1 MiB cap is checked but not tested.
