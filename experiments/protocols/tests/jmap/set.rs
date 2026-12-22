@@ -83,12 +83,18 @@ fn settle(pending: &mut Pending, sent: &Pending, base: &str, reply: TaggedMethod
     });
 }
 
-async fn write(session: &Session, pending: &mut Pending, base: &str) -> Result<bool, Failure> {
-    write_with(session, pending, base, |_| {}).await
+async fn write(
+    clock: &LoginClock,
+    session: &Session,
+    pending: &mut Pending,
+    base: &str,
+) -> Result<bool, Failure> {
+    write_with(clock, session, pending, base, |_| {}).await
 }
 
 // `claimed` runs after the claim and before any I/O. D23 saves the record there.
 async fn write_with(
+    clock: &LoginClock,
     session: &Session,
     pending: &mut Pending,
     base: &str,
@@ -131,17 +137,18 @@ async fn write_with(
     }
     claimed(pending);
     let sent = pending.clone();
-    match exchange(&transport(), session, bytes).await {
+    match exchange(clock, &transport(), session, bytes).await {
         Ok((reply, changed)) => {
             settle(pending, &sent, base, reply);
             Ok(changed)
         }
-        Err(Failure::Unavailable) => {
-            // The request exceeded a preflight limit and never left this process.
+        Err(error @ (Failure::Unavailable | Failure::Waiting)) => {
+            // The request exceeded a preflight limit or the login is paused. It never left
+            // this process.
             for change in pending.values_mut() {
                 change.status = Status::Ready;
             }
-            Err(Failure::Unavailable)
+            Err(error)
         }
         Err(error) => Err(error),
     }
@@ -161,6 +168,7 @@ async fn pinned_keyword_removal_serializes_false() {
 
 #[tokio::test]
 async fn partial_receipt_survives_session_change() {
+    let clock = LoginClock::default();
     let (client, listener) = session().await;
     let session = client.session();
     let mut pending = flags();
@@ -170,7 +178,7 @@ async fn partial_receipt_survives_session_change() {
     .to_string();
     let (wire, changed) = tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        write(&session, &mut pending, "before")
+        write(&clock, &session, &mut pending, "before")
     );
     assert_eq!(
         wire["methodCalls"],
@@ -189,12 +197,13 @@ async fn partial_receipt_survives_session_change() {
         }
     );
     assert_eq!(
-        write(&session, &mut pending, "after").await,
+        write(&clock, &session, &mut pending, "after").await,
         Err(Failure::Unavailable)
     );
 }
 
 async fn read_flags(
+    clock: &LoginClock,
     client: &Client,
     session: &Session,
     requested: &Pending,
@@ -218,7 +227,7 @@ async fn read_flags(
     read.get_email()
         .ids(requested.keys().copied())
         .properties([Property::Id, Property::Keywords]);
-    let reply = single(&transport(), session, read).await?;
+    let reply = single(clock, &transport(), session, read).await?;
     if reply.is_error() {
         return match reply.unwrap_method_response() {
             MethodResponse::Error(e) if e.error() == &MethodErrorType::ServerUnavailable => {
@@ -273,13 +282,14 @@ fn reconcile(
 
 #[tokio::test]
 async fn stale_base_requires_a_read_before_reconsidering_flags() {
+    let clock = LoginClock::default();
     let (client, listener) = session().await;
     let session = client.session();
     let mut pending = flags();
     let body = json!({"sessionState":"session","methodResponses":[["error",{"type":"stateMismatch"},"s0"]]}).to_string();
     let (_, changed) = tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        write(&session, &mut pending, "before")
+        write(&clock, &session, &mut pending, "before")
     );
     assert!(!changed.unwrap());
     assert_eq!(pending.len(), 2);
@@ -289,7 +299,7 @@ async fn stale_base_requires_a_read_before_reconsidering_flags() {
             .all(|change| change.status == Status::Refresh)
     );
     assert_eq!(
-        write(&session, &mut pending, "before").await,
+        write(&clock, &session, &mut pending, "before").await,
         Err(Failure::Unavailable)
     );
 
@@ -302,7 +312,7 @@ async fn stale_base_requires_a_read_before_reconsidering_flags() {
     .to_string();
     let (wire, reply) = tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        read_flags(&client, &session, &requested)
+        read_flags(&clock, &client, &session, &requested)
     );
     assert_eq!(wire["methodCalls"][0][0], "Email/get");
     assert_eq!(
@@ -329,6 +339,7 @@ async fn observe_flags(
     state: &str,
     list: Value,
 ) {
+    let clock = LoginClock::default();
     let session = client.session();
     let requested = pending.clone();
     let body = json!({"sessionState":"session","methodResponses":[["Email/get",{
@@ -337,7 +348,7 @@ async fn observe_flags(
     .to_string();
     let (wire, reply) = tokio::join!(
         serve(listener, "POST /api", &body, false),
-        read_flags(client, &session, &requested)
+        read_flags(&clock, client, &session, &requested)
     );
     let ids: Vec<_> = requested.keys().collect();
     assert_eq!(
@@ -368,12 +379,13 @@ async fn observe_flags(
 
 #[tokio::test]
 async fn lost_reply_readback_preserves_successors_without_replaying() {
+    let clock = LoginClock::default();
     let (client, listener) = session().await;
     let session = client.session();
     let mut pending = flags();
     let (_, result) = tokio::join!(
         serve_wire(&listener, "POST /api", "Content-Length: 64\r\n\r\n{", false),
-        write(&session, &mut pending, "before")
+        write(&clock, &session, &mut pending, "before")
     );
     assert_eq!(result, Err(Failure::Interrupted));
     assert!(
@@ -382,7 +394,7 @@ async fn lost_reply_readback_preserves_successors_without_replaying() {
             .all(|change| change.status == Status::Unknown)
     );
     assert_eq!(
-        write(&session, &mut pending, "before").await,
+        write(&clock, &session, &mut pending, "before").await,
         Err(Failure::Unavailable)
     );
 
@@ -417,7 +429,7 @@ async fn lost_reply_readback_preserves_successors_without_replaying() {
     assert_eq!(pending["B"], uncertain_b);
     assert_eq!(queued, Pending::from([("B", later["B"])]));
     assert_eq!(
-        write(&session, &mut pending, "first").await,
+        write(&clock, &session, &mut pending, "first").await,
         Err(Failure::Unavailable)
     );
 
@@ -459,7 +471,7 @@ async fn lost_reply_readback_preserves_successors_without_replaying() {
     .await;
     assert_eq!(pending, Pending::from([("B", later["B"])]));
     assert_eq!(
-        write(&session, &mut pending, "latest").await,
+        write(&clock, &session, &mut pending, "latest").await,
         Err(Failure::Unavailable)
     );
 }
@@ -542,6 +554,7 @@ fn missing_keywords_do_not_confirm_unread() {
 
 #[tokio::test]
 async fn preflight_refusal_keeps_the_original_queue() {
+    let clock = LoginClock::default();
     for key in ["readOnly", "maxObjectsInSet", "maxSizeRequest"] {
         let (client, listener) = session_with(|s| {
             if key == "readOnly" {
@@ -556,7 +569,7 @@ async fn preflight_refusal_keeps_the_original_queue() {
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("unexpected write for {key}"),
-            result = write(&session,&mut pending,"before") => assert_eq!(result, Err(Failure::Unavailable)),
+            result = write(&clock, &session,&mut pending,"before") => assert_eq!(result, Err(Failure::Unavailable)),
         }
         assert_eq!(pending, flags());
     }

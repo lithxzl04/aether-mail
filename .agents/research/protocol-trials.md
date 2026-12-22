@@ -304,3 +304,31 @@ Mutation checks, each restored afterwards. Spending a read per request failed th
 Limits. Only two IDs and a limit of 1. No round with more than two chunks or uneven chunk sizes. Chunks go out one at a time in ID order and ignore maxConcurrentRequests. maxSizeRequest is still checked per request, but chunk sizes do not adapt to it. A chunk throttled in every round never gets an answer, and the episode ends in review. A round's progress keeps IDs confirmed earlier in that round, which is harmless but untidy. Same in-memory record as D22, with no fsync or process exit, and one account.
 
 Next candidate: throttle state shared across the account. A 429 on sync reads or a flag write currently delays only its own episode, so other request paths can keep calling a server that asked for a pause.
+
+## D25 • One pause for the whole login
+
+2026-12-22 • [Five loopback trials](../../experiments/protocols/tests/jmap/set/throttle.rs) extending 42b0729 with jmap-client 0.4.5. High confidence for these scripted exchanges with one synthetic login, using an in-memory stand-in for the store.
+
+**Whom a pause covers.** [RFC 6585 §4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4) leaves open how a server identifies the user and counts requests. It names authentication credentials and the entire server as examples. The trial therefore scopes a pause to the login: every JMAP account reached with the same credentials, shared accounts included. That can hold back an account the server would still have served. The narrower choice, one pause per account, could keep calling a server that asked for quiet. Each login has its own clock, so another login is unaffected by construction. No trial runs two.
+
+**Rules.** Email/changes, Email/get, Email/set and session rediscovery now leave through one function. It refuses while the login is paused, and a 429 or 503 on any of them starts the pause. Retry-After counts from receipt of the response ([RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)). A refusal means nothing was sent.
+
+- A refused write returns its intents to Ready and restores the previous record, like D23's oversized request.
+- A due flag check waits without spending a read.
+- Replies can overlap, so a pause only grows. A later success or shorter delay does not end it.
+- The remaining wait is saved with the login, not with an episode. A restart waits it again in full, as in D22. The next request after the pause clears it.
+- D21 stops flag checks when a delay exceeds 60 seconds. The login has no such cap, because stopping all sync over a readable delay would be worse than waiting for it. A delay the client cannot read, including an HTTP date, has no known end and keeps the login paused.
+
+Results:
+
+- **Throttled sync.** A 429 with Retry-After 5 on Email/changes for the shared account held back Email/set, a due flag check and rediscovery at 4.999 s, the first two for the user's own account. No connection was made, both edits stayed Ready, the write's record was unchanged and no read was spent. Email/set and the check went out at 5 s.
+- **Throttled write.** A 429 with Retry-After 3 at second 1 held back sync at 3.999 s. After a restart with the clock at zero nothing was sent at 2.999 s. At 3 s the page was applied from the original cursor and the saved wait was cleared.
+- **Throttled rediscovery.** A 503 with Retry-After 4 on the session fetch kept the old session and held back a write at 3.999 s. Before D25 this reply was reported as an unexpected response.
+- **Overlap.** With two requests in flight, replies of 7 s then 2 s, 2 s then 7 s, and 7 s then 200 all left a 7 s pause.
+- **Other delays.** 3600 s ended exactly on time, also after a restart. An HTTP date and an overflowing number still refused requests a year later, before and after a restart. A 429 without Retry-After started no login pause.
+
+Mutation checks, in scratch copies. Nine faults each failed at least one trial: the gate ignored, a shorter delay replacing a longer one, a check ignoring the pause, a refused write left Unknown, a refused write overwriting the record, an unreadable delay not pausing, the pause not saved, rediscovery bypassing the gate, and an ended pause not cleared. The first draft had the last fault. It would have repeated an old pause in full at every unlock.
+
+Limits. An unreadable delay stops the login with no way to resume, so D25 is not usable as it stands against a server that sends dates. No login status is shown: a waiting flag check still says “Checking read status”. A 429 without Retry-After slows only the path that received it. jmap-client's own first connection, blob downloads and uploads, and push do not pass the gate. All paths may resume at the same moment, because the pause adds no jitter. If nothing is sent between the end of a pause and a restart, the saved wait runs again. Repeated locks during a long pause extend it each time. A crash between receiving a 429 and saving it loses the pause. One task and no threads, so no request can start between the check and the send. No result here authorizes automatic replay of a write or submission.
+
+Next candidate: Retry-After dates. They are valid HTTP and now stop a whole login. The trial needs a parser (none is in the lockfile) and a rule for a wrong local clock, for example measuring the delay from the response's own Date header.

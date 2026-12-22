@@ -1,6 +1,8 @@
 //! D21–24. One reconciliation episode for the uncertain heads of one account.
 use super::*;
-use std::cell::Cell;
+
+#[path = "throttle.rs"]
+mod throttle;
 
 // D24. IDs already requested in the current round.
 type Covered = BTreeSet<&'static str>;
@@ -65,7 +67,7 @@ impl Checks {
         &mut self,
         client: &Client,
         pending: &mut Pending,
-        clock: &Cell<Duration>,
+        clock: &LoginClock,
         random: u64,
         store: &mut String,
     ) {
@@ -74,7 +76,8 @@ impl Checks {
             Self::Round { at, reads, covered } => (*at, *reads, covered.clone()),
             _ => return,
         };
-        if clock.get() < at {
+        // D25. A paused login postpones the read without spending it.
+        if clock.get() < at || clock.paused() {
             return;
         }
         let unknown = |op: &Intent| op.status == Status::Unknown;
@@ -128,7 +131,7 @@ impl Checks {
         // cancelled, crashed or locked request resumes from there without a refund.
         *self = next(Duration::ZERO, false);
         *store = save(self, pending, clock.get());
-        *self = match read_flags(client, &session, &requested).await {
+        *self = match read_flags(clock, client, &session, &requested).await {
             Ok(reply) => match reconcile(pending, &requested, reply) {
                 None => Self::Stopped(Failure::UnexpectedResponse),
                 Some(_) if pending.values().any(unknown) => next(Duration::ZERO, true),
@@ -146,13 +149,9 @@ impl Checks {
 // together. A deadline cannot be saved: process clocks restart and wall clocks step.
 // D24 adds the IDs already requested when a round is partway through.
 fn save(checks: &Checks, pending: &Pending, now: Duration) -> String {
-    // Round up so that reloading never shortens the wait.
-    let wait = |at: &Duration| {
-        u64::try_from(at.saturating_sub(now).as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
-    };
     let stage = match checks {
-        Checks::Due { at, reads } => json!([reads, wait(at)]),
-        Checks::Round { at, reads, covered } => json!([reads, wait(at), covered]),
+        Checks::Due { at, reads } => json!([reads, wait_ms(*at, now)]),
+        Checks::Round { at, reads, covered } => json!([reads, wait_ms(*at, now), covered]),
         Checks::Confirmed | Checks::NeedsReview => json!("done"),
         // shortcut: a stop keeps only its user-visible class. Save the reason once diagnostics need it.
         Checks::Stopped(Failure::UnsupportedDelay | Failure::Backoff(_)) => json!("paused"),
@@ -253,7 +252,7 @@ async fn rate_limit_then_partial_confirmation_only_rechecks_unresolved_ids() {
     let (client, listener) = session().await;
     let mut pending = uncertain();
     let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut store = String::new();
     let server = async {
         let wire = status_reply(&listener, "429 Too Many Requests", "Retry-After: 7\r\n").await;
@@ -318,7 +317,7 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     let (client, listener) = session().await;
     let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
     let mut pending = uncertain();
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut store = String::new();
     let error = json!({"sessionState":"session","methodResponses":[["error",{"type":"serverUnavailable"},"s0"]]}).to_string();
     tokio::join!(
@@ -360,7 +359,7 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     }
     assert_eq!(pending, uncertain());
     assert_eq!(
-        write(&client.session(), &mut pending, "fresh").await,
+        write(&clock, &client.session(), &mut pending, "fresh").await,
         Err(Failure::Unavailable)
     );
 }
@@ -398,7 +397,7 @@ async fn unsafe_retry_delays_and_permanent_errors_stop_without_dropping_intent()
     ] {
         let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
         let mut pending = uncertain();
-        let clock = Cell::new(Duration::ZERO);
+        let clock = LoginClock::default();
         let mut store = String::new();
         tokio::join!(
             status_reply(&listener, status, headers),
@@ -413,10 +412,11 @@ async fn unsafe_retry_delays_and_permanent_errors_stop_without_dropping_intent()
 async fn throttled_write_can_only_schedule_a_read_and_cancellation_spends_it() {
     let (client, listener) = session().await;
     let session = client.session();
+    let clock = LoginClock::default();
     let mut pending = flags();
     let (wire, result) = tokio::join!(
         status_reply(&listener, "429 Too Many Requests", "Retry-After: 3\r\n"),
-        write(&session, &mut pending, "before")
+        write(&clock, &session, &mut pending, "before")
     );
     assert_eq!(wire["methodCalls"][0][0], "Email/set");
     let Err(Failure::Backoff(delay)) = result else {
@@ -424,11 +424,10 @@ async fn throttled_write_can_only_schedule_a_read_and_cancellation_spends_it() {
     };
     assert_eq!(pending, uncertain());
     assert_eq!(
-        write(&session, &mut pending, "before").await,
+        write(&clock, &session, &mut pending, "before").await,
         Err(Failure::Unavailable)
     );
 
-    let clock = Cell::new(Duration::ZERO);
     let mut store = String::new();
     let mut checks = Checks::schedule(clock.get(), delay, 0);
     assert_eq!(
@@ -461,7 +460,7 @@ async fn no_request(
     client: &Client,
     listener: &TcpListener,
     pending: &mut Pending,
-    clock: &Cell<Duration>,
+    clock: &LoginClock,
     store: &mut String,
 ) {
     tokio::select! {
@@ -474,7 +473,7 @@ async fn no_request(
 #[tokio::test]
 async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
     let (client, listener) = session().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut pending = uncertain();
     let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
     let mut store = save(&checks, &pending, clock.get());
@@ -492,7 +491,7 @@ async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
     // Restart: a new process with a rediscovered session and a new clock origin.
     drop((client, listener, checks, pending));
     let (client, listener) = session().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
     let due = |at, reads| Checks::Due {
         at: Duration::from_millis(at),
@@ -544,7 +543,7 @@ async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
 
     // A restart after the last read keeps the review prompt and sends nothing.
     let (client, listener) = session().await;
-    let clock = Cell::new(Duration::MAX);
+    let clock = LoginClock::restore(Duration::MAX, 0);
     let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
     assert_eq!(
         checks.status(),
@@ -561,7 +560,7 @@ async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
     .await;
     assert_eq!(pending, uncertain());
     assert_eq!(
-        write(&client.session(), &mut pending, "fresh").await,
+        write(&clock, &client.session(), &mut pending, "fresh").await,
         Err(Failure::Unavailable)
     );
 }
@@ -569,7 +568,7 @@ async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
 #[tokio::test]
 async fn locking_during_each_read_spends_the_budget() {
     let (client, listener) = session().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let first = Checks::schedule(clock.get(), Duration::ZERO, 0);
     let mut store = save(&first, &uncertain(), clock.get());
     let mut waits = Vec::new();
@@ -635,6 +634,7 @@ fn damaged_records_never_grant_a_fresh_budget() {
 
 // D23. The claim and the first episode record are saved before the write leaves the process.
 async fn write_saved(
+    clock: &LoginClock,
     session: &Session,
     pending: &mut Pending,
     base: &str,
@@ -648,13 +648,13 @@ async fn write_saved(
         )
     };
     let before = store.clone();
-    let result = write_with(session, pending, base, |queue| {
+    let result = write_with(clock, session, pending, base, |queue| {
         *store = first(Duration::ZERO, queue);
     })
     .await;
     *store = match &result {
         // Refused before any I/O, with or without a claim. The record stays as it was.
-        Err(Failure::Unavailable) => before,
+        Err(Failure::Unavailable | Failure::Waiting) => before,
         Err(Failure::Backoff(delay)) => first(*delay, pending),
         _ => first(Duration::ZERO, pending),
     };
@@ -665,6 +665,7 @@ async fn write_saved(
 async fn lock_during_a_flag_write_reloads_it_as_uncertain() {
     let (client, listener) = session().await;
     let session = client.session();
+    let clock = LoginClock::default();
     let mut pending = flags();
     // The queued edits exist before the write, with no episode yet.
     let mut store = save(&Checks::Confirmed, &pending, Duration::ZERO);
@@ -672,11 +673,10 @@ async fn lock_during_a_flag_write_reloads_it_as_uncertain() {
         biased;
         wire = serve_wire(&listener, "POST /api", "Content-Length: 20\r\n\r\n{", false) =>
             assert_eq!(wire["methodCalls"][0][0],"Email/set"),
-        _ = write_saved(&session,&mut pending,"before",&mut store) => panic!("write finished before the lock"),
+        _ = write_saved(&clock, &session,&mut pending,"before",&mut store) => panic!("write finished before the lock"),
     }
 
     // Unlock. The write may have landed, so the only request allowed next is a read.
-    let clock = Cell::new(Duration::ZERO);
     let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
     let first = Checks::Due {
         at: Duration::ZERO,
@@ -686,7 +686,7 @@ async fn lock_during_a_flag_write_reloads_it_as_uncertain() {
     tokio::select! {
         biased;
         _ = listener.accept() => panic!("resent an uncertain write"),
-        result = write_saved(&session,&mut pending,"before",&mut store) => assert_eq!(result, Err(Failure::Unavailable)),
+        result = write_saved(&clock, &session,&mut pending,"before",&mut store) => assert_eq!(result, Err(Failure::Unavailable)),
     }
     let both = observed(json!([{"id":"A","keywords":{"$seen":true}},{"id":"B","keywords":{}}]));
     let (wire, _) = tokio::join!(
@@ -704,10 +704,11 @@ async fn lock_during_a_flag_write_reloads_it_as_uncertain() {
 async fn throttled_write_saves_its_delay_and_a_refused_write_keeps_the_record() {
     // A request over maxSizeRequest is refused after the claim but never sent. No episode starts.
     let (small, _) = session_with(|s| s["capabilities"][CORE]["maxSizeRequest"] = json!(1)).await;
+    let clock = LoginClock::default();
     let mut pending = flags();
     let mut store = String::new();
     assert_eq!(
-        write_saved(&small.session(), &mut pending, "before", &mut store).await,
+        write_saved(&clock, &small.session(), &mut pending, "before", &mut store).await,
         Err(Failure::Unavailable)
     );
     assert_eq!((store.as_str(), &pending), ("", &flags()));
@@ -716,12 +717,12 @@ async fn throttled_write_saves_its_delay_and_a_refused_write_keeps_the_record() 
     let session = client.session();
     let (_, result) = tokio::join!(
         status_reply(&listener, "429 Too Many Requests", "Retry-After: 3\r\n"),
-        write_saved(&session, &mut pending, "before", &mut store)
+        write_saved(&clock, &session, &mut pending, "before", &mut store)
     );
     assert_eq!(result, Err(Failure::Backoff(Duration::from_secs(3))));
     let saved = store.clone();
     assert_eq!(
-        write_saved(&session, &mut pending, "before", &mut store).await,
+        write_saved(&clock, &session, &mut pending, "before", &mut store).await,
         Err(Failure::Unavailable)
     );
     assert_eq!(store, saved);
@@ -744,7 +745,7 @@ async fn chunk(
     client: &Client,
     listener: &TcpListener,
     pending: &mut Pending,
-    clock: &Cell<Duration>,
+    clock: &LoginClock,
     store: &mut String,
     list: Value,
 ) -> Value {
@@ -759,7 +760,7 @@ async fn chunk(
 #[tokio::test]
 async fn smaller_get_limit_splits_rounds_without_shortening_the_budget() {
     let (client, listener) = limited().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut pending = uncertain();
     let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
     let mut store = save(&checks, &pending, clock.get());
@@ -832,7 +833,7 @@ async fn smaller_get_limit_splits_rounds_without_shortening_the_budget() {
 #[tokio::test]
 async fn throttle_partway_keeps_settled_chunks_and_spends_the_round() {
     let (client, listener) = limited().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut pending = uncertain();
     let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
     let mut store = save(&checks, &pending, clock.get());
@@ -859,7 +860,7 @@ async fn throttle_partway_keeps_settled_chunks_and_spends_the_round() {
 
     // Restart. B waits for the server's delay in round 2.
     let (client, listener) = limited().await;
-    let clock = Cell::new(Duration::from_millis(3999));
+    let clock = LoginClock::restore(Duration::from_millis(3999), 0);
     let (mut checks, mut pending) = load(&store, Duration::ZERO).unwrap();
     no_request(
         &mut checks,
@@ -890,7 +891,7 @@ async fn throttle_partway_keeps_settled_chunks_and_spends_the_round() {
 #[tokio::test]
 async fn lock_partway_through_a_round_resumes_the_remaining_chunk() {
     let (client, listener) = limited().await;
-    let clock = Cell::new(Duration::ZERO);
+    let clock = LoginClock::default();
     let mut pending = uncertain();
     let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
     let mut store = save(&checks, &pending, clock.get());
@@ -965,7 +966,7 @@ async fn missing_or_zero_get_limit_stops_with_its_own_message() {
             }
         })
         .await;
-        let clock = Cell::new(Duration::ZERO);
+        let clock = LoginClock::default();
         let mut pending = uncertain();
         let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
         let mut store = String::new();

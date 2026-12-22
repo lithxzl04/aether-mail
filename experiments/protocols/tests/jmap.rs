@@ -14,7 +14,7 @@ use jmap_client::{
     email::Property,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{cell::Cell, collections::BTreeSet, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -360,6 +360,78 @@ enum Failure {
     Write,
     // D24. maxObjectsInGet is missing or zero.
     NoGetLimit,
+    // D25. The login is paused, so nothing was sent.
+    Waiting,
+}
+
+// D25. One login's clock and the earliest time its server accepts another request.
+// Every account and request path that uses the login's credentials shares it.
+#[derive(Default)]
+struct LoginClock {
+    now: Cell<Duration>,
+    until: Cell<Duration>,
+    // Stands in for the login's own record: the wait in milliseconds at the last pause.
+    saved: Cell<u64>,
+}
+
+impl LoginClock {
+    // As in D22, a reload restarts the saved wait in full and never sends early.
+    fn restore(now: Duration, saved: u64) -> Self {
+        Self {
+            now: Cell::new(now),
+            until: Cell::new(now.saturating_add(Duration::from_millis(saved))),
+            saved: Cell::new(saved),
+        }
+    }
+
+    fn get(&self) -> Duration {
+        self.now.get()
+    }
+
+    fn set(&self, now: Duration) {
+        self.now.set(now);
+    }
+
+    fn paused(&self) -> bool {
+        self.get() < self.until.get()
+    }
+
+    // Replies can overlap, so a pause only ever grows. A delay this client cannot
+    // read has no known end.
+    fn pause(&self, delay: Option<Duration>) {
+        let until = delay
+            .and_then(|delay| self.get().checked_add(delay))
+            .unwrap_or(Duration::MAX);
+        self.until.set(self.until.get().max(until));
+        self.saved.set(wait_ms(self.until.get(), self.get()));
+    }
+}
+
+// Round up so that reloading never shortens the wait.
+fn wait_ms(at: Duration, now: Duration) -> u64 {
+    u64::try_from(at.saturating_sub(now).as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+// D25. The only way out for JMAP calls and rediscovery, so no path can skip the pause.
+async fn send(
+    clock: &LoginClock,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Failure> {
+    if clock.paused() {
+        return Err(Failure::Waiting);
+    }
+    // A pause that ended must not start again in full at the next unlock.
+    clock.saved.set(0);
+    let response = request.send().await.map_err(|_| Failure::Interrupted)?;
+    if !matches!(
+        response.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return Ok(response);
+    }
+    let delay = retry_after(response.headers());
+    clock.pause(delay.as_ref().ok().copied());
+    Err(Failure::Backoff(delay?))
 }
 
 // Only hand back the private sink after clean EOF. The limit covers body bytes.
@@ -517,6 +589,7 @@ async fn json_requires_complete_bounded_body_before_decoding() {
 
 // D17 fallback for servers that cannot fit D15's three calls in a request.
 async fn single(
+    clock: &LoginClock,
     http: &reqwest::Client,
     session: &Session,
     mut request: jmap_client::core::request::Request<'_>,
@@ -526,7 +599,7 @@ async fn single(
     if request.method_calls.len() != 1 {
         return Err(Failure::Unavailable);
     }
-    let (reply, changed) = exchange(http, session, bytes).await?;
+    let (reply, changed) = exchange(clock, http, session, bytes).await?;
     if changed {
         return Err(Failure::SessionChanged);
     }
@@ -551,6 +624,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Result<Duration, Failure
 
 // A valid write receipt can still settle an intent when session metadata changes.
 async fn exchange(
+    clock: &LoginClock,
     http: &reqwest::Client,
     session: &Session,
     bytes: Vec<u8>,
@@ -562,19 +636,11 @@ async fn exchange(
     {
         return Err(Failure::Unavailable);
     }
-    let response = http
+    let request = http
         .post(session.api_url())
         .header("Content-Type", "application/json")
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|_| Failure::Interrupted)?;
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
-    ) {
-        return Err(Failure::Backoff(retry_after(response.headers())?));
-    }
+        .body(bytes);
+    let response = send(clock, request).await?;
     let (body, _) = bounded(response, 1024 * 1024, Vec::new()).await?;
     let decoded: jmap_client::core::response::Response<TaggedMethodResponse> =
         serde_json::from_slice(&body).map_err(|_| Failure::UnexpectedResponse)?;
@@ -589,7 +655,12 @@ async fn exchange(
     Ok((reply, changed))
 }
 
-async fn split_page(client: &Client, session: &Session, current: &View) -> Result<View, Failure> {
+async fn split_page(
+    clock: &LoginClock,
+    client: &Client,
+    session: &Session,
+    current: &View,
+) -> Result<View, Failure> {
     // Saved local bindings in this fixture. Missing accounts never fall back to a primary.
     let account = match current.checkpoint.scope().account {
         1 => "a",
@@ -616,7 +687,7 @@ async fn split_page(client: &Client, session: &Session, current: &View) -> Resul
     let mut request = client.build().account_id(account);
     let before = current.checkpoint.cursor().ok_or(Failure::Unavailable)?;
     request.changes_email(before).max_changes(limit);
-    let page = single(&http, session, request)
+    let page = single(clock, &http, session, request)
         .await?
         .unwrap_changes_email()
         .map_err(|_| Failure::UnexpectedResponse)?;
@@ -633,7 +704,7 @@ async fn split_page(client: &Client, session: &Session, current: &View) -> Resul
         get.get_email()
             .ids(&ids)
             .properties([Property::Id, Property::MailboxIds]);
-        let reply = single(&http, session, get).await?;
+        let reply = single(clock, &http, session, get).await?;
         merge_get(&mut inbox, account, reply, &ids, page.destroyed())
             .ok_or(Failure::UnexpectedResponse)?;
     }
@@ -660,6 +731,7 @@ fn small_server(session: &mut Value) {
 #[tokio::test]
 async fn shared_mail_uses_its_own_account_on_both_requests() {
     use jmap_client::core::session::Capabilities;
+    let clock = LoginClock::default();
     let (client, listener) = session_with(small_server).await;
     assert_eq!(client.default_account_id(), "a");
     // A valid null maxMailboxDepth loses typed mail details in 0.4.5.
@@ -705,7 +777,7 @@ async fn shared_mail_uses_its_own_account_on_both_requests() {
                 }
             }
         };
-        let (_, result) = tokio::join!(server, split_page(&client, &session, &current));
+        let (_, result) = tokio::join!(server, split_page(&clock, &client, &session, &current));
         if source == "a" {
             assert!(matches!(result, Err(Failure::UnexpectedResponse)));
         } else {
@@ -719,6 +791,7 @@ async fn shared_mail_uses_its_own_account_on_both_requests() {
 
 #[tokio::test]
 async fn unavailable_mail_or_impossible_limits_send_no_request() {
+    let clock = LoginClock::default();
     let current = shared_view();
     for key in [
         "account",
@@ -752,13 +825,14 @@ async fn unavailable_mail_or_impossible_limits_send_no_request() {
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("unexpected request for {key}"),
-            result = split_page(&client, &session, &current) => assert!(matches!(result, Err(Failure::Unavailable)), "{key}"),
+            result = split_page(&clock, &client, &session, &current) => assert!(matches!(result, Err(Failure::Unavailable)), "{key}"),
         }
     }
 }
 
 #[tokio::test]
 async fn invalid_changes_never_trigger_a_followup_get() {
+    let clock = LoginClock::default();
     let (client, listener) = session_with(small_server).await;
     let current = shared_view();
     for (path, bad, expected) in [
@@ -786,26 +860,23 @@ async fn invalid_changes_never_trigger_a_followup_get() {
         tokio::select! {
             biased;
             _ = server => panic!("unexpected followup for {path}"),
-            result = split_page(&client, &session, &current) => assert_eq!(result.err(), Some(expected), "{path}"),
+            result = split_page(&clock, &client, &session, &current) => assert_eq!(result.err(), Some(expected), "{path}"),
         }
     }
 }
 
 // D18 retries only a read and only once. Keep discovery separate from the client's cached URLs.
 async fn recover_page(
+    clock: &LoginClock,
     client: &Client,
     session: &mut Session,
     current: &View,
 ) -> Result<View, Failure> {
-    match split_page(client, session, current).await {
+    match split_page(clock, client, session, current).await {
         Err(Failure::SessionChanged) => {}
         result => return result,
     }
-    let response = transport()
-        .get(client.session_url())
-        .send()
-        .await
-        .map_err(|_| Failure::Interrupted)?;
+    let response = send(clock, transport().get(client.session_url())).await?;
     let (bytes, _) = bounded(response, 1024 * 1024, Vec::new()).await?;
     let fresh: Session = serde_json::from_slice(&bytes).map_err(|_| Failure::UnexpectedResponse)?;
     if fresh.state() == session.state()
@@ -815,7 +886,7 @@ async fn recover_page(
         return Err(Failure::UnexpectedResponse);
     }
     *session = fresh;
-    split_page(client, session, current).await
+    split_page(clock, client, session, current).await
 }
 
 async fn changes_reply(listener: &TcpListener, state: &str, limit: usize, id: &str) {
@@ -853,6 +924,7 @@ fn refreshed_document(listener: &TcpListener) -> Value {
 
 #[tokio::test]
 async fn changed_session_during_get_restarts_from_the_original_cursor() {
+    let clock = LoginClock::default();
     let (client, listener) = session_with(small_server).await;
     let mut session = (*client.session()).clone();
     let current = shared_view();
@@ -864,7 +936,10 @@ async fn changed_session_during_get_restarts_from_the_original_cursor() {
         changes_reply(&listener, "fresh", 1, "kept").await;
         get_reply(&listener, "kept").await;
     };
-    let (_, result) = tokio::join!(server, recover_page(&client, &mut session, &current));
+    let (_, result) = tokio::join!(
+        server,
+        recover_page(&clock, &client, &mut session, &current)
+    );
     let next = result.unwrap();
     assert_eq!(next.inbox, BTreeSet::from(["B".into(), "kept".into()]));
     assert_eq!(next.checkpoint.cursor(), Some("kept"));
@@ -877,6 +952,7 @@ async fn changed_session_during_get_restarts_from_the_original_cursor() {
 
 #[tokio::test]
 async fn rediscovery_rechecks_access_and_stops_after_one_replay() {
+    let clock = LoginClock::default();
     let (client, listener) = session_with(small_server).await;
     let current = shared_view();
     for (case, expected) in [
@@ -924,7 +1000,10 @@ async fn rediscovery_rechecks_access_and_stops_after_one_replay() {
                 changes_reply(&listener, "newer", 1, "alsoDiscarded").await;
             }
         };
-        let (_, result) = tokio::join!(server, recover_page(&client, &mut session, &current));
+        let (_, result) = tokio::join!(
+            server,
+            recover_page(&clock, &client, &mut session, &current)
+        );
         assert_eq!(result.err(), Some(expected), "{case}");
     }
 }

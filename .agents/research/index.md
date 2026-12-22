@@ -46,3 +46,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D23 Saving the flag-write claim](protocol-trials.md#d23--saving-the-flag-write-claim) covers a lock during Email/set, a throttled write and a refused oversized request.
 
 [D24 Chunked flag readback rounds](protocol-trials.md#d24--chunked-flag-readback-rounds) covers reads split by maxObjectsInGet, round budgets and a missing or zero limit.
+
+[D25 One pause for the whole login](protocol-trials.md#d25--one-pause-for-the-whole-login) covers a server delay shared by sync, flag writes, flag checks and rediscovery.
