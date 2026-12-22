@@ -1,0 +1,79 @@
+# The window and its toolkit • proposal • 2026-12-23
+
+Not approved. It would add a second program to the workspace, the GTK packages and later WebKitGTK. The daemon does not change yet.
+
+## Problem
+
+Aether has no window. [PROJECT](../../PROJECT.md) names three toolkits to compare: GTK4, iced and Slint. The choice is hard to undo, so it should rest on more than their descriptions.
+
+## Comparison
+
+The same small program was written three times, outside the repository: 100,000 messages, `j` and `k`, a text editor and the Gruvbox colours. [G2](../research/gui-frameworks.md#g2--what-the-three-toolkits-offer--2026-12-23) has what was read, [G3](../research/gui-frameworks.md#g3--the-same-program-in-three-toolkits--2026-12-23) what was measured.
+
+||GTK4|Slint|iced|
+|---|---|---|---|
+|Seen by a screen reader|list, row 3 of 100,000, selected row, draft text|the same|**nothing at all**|
+|HTML mail|WebKitGTK in its own sandbox|nothing|nothing|
+|Own colours|everything|the built-in editor stays grey|everything|
+|First picture|0.8 to 1.0 s|0.24 s|0.47 s|
+|Memory when idle|84 MB|61 MB|85 MB|
+|Processor time while moving 300 rows in 5 s|1.1 to 1.4 s|1.0 s|4.6 s, and it could not keep up|
+|Rust packages|58, 65 with WebKit|360|244|
+|First build here|a few minutes|about 20 minutes|about 13 minutes|
+
+## Proposal
+
+### 1. GTK4, without libadwaita
+
+- **iced is out** because a screen reader sees nothing in it, and nothing suggests that this changes soon.
+- **Slint is the better program in small things:** it starts faster and needs less memory. But it cannot show HTML mail, and most mail is HTML. A young renderer would then run on hostile input without a sandbox, or Aether would have to build one.
+- **libadwaita** brings the look of GNOME. Aether has its own colour themes, and plain GTK takes them all from one style sheet. It can still be added later.
+
+**The cost:** GTK and WebKitGTK are large C and C++ libraries. `cargo audit` does not see their security notices, so updating nixpkgs becomes part of keeping Aether safe. The window is slower to start than with Slint.
+
+### 2. HTML mail in WebKitGTK, and a window without a network
+
+A made-up newsletter with 26 remote addresses was loaded, and a server on the same computer counted what arrived:
+
+|Protection|Trackers reached|
+|---|---|
+|None|10|
+|Scripts off|10|
+|A rule that blocks everything remote|0|
+|No network for the whole program, and nothing blocked|0|
+
+So Aether should use both of the last two:
+
+- **Block everything remote,** with scripts off and links not followed. Text and embedded pictures still show.
+- **Give the window no network at all.** It only talks to the daemon over a local socket, so it never needs one. WebKit isolates the process that draws the mail, but not its own network process. If a rule has a gap one day, there is still no way out.
+
+If the rule cannot be loaded, no HTML is shown. In the trial this happened by accident, because the first rule was invalid.
+
+An open HTML mail takes about 220 MB for all processes together. WebKit should therefore start only when an HTML mail is opened. Plain text needs none of it.
+
+### Order of work
+
+1. How the window reads mail from the daemon. This is a design of its own, because the [control protocol](ipc.md) has no way to ask for messages yet.
+2. A window with the list and plain text, for the invented accounts.
+3. HTML mail as described above. WebKitGTK is added only here.
+4. Writing mail.
+
+## Known limits
+
+- **The slow start comes mostly from the icon theme.** With Papirus, which is set on the development laptop, GTK needs 0.8 s. With Adwaita it needs 0.3 s. Every GTK program there pays this. Choosing another theme inside the program did not help, at two different places. This needs another idea.
+- **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
+- **Vulkan:** the driver for this graphics chip says that it is incomplete. In the trial both renderers drew exactly the same picture.
+
+## Not tested
+
+- Orca itself, only the interface that it reads
+- input methods, although dwl offers what they need
+- opening a link in the browser from a window without a network
+- dragging files in from other programs
+- a real newsletter
+- starting right after boot
+
+## Decisions for the user
+
+1. Use GTK4 without libadwaita for the window?
+2. Show HTML mail with WebKitGTK, with everything remote blocked and no network for the window?

@@ -11,7 +11,7 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The UI comparison (backlog G), started on 2026-12-23. [G2](research/gui-frameworks.md) has what could be read. Next are measurements of the same small program in all three toolkits, outside the repository, then a proposal. No UI code or package in the repository before the user approves it.
+1. The window (backlog G). The three toolkits were compared, and the [proposal](design/user-interface.md) waits for the user's approval of its two decisions. After that comes a design for how the window reads mail from the daemon. No UI code or package in the repository before the approval.
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
 
 Do not lock the user's screen or suspend the laptop without asking.

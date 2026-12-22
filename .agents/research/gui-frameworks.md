@@ -25,3 +25,46 @@ Read, not run. A research agent collected this, mostly from primary sources thro
 - On this Haswell GPU, GTK may choose an incomplete Vulkan driver. `GSK_RENDERER=gl` avoids it. To be tried.
 - The agent suspected that dwl lacks the protocols for input methods. It has them: the running dwl 0.9 offers `zwp_text_input_manager_v3` and `zwp_input_method_manager_v2` (checked here). The portal also reports the dark preference (checked here).
 - Not verified: Orca with any of them, and drag and drop from other programs.
+
+# G3 • The same program in three toolkits • 2026-12-23
+
+Measured on the development laptop (i5-4300U, Haswell graphics), outside the repository. Each program shows 100,000 invented messages that are made when needed, a selected row, `j` and `k`, and a text editor, in Gruvbox colours. They ran in a headless sway at 1366×768 and 60 Hz with the real graphics chip, one after the other. gtk4 0.11.5 with GTK 4.24.1, Slint 1.19.1, iced 0.14.0, webkit6 0.6.1 with WebKitGTK 2.54.3.
+
+**Conditions:** a browser used more than one processor core the whole time. The programs took turns, so they can be compared with each other. The absolute times would be shorter on an idle computer.
+
+|Program and renderer|First frame, median of 5|Idle memory (PSS)|Processor time for 300 rows in 5 s, two runs|Frames|
+|---|---|---|---|---|
+|GTK, OpenGL|953 ms|84 MB|1.43 and 1.05 s|about 348|
+|GTK, Vulkan|1006 ms|78 MB|1.19 and 1.40 s|about 327|
+|GTK, software|854 ms|52 MB|1.84 and 1.87 s|about 309|
+|Slint, OpenGL|240 ms|61 MB|1.01 and 1.05 s|300|
+|Slint, software|not comparable|25 MB|1.55 and 1.27 s|not counted|
+|iced, wgpu|468 ms|85 MB|4.56 and 4.56 s|about 67|
+|iced, software|250 ms|40 MB|4.51 and 4.65 s|about 64|
+
+- None used the processor when idle.
+- The Slint software renderer reports no frames, so its start was taken before the first picture.
+- iced was not tuned. The program lays out each row again on every move, and keeping rows by their key would probably help.
+- GTK started in 0.29 s with the Adwaita icon theme and in 0.78 s with Papirus-Dark (4 runs each). Setting the theme in the program, before or in `activate`, changed nothing.
+- GL and Vulkan pictures of GTK had no different pixel.
+
+**Accessibility,** read through AT-SPI: GTK and Slint show the list, each row with its position and the total, the selected row and the text of the draft. Slint does so once the program declares the count and that rows can be selected. iced does not appear. This corrects the doubt in G2 about positions in GTK lists.
+
+**Typing** `héß日` with a virtual keyboard worked in all three, and `j` and `k` stayed letters in the editor. In GTK, `Tab` leaves a list only if that is set.
+
+**Trackers.** A page with 26 remote addresses (style sheets, fonts, pictures, frames, media, scripts, preconnect and refresh) and a server on loopback:
+
+|Setting|Different requests|
+|---|---|
+|WebKit as it comes|10|
+|Scripts off|10|
+|Scripts off, a content filter for everything but `data:`, `cid:` and `about:`, no navigation|0|
+|As it comes, in a network namespace of its own|0|
+
+- "As it comes" is a lower limit. Its page had not finished loading after 8 seconds.
+- The filter language knows no "or". An invalid rule gives an error and no filter.
+- The web process has its own user, mount, process, network and IPC namespaces. The network process has none.
+- DNS lookups were not watched, because the page used an address.
+- All processes together took 220 MB with the filter.
+
+**Audit** of the trial lock files: no vulnerabilities. GTK with WebKit has no warnings, Slint has 7 for unmaintained packages, iced 5, and one for unsound code in `lru`. GTK and WebKit themselves are not covered.
