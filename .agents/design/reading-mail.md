@@ -1,0 +1,92 @@
+# How the window reads mail • proposal • 2026-12-23
+
+Not approved. It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
+
+## Problem
+
+The window cannot show a list of mail yet, for three reasons:
+
+- **Nothing to show.** The profile keeps one text per message, and no sender, subject or date.
+- **No inbox.** An IMAP folder is stored on its own, but a JMAP account is stored as one, with its mailboxes as a list of IDs. Nothing says which of them is the inbox.
+- **No way to ask.** The [control socket](ipc.md) answers one short request and closes. While it unlocks, everyone else waits.
+
+## Proposal
+
+### 1. Store what a list needs
+
+- Each message gets its **sender, subject and the time the server received it.** The date in the mail itself is chosen by the sender, who could stay on top of the inbox forever.
+- A table of **mailboxes** with name and role, such as inbox or trash. An IMAP folder and a JMAP mailbox are both one row.
+- A table of **which message is in which mailbox,** sorted by time. It also holds what decides whether a row is visible, so a list never has to open the messages it skips.
+
+A v7 profile is changed in one transaction. Accounts, waiting changes and outgoing mail stay. **Synced mail is deleted and fetched again,** because nobody kept its sender or date. A waiting change needs a look by the user afterwards, as after any rescan. An older `aetherd` refuses the new profile.
+
+IMAP needs a parser for names such as `=?utf-8?q?J=C3=BCrgen?=`. That is chosen together with message bodies. Until then the list is built for the invented accounts and JMAP, whose servers send names ready to use.
+
+### 2. A socket for reading, and a second connection to the profile
+
+`mail.sock` sits beside the control socket, with the same owner and peer checks. A connection stays open and carries one question and one answer at a time, as JSON with its length in front. `serde_json` is already in use.
+
+|Question|Answer|
+|---|---|
+|mailboxes|accounts, mailboxes, names, roles|
+|order of some mailboxes|the numbers of all messages in them, newest first, at most 65,536 per answer|
+|rows for up to 200 numbers|sender, subject, time, flags|
+|one message|its text|
+|wait for a change|answers once something changed, at most twice a second. Asked on a connection of its own|
+
+- **The window first gets the whole order, then only the rows in view.** So the scroll bar is right, any jump is fast, and the selected message stays selected when new mail arrives.
+- **Answers come from a second, read-only connection.** The storage thread is busy while it saves synced mail, for up to 0.83 s per page in an earlier trial ([T18](../logs/index.md)). Readers do not wait for that.
+- **A number is only for showing.** A later change will name the account, the folder and the server's ID, because a number can be used again for another message.
+- **Limits:** 4 connections, 1 MiB per answer, 2 seconds to accept one.
+
+### 3. The window has to give the passphrase
+
+Today no other program can get mail out of the daemon, even while it is unlocked. A socket that answers everyone would end that: every program that runs as the user could read all mail.
+
+So a connection has to send the passphrase before its first question. If Aether is locked, that also unlocks it. Then the connection may read until the next lock.
+
+**What it costs:** closing the window and opening it again asks for the passphrase again. **What it does not stop:** a program that records the keyboard, or that replaces the window. Wayland makes the first one harder.
+
+### Locking
+
+A lock closes the reading connection to the profile before it reports `locked`, interrupts a question that is still running, and closes every window's connection. The window then drops all mail and shows only the lock screen. Like the daemon, it allows no core dumps.
+
+## Measured
+
+SQLCipher 4.21.0 on the development laptop, 111,000 invented messages in a 190 MB file, 98,790 of them in two inboxes. Run with the `sqlcipher` shell, not with Aether's code.
+
+|Question|Time|
+|---|---|
+|Whole order of both inboxes|24 to 36 ms|
+|50 rows with the start of their text|4 ms the first time, then 0.3 to 0.4 ms|
+|Newest 50 while mail is saved, on a second connection|half within 0.09 ms, slowest of 162,000 4.6 ms|
+|For comparison, saving a page of 125 messages|half within 9 ms, slowest 314 ms|
+|Jump to row 50,000 with a plain index|0.8 to 1.3 s|
+
+The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6 to 8.8 ms for half of the pages. Scanning 50,000 known messages again takes about 5 s instead of 1.5 s, in the background.
+
+## Other ways
+
+- **The window opens the profile itself.** It would need the key, and every change to the profile would have to be made in two programs.
+- **D-Bus.** Meant for short messages, and a bus would then carry mail.
+- **Ask for "50 rows from position N".** Less to send, but positions move whenever mail arrives.
+- **Any program of the user may read while Aether is unlocked.** Simpler, and closing the window would cost nothing. It gives up what section 3 describes.
+
+## Order of work
+
+1. Schema v8 with the migration, the wider adapter contract, and the invented accounts.
+2. JMAP: names, dates and mailbox roles.
+3. `mail.sock`, the reading connection and locking.
+4. The window.
+
+## Known limits
+
+- The whole order grows with the mailbox. A million messages would be around 10 MB and a third of a second for each update, by calculation.
+- Conversations are not part of this. They need more headers.
+- Search is not part of this either. The profile can already do it, for one folder at a time.
+
+## Decisions for the user
+
+1. Store sender, subject, date and mailboxes, and fetch synced mail again once?
+2. A reading socket with a second, read-only connection to the profile?
+3. Does the window have to give the passphrase each time it is opened?

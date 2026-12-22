@@ -11,7 +11,7 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). Next is how the window reads mail from the daemon, which needs a design first. No UI code before that is approved.
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). Next is [how it reads mail from the daemon](design/reading-mail.md), a proposal that waits for three decisions of the user. No code for it before that.
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
 
 Do not lock the user's screen or suspend the laptop without asking.
