@@ -184,7 +184,7 @@ fn restart_never_reissues_uncertain_work() {
 }
 
 #[test]
-fn refuse_unknown_versions_and_symlinked_profiles() {
+fn refuse_other_versions_and_symlinked_profiles() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("profile");
     let key = Store::create(&path, PASS).unwrap();
@@ -195,17 +195,20 @@ fn refuse_unknown_versions_and_symlinked_profiles() {
         Err(Error::UnsafeProfile)
     ));
 
+    // v1 profiles are refused, not migrated (ADR-0006). Future versions too.
     let file = path.join("profile.db");
-    let db = rusqlite::Connection::open(&file).unwrap();
-    db.key(Some("main"), key.expose(), false).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
-    drop(db);
-    let before = fs::read(&file).unwrap();
-    assert!(matches!(
-        Store::unlock(&path, PASS),
-        Err(Error::UnsupportedSchema)
-    ));
-    assert_eq!(fs::read(&file).unwrap(), before);
+    for version in [1, 3] {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.key(Some("main"), key.expose(), false).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        drop(db);
+        let before = fs::read(&file).unwrap();
+        assert!(matches!(
+            Store::unlock(&path, PASS),
+            Err(Error::UnsupportedSchema)
+        ));
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
 }
 
 /// Measurement, not a pass criterion: a pending lock waits for the current transaction.

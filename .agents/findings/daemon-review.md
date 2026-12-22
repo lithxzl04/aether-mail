@@ -43,4 +43,4 @@ W8 • high confidence, accepted. Unlock has no rate limit. A same-UID caller ca
 
 Verified correct: lock acknowledges only after the writer has joined, the `Store` has dropped and the profile flock is released. Queued events after Lock are discarded and refetched, never half-applied. The passphrase never reaches a reply or the process arguments.
 
-W9 follow-up • 2026-12-22 • [T14 proposal and evidence](../design/inventory-replacement.md). Implementation and migration policy remain open.
+W9 follow-up • 2026-12-22 • [T14 proposal and evidence](../design/inventory-replacement.md). **Fixed in [T17](../logs/index.md):** schema v2 publishes a rescan by moving a pointer, and the writer removes replaced rows in 25-row turns between events. Replacing 10,000 indexed messages took 1.9 ms instead of 28.6 s. The deletion work still happens, now in turns that a lock can interrupt.

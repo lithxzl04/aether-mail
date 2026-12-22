@@ -15,11 +15,18 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{
+        mpsc::{self, error::TryRecvError},
+        oneshot,
+    },
     task::JoinSet,
     time::sleep,
 };
 use zeroize::Zeroizing;
+
+/// Dead rows removed per turn between events. Rows do not bound the time of a turn, because
+/// FTS5 merges and WAL checkpoints land in some turns (T16). Lock interrupts a turn.
+const CLEAN_BATCH: usize = 25;
 
 /// Longest a lock waits for network tasks after the store has closed.
 pub const LOCK_DEADLINE: Duration = Duration::from_secs(2);
@@ -113,7 +120,22 @@ fn synchronize(store: &mut Store, index: usize, body: &str) -> aether_storage::R
 
 fn write_events(mut store: Store, mut rx: mpsc::Receiver<Event>, lock: &AtomicBool, n: usize) {
     let mut states = vec!["starting".to_owned(); n];
-    while let Some(event) = rx.blocking_recv() {
+    // A crash or an earlier lock can leave dead rows, so clean once after unlock.
+    let mut dirty = true;
+    loop {
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) if dirty && !lock.load(Ordering::Acquire) => {
+                // Any error, including an interrupt, pauses cleanup until the next snapshot.
+                dirty = store.clean(CLEAN_BATCH).unwrap_or(false);
+                continue;
+            }
+            Err(TryRecvError::Empty) => match rx.blocking_recv() {
+                Some(event) => event,
+                None => return,
+            },
+            Err(TryRecvError::Disconnected) => return,
+        };
         // Queued work is dropped on lock and refetched after the next unlock.
         if lock.load(Ordering::Acquire) {
             return;
@@ -122,7 +144,8 @@ fn write_events(mut store: Store, mut rx: mpsc::Receiver<Event>, lock: &AtomicBo
             Event::Retry(i, count) => states[i] = format!("backoff-{count}"),
             Event::Snapshot(i, body) => {
                 states[i] =
-                    synchronize(&mut store, i, body).unwrap_or_else(|_| "storage-error".into())
+                    synchronize(&mut store, i, body).unwrap_or_else(|_| "storage-error".into());
+                dirty = true;
             }
             Event::Status(reply) => {
                 let accounts: Vec<_> = states
@@ -350,11 +373,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lock_rolls_back_a_long_storage_transaction() {
+    fn lock_stops_cleanup_and_a_later_session_finishes_it() {
         let (_tmp, dir, pass) = profile();
         let scope = Scope { account: 1, id: 1 };
         let mut store = Store::unlock(&dir, PASS).unwrap();
-        let items: Vec<_> = (0..3000)
+        let items: Vec<_> = (0..1000)
             .map(|item| {
                 let words = (0..1200).map(|w| format!("w{:x} ", (w * 7919 + item * 31) % 50_000));
                 (item.to_string(), words.collect::<String>())
@@ -368,30 +391,39 @@ pub(crate) mod tests {
         let base = store
             .apply(&base, Page::Complete("old".into()), &changes)
             .unwrap();
-        let reset = store.apply(&base, Page::Reset, &[]).unwrap();
-        let before = store.search(scope, "w0").unwrap();
-        assert!(!before.is_empty());
+        store.apply(&base, Page::Reset, &[]).unwrap();
+        assert!(!store.search(scope, "w0").unwrap().is_empty());
         drop(store);
 
-        // The first snapshot replaces all 3000 indexed messages in one transaction.
-        let session = Session::unlock(dir.clone(), pass, synthetic()).unwrap();
+        // The first snapshot publishes at once and leaves 1000 indexed rows to clean up.
+        let session = Session::unlock(dir.clone(), pass.clone(), synthetic()).unwrap();
         thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
         assert!(matches!(session.lock().unwrap(), Closed::Locked));
         let elapsed = start.elapsed();
-        println!("locked after {elapsed:?}");
+        println!("locked during cleanup after {elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 
         let mut store = Store::unlock(&dir, PASS).unwrap();
-        let kept = store.checkpoint(scope).unwrap();
-        assert_eq!((kept.revision(), kept.cursor()), (reset.revision(), None));
-        assert_eq!(store.search(scope, "w0").unwrap(), before);
-        assert!(store.search(scope, "synthetic").unwrap().is_empty());
-        let start = Instant::now();
-        synchronize(&mut store, 0, "synthetic alpha").unwrap();
-        println!("uninterrupted transaction {:?}", start.elapsed());
+        assert_eq!(
+            store.checkpoint(scope).unwrap().cursor(),
+            Some("synthetic-v1")
+        );
         assert_eq!(store.search(scope, "synthetic").unwrap(), ["1"]);
         assert!(store.search(scope, "w0").unwrap().is_empty());
+        assert!(store.clean(1).unwrap(), "cleanup had already finished");
+        drop(store);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let session = Session::unlock(dir.clone(), pass.clone(), synthetic()).unwrap();
+            thread::sleep(Duration::from_secs(2));
+            assert!(matches!(session.lock().unwrap(), Closed::Locked));
+            if !Store::unlock(&dir, PASS).unwrap().clean(1).unwrap() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cleanup never finished");
+        }
     }
 
     #[test]

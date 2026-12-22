@@ -1,6 +1,6 @@
-# W9 inventory replacement • proposal • 2026-12-22
+# W9 inventory replacement • implemented • 2026-12-22
 
-[Current writer](../../crates/storage/src/sync.rs) at 40fe46e with T13 working tree changes. [W9](../findings/daemon-review.md) remains open. No implementation or schema change approved.
+Implemented as schema v2 in [T17](#t17-implementation). The proposal below was written against the writer at 40fe46e with T13 working tree changes. [W9](../findings/daemon-review.md) is fixed.
 
 Keep unchanged rows, publish the new generation atomically and reclaim obsolete rows between foreground requests. Reuse saves indexing work on small changes. A pointer swap also handles complete ID turnover, where reuse alone left a 33 s publish in the earlier 10,000-message trial.
 
@@ -60,4 +60,16 @@ Observed:
 - With WAL autocheckpoint off, the slowest batch fell to 440–603 ms, but the checkpoint afterwards took 565–698 ms in one step. The checkpoint work moves, it does not disappear.
 
 Interpretation: the batches that break 0.5 s pay for index merges and WAL checkpoints. Those fire at thresholds, independent of how many rows a batch deletes. Bounding every step would mean running them as their own small steps: FTS5 `merge` with a small page budget and a PASSIVE checkpoint between batches. That is not measured. Whether a lock interrupt stops an FTS5 merge promptly was not tested either. T13 interrupted a transaction full of FTS deletes, but did not aim at a merge. Even the worst step here (1.8 s) is far below the 12–34 s of replacing the inventory in one transaction.
+
+## T17 implementation • 2026-12-22
+
+The user dropped the 0.5 s batch condition after T16 and directed implementation ([ADR-0006](../decisions/ADR-0006-lock-follow-ups.md)). Schema v2 in [schema.sql](../../crates/storage/src/schema.sql) and [sync.rs](../../crates/storage/src/sync.rs):
+- Scope has `visible` and `generation`, where generation >= visible. Only Reset raises the generation. Overflow fails with RevisionExhausted.
+- `apply` keeps its signature. More and Complete stage with the three per-ID rules above, binding visible and generation as parameters. Complete then sets visible = generation. Delta deletes the visible row of the ID and inserts the new one at the visible generation, bounded by the page cap. Reset blocks pending intents as before and deletes nothing.
+- `Store::clean(limit)` deletes up to `limit` rows with seen < visible, across all scopes, in one statement that rereads the scope pointers. The daemon writer runs one 25-row turn whenever its queue is empty and work may remain: after unlock and after each snapshot. A lock interrupts a turn like any other transaction.
+- v1 profiles are refused with UnsupportedSchema, by the user's exception to ADR-0003.
+
+Not done from the proposal: protocol epochs are a caller contract, documented on `Change`, not enforced by storage. There is no cap on staging growth or disk-pressure error beyond SQLite's own. Rows of an abandoned scan wait for the next publication (marked `shortcut:` in `clean`). Status latency under contention was not measured.
+
+Tests: a query-plan check that the per-ID statements use the unique index and cleanup uses `dead`. A model test with 100 random histories over three accounts, checking visible rows and `search` after every step and an empty remainder after full cleanup. Each of four deliberate mutations made it fail: the extend guard, the expire step, the drop-future step and the cleanup predicate. An FTS5 `optimize` merge interrupted at 50 ms stopped at 50.4 ms, against 511 ms uninterrupted, and the index stayed consistent. The daemon test locks 5.3 ms into cleaning 1,000 indexed rows, then a later session finishes the cleanup.
 

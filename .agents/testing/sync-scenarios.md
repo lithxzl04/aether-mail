@@ -38,6 +38,6 @@ Fixtures model decoded IDs and one pending delete. The tests supply inventory ha
 
 [Session tests](../../crates/daemon/src/session.rs) cover a loopback peer that never answers (locked in time, socket closed) and a provider that blocks the network thread (reported stuck, store already closed). [Vault tests](../../crates/daemon/src/main.rs) cover a lock during unlock, a refused unlock while the old session is stuck, recovery afterwards, and the `locking` status. The [process test](../../crates/daemon/tests/daemon.rs) locks behind 16 stalled control clients.
 
-T13 adds a lock in the middle of replacing 3,000 indexed messages: search results and checkpoint are unchanged, and the retry after unlock converges.
+T13 added a lock in the middle of replacing 3,000 indexed messages. T17 replaces that test, because publishing no longer takes long: a lock 200 ms into cleaning 1,000 replaced rows takes milliseconds, the new inventory is already visible, and a later session finishes the cleanup. Storage unit tests check generations against a random model (scans, abandoned scans, deltas, cleanup), the query plans, and an interrupted FTS5 merge.
 
 Not covered: a stalled disk, one very large body, cancelling a mutation (the daemon does not dispatch any yet), DNS or TLS stalls, and live providers. `page_and_publish_commit_time` in the storage tests is an ignored measurement, not a check.
