@@ -56,4 +56,4 @@ A JMAP send that is tried again now stores another draft if none on the server i
 
 ## Locking with the desktop session • 2026-12-23
 
-[ADR-0016](decisions/ADR-0016-session-lock.md) is complete ([T42](logs/index.md)), except that nobody tried a real screen lock and a real suspend yet. Aether locks when a screen is locked and before the computer sleeps, and it does not unlock while it cannot hear logind. Nothing is left to build before a first test account at a hosted provider, which needs the user's approval.
+[ADR-0016](decisions/ADR-0016-session-lock.md) is complete ([T42](logs/index.md)). Aether locks when a screen is locked and before the computer sleeps, and it does not unlock while it cannot hear logind. Nothing is left to build before a first test account at a hosted provider, which needs the user's approval.

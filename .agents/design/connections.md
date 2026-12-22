@@ -167,4 +167,4 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-Nothing is left to build. [Locking with the desktop session](session-lock.md) has to be tried once by hand, with a real screen lock and a real suspend. Then the user decides about the first test account at a hosted provider.
+Nothing is left to build. The user decides about the first test account at a hosted provider.

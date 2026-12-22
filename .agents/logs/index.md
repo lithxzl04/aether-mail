@@ -263,4 +263,6 @@ The end-to-end tests now start a private bus with an invented logind and never u
 
 The fault for requests before the first attempt was not noticed at first, because the test waited for logind itself. It now checks that there is no control socket before the first answer.
 
-Not tested: a real screen lock, a real suspend and a restart of the real logind.
+**Real lock and suspend.** The user ran a prepared script with a throwaway profile on 2026-12-23, locked the screen, closed the lid and reported it done. The journal shows the lid at 02:42:13.289 and the suspend at 02:42:13.818. The times at which Aether locked were only on the user's screen and are not recorded.
+
+Not tested: a restart of the real logind.

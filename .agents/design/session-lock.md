@@ -1,6 +1,6 @@
 # Locking with the desktop session • approved • 2026-12-23
 
-Approved in [ADR-0016](../decisions/ADR-0016-session-lock.md) and done ([T42](../logs/index.md)), except for the [try by hand](#tests). It adds [one file](../../crates/daemon/src/desktop.rs) to the daemon, one dependency and a system library, and changes the Nix build. No schema change.
+Approved in [ADR-0016](../decisions/ADR-0016-session-lock.md) and done ([T42](../logs/index.md)). It adds [one file](../../crates/daemon/src/desktop.rs) to the daemon, one dependency and a system library, and changes the Nix build. No schema change.
 
 ## As built
 
@@ -105,7 +105,7 @@ The end-to-end tests get a private bus with an invented logind. They have to sho
 
 All of these pass ([T42](../logs/index.md)).
 
-**Still to do** by hand, together with the user: lock the screen once and close the lid once.
+By hand, the user locked the screen and closed the lid once with a throwaway profile, and reported it done.
 
 ## Decided
 

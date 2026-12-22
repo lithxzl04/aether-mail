@@ -11,9 +11,10 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. With the user: one real screen lock and one real suspend while Aether is unlocked. Nobody tried either yet. Do not lock the user's screen or suspend the laptop without asking.
+1. The UI comparison (backlog G).
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
-3. Independent of both: the UI comparison (backlog G).
+
+Do not lock the user's screen or suspend the laptop without asking.
 
 The next migration has to treat its copy like [this one](design/migration-copy.md).
 
