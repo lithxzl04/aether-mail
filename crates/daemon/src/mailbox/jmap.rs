@@ -9,6 +9,8 @@ use reqwest::{Client, RequestBuilder, Url, header, redirect, retry};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 
+mod submission;
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
@@ -21,6 +23,7 @@ pub(super) struct Jmap {
     account: String,
     session: Option<Session>,
     pages_left: usize,
+    failure: Option<Failure>,
 }
 
 struct Session {
@@ -32,6 +35,7 @@ struct Session {
     max_get: usize,
     max_request: usize,
     writable: bool,
+    upload: Option<(String, u64)>,
 }
 
 fn id(s: &str) -> bool {
@@ -138,11 +142,12 @@ impl Jmap {
             account: account.to_owned(),
             session: None,
             pages_left: PAGES_PER_ROUND,
+            failure: None,
         }
     }
 
     async fn connect(&mut self, folder: &str) -> Result<&mut Session> {
-        if folder != self.account || !id(folder) {
+        if folder != self.account {
             return Err(AccessLost);
         }
         if self.session.as_ref().is_none_or(|s| s.stale) {
@@ -152,8 +157,23 @@ impl Jmap {
     }
 }
 
+fn endpoint(origin: &Url, value: &str) -> Result<Url> {
+    let url = Url::parse(value).map_err(|_| Protocol)?;
+    if url.origin() != origin.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Protocol);
+    }
+    Ok(url)
+}
+
 impl Session {
     async fn discover(port: u16, account: &str) -> Result<Self> {
+        if !id(account) {
+            return Err(AccessLost);
+        }
         let http = Client::builder()
             .redirect(redirect::Policy::none())
             .no_proxy()
@@ -164,14 +184,7 @@ impl Session {
         let origin = Url::parse(&format!("http://127.0.0.1:{port}/.well-known/jmap"))
             .map_err(|_| Protocol)?;
         let doc = exchange(http.get(origin.clone())).await?;
-        let api = Url::parse(string(&doc["apiUrl"])?).map_err(|_| Protocol)?;
-        if api.origin() != origin.origin()
-            || !api.username().is_empty()
-            || api.password().is_some()
-            || api.fragment().is_some()
-        {
-            return Err(Protocol);
-        }
+        let api = endpoint(&origin, string(&doc["apiUrl"])?)?;
         let remote = &doc["accounts"][account];
         if !doc["capabilities"][MAIL].is_object()
             || !remote["accountCapabilities"][MAIL].is_object()
@@ -183,6 +196,17 @@ impl Session {
         positive("maxConcurrentRequests")?;
         positive("maxCallsInRequest")?;
         positive("maxObjectsInSet")?;
+        let upload = if doc["capabilities"][SUBMISSION].is_object()
+            && remote["accountCapabilities"][SUBMISSION].is_object()
+            && positive("maxConcurrentUpload").is_ok()
+        {
+            doc["uploadUrl"]
+                .as_str()
+                .map(str::to_owned)
+                .zip(positive("maxSizeUpload").ok())
+        } else {
+            None
+        };
         Ok(Self {
             http,
             api,
@@ -192,12 +216,20 @@ impl Session {
             max_get: positive("maxObjectsInGet")? as usize,
             max_request: positive("maxSizeRequest")? as usize,
             writable: !remote["isReadOnly"].as_bool().ok_or(Protocol)?,
+            upload,
         })
     }
 
     fn request(&self, method: &str, mut args: Value) -> Result<RequestBuilder> {
         args["accountId"] = json!(self.account);
-        let body = json!({"using":[CORE, MAIL], "methodCalls":[[method,args,"0"]]}).to_string();
+        let mut using = vec![CORE, MAIL];
+        if method.starts_with("EmailSubmission/") || method == "Identity/get" {
+            if self.upload.is_none() {
+                return Err(AccessLost);
+            }
+            using.push(SUBMISSION);
+        }
+        let body = json!({"using":using, "methodCalls":[[method,args,"0"]]}).to_string();
         if body.len() > self.max_request.min(PAGE_BYTES) {
             return Err(Protocol);
         }
@@ -211,12 +243,20 @@ impl Session {
     // A changed session invalidates a read. A valid write receipt still counts (D18, D19).
     fn unpack(&mut self, mut envelope: Value, method: &str) -> Result<(bool, Value)> {
         self.stale = string(&envelope["sessionState"])? != self.state;
-        let [response] = envelope["methodResponses"]
-            .as_array_mut()
-            .ok_or(Protocol)?
-            .as_mut_slice()
-        else {
-            return Err(Protocol);
+        let responses = envelope["methodResponses"].as_array_mut().ok_or(Protocol)?;
+        let response = match responses.as_mut_slice() {
+            [only] => only,
+            // RFC 8621 §7.5. The implicit filing result cannot undo acceptance.
+            [send, filing]
+                if method == "EmailSubmission/set"
+                    && filing[2] == "0"
+                    && (filing[0] == "error"
+                        || (filing[0] == "Email/set"
+                            && filing[1]["accountId"] == self.account)) =>
+            {
+                send
+            }
+            _ => return Err(Protocol),
         };
         let [name, args, tag] = response.as_array_mut().ok_or(Protocol)?.as_mut_slice() else {
             return Err(Protocol);
@@ -244,6 +284,7 @@ impl Session {
                 "cannotCalculateChanges" | "anchorNotFound" => Expired,
                 "accountNotFound" | "accountNotSupportedByMethod" | "forbidden" => AccessLost,
                 "serverUnavailable" | "serverFail" => Interrupted,
+                "rateLimit" => Paused(Some(Duration::ZERO)),
                 _ => Protocol,
             });
         }

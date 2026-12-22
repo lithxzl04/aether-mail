@@ -10,10 +10,11 @@ use std::{
 
 const PASS: &str = "synthetic mailbox test";
 
-/// A storage thread that only runs sync steps.
+/// A storage thread with the real priority queue for submissions.
 struct Bench {
     _tmp: tempfile::TempDir,
     events: Option<mpsc::Sender<Event>>,
+    requests: std::sync::mpsc::Sender<outbox::Request>,
     states: Arc<Mutex<Vec<String>>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -27,9 +28,13 @@ impl Bench {
         let (events, mut rx) = mpsc::channel(8);
         let states = Arc::new(Mutex::new(Vec::new()));
         let shown = states.clone();
+        let (requests, inbox) = std::sync::mpsc::channel();
+        let mut queue = outbox::Queue::new(inbox, Arc::new(Mutex::new(())));
         let writer = thread::spawn(move || {
             while let Some(event) = rx.blocking_recv() {
+                while queue.step(&mut store) {}
                 match event {
+                    Event::Wake => {}
                     Event::Store(job) => job(&mut store),
                     Event::State(_, state) => shown.lock().unwrap().push(state),
                     _ => unreachable!(),
@@ -39,6 +44,7 @@ impl Bench {
         Self {
             _tmp: tmp,
             events: Some(events),
+            requests,
             states,
             writer: Some(writer),
         }
@@ -46,6 +52,13 @@ impl Bench {
 
     fn events(&self) -> mpsc::Sender<Event> {
         self.events.clone().unwrap()
+    }
+
+    fn outbox(&self) -> Outbox {
+        Outbox {
+            requests: self.requests.clone(),
+            events: self.events(),
+        }
     }
 
     fn db(&self, account: u64) -> Db {
@@ -763,6 +776,7 @@ fn a_pause_holds_the_account_across_sessions() {
     let bench = Bench::new();
     let db = bench.db(1);
     let saved = || db.ask(|store| store.pause(1));
+    let poll = |script| sync::<_, crate::smtp::Smtp>(1, script, bench.events(), None);
     let limit = |time| Duration::from_millis(time);
     run(async {
         // Longer than the first retry, which waits a second at most.
@@ -772,11 +786,7 @@ fn a_pause_holds_the_account_across_sessions() {
         };
         let paused = script();
         let calls = paused.calls.clone();
-        assert!(
-            timeout(limit(400), sync(1, paused, bench.events()))
-                .await
-                .is_err()
-        );
+        assert!(timeout(limit(400), poll(paused)).await.is_err());
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert_eq!(saved().await, Ok(Some(Pause::For(limit(1100)))));
         assert_eq!(bench.states(), ["paused"]);
@@ -785,7 +795,7 @@ fn a_pause_holds_the_account_across_sessions() {
         for (time, called) in [(900, false), (1600, true)] {
             let next = script();
             let calls = next.calls.clone();
-            let session = timeout(limit(time), sync(1, next, bench.events()));
+            let session = timeout(limit(time), poll(next));
             assert!(session.await.is_err());
             assert_eq!(!calls.lock().unwrap().is_empty(), called, "{time}");
         }
@@ -795,11 +805,7 @@ fn a_pause_holds_the_account_across_sessions() {
         set(Some(Pause::Unreadable)).await.unwrap();
         let held = script();
         let calls = held.calls.clone();
-        assert!(
-            timeout(limit(200), sync(1, held, bench.events()))
-                .await
-                .is_err()
-        );
+        assert!(timeout(limit(200), poll(held)).await.is_err());
         assert!(calls.lock().unwrap().is_empty());
 
         // A refused login ends the task, so the credentials are not tried again.
@@ -808,9 +814,7 @@ fn a_pause_holds_the_account_across_sessions() {
             pages: [Err(Failure::LoginRefused)].into(),
             ..Script::default()
         };
-        timeout(limit(2000), sync(1, refused, bench.events()))
-            .await
-            .unwrap();
+        timeout(limit(2000), poll(refused)).await.unwrap();
         assert_eq!(saved().await, Ok(None));
         assert_eq!(bench.states().last().unwrap(), "login-refused");
     });

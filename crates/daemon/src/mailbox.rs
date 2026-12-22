@@ -2,7 +2,10 @@
 //! thread. An adapter speaks the protocol and never touches the store. This side decides when
 //! to call it, what to commit and what an unknown outcome means.
 //! See ADR-0009, ADR-0010 and .agents/design/provider-interface.md.
-use crate::session::Event;
+use crate::{
+    outbox::{self, Outbox, Step, Transport},
+    session::Event,
+};
 use aether_core::Scope;
 use aether_storage::{Change, Error, Marks, OperationState, Page, Pause, Refusal, Store};
 use std::{future::Future, time::Duration};
@@ -198,7 +201,12 @@ fn random() -> u64 {
 }
 
 /// Runs until the session locks or the server refuses the login.
-pub async fn sync<M: Mailbox>(account: u64, mut mailbox: M, events: mpsc::Sender<Event>) {
+pub async fn sync<M: Mailbox, T: Transport>(
+    account: u64,
+    mut mailbox: M,
+    events: mpsc::Sender<Event>,
+    mut submission: Option<(T, Outbox)>,
+) {
     let db = Db { account, events };
     match db.ask(move |store| store.pause(account)).await {
         Ok(Some(pause)) => hold(&db, pause).await,
@@ -209,11 +217,26 @@ pub async fn sync<M: Mailbox>(account: u64, mut mailbox: M, events: mpsc::Sender
     }
     let mut failures = 0u32;
     loop {
-        let stop = match round(&db, &mut mailbox).await {
+        // Share the login serially. A pause on either path precedes the next claim.
+        let step = match &mut submission {
+            Some((transport, outbox)) => outbox::send_one(account, transport, outbox).await,
+            None => Step::Idle,
+        };
+        let result = match step {
+            Step::Locked => return,
+            Step::Failed(error) => {
+                mailbox.disconnect();
+                Err(Stop::Server(error))
+            }
+            Step::Idle | Step::Attempted => round(&db, &mut mailbox).await,
+        };
+        let stop = match result {
             Ok(state) => {
                 failures = 0;
                 db.show(state).await;
-                sleep(POLL).await;
+                if matches!(step, Step::Idle) {
+                    sleep(POLL).await;
+                }
                 continue;
             }
             Err(stop) => stop,

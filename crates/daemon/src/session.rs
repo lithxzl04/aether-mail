@@ -160,7 +160,10 @@ impl Session {
         let lock_requested = Arc::new(AtomicBool::new(false));
         let flag = lock_requested.clone();
         let starting = |(account, _): &(u64, M)| (*account, "starting".to_owned());
-        let states = mailboxes.iter().map(starting).collect();
+        let states: BTreeMap<_, _> = mailboxes.iter().map(starting).collect();
+        if states.len() != mailboxes.len() {
+            return Err(Error::InvalidInput);
+        }
         let writer = thread::Builder::new()
             .name("storage".into())
             .spawn(move || {
@@ -190,7 +193,20 @@ impl Session {
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
-        let transports = connect(accounts)?;
+        let mut transports = BTreeMap::new();
+        for (account, transport) in connect(accounts)? {
+            if transports.insert(account, transport).is_some() {
+                return Err(Error::InvalidInput);
+            }
+        }
+        // A shared login must never fall through to a separate, unpaused sender.
+        if T::SHARED_LOGIN
+            && transports
+                .keys()
+                .any(|id| !mailboxes.iter().any(|(owner, _)| owner == id))
+        {
+            return Err(Error::InvalidInput);
+        }
 
         let (cancel, cancelled) = oneshot::channel();
         let (done, finished) = std_mpsc::channel();
@@ -205,7 +221,14 @@ impl Session {
                 runtime.block_on(async {
                     let mut tasks = JoinSet::new();
                     for (account, mailbox) in mailboxes {
-                        tasks.spawn(mailbox::sync(account, mailbox, sender.clone()));
+                        let paired = if T::SHARED_LOGIN {
+                            transports
+                                .remove(&account)
+                                .map(|transport| (transport, outbox.clone()))
+                        } else {
+                            None
+                        };
+                        tasks.spawn(mailbox::sync(account, mailbox, sender.clone(), paired));
                     }
                     for (account, transport) in transports {
                         tasks.spawn(outbox::submit(account, transport, outbox.clone()));

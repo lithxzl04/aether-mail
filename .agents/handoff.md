@@ -85,3 +85,11 @@ Next is step 3 of the [order of work](design/provider-interface.md#order-of-work
 Next is [F step 4](design/provider-interface.md#submission-f-step-4). Review JMAP submission separately under ADR-0007. Check the pause before claiming any submission and require positive, specific evidence after a lost reply. IMAP follows. Before live use, review production HTTP, TLS and login choices, strict response decoding, oversized pages, and how to resume an unreadable pause. The current adapter only accepts a loopback port.
 
 Review follow-up for the general driver before backlog I. A persistent `NotSent(Protocol)` or `NotSent(Expired)` can keep a queued write ahead of every pull. Neither is a post-send result in this adapter. A check that has started spends a read even on cancellation, as intended in D22. JMAP bounds a round and rejects stalled positions. A future IMAP adapter needs its own progress check because a split report may legitimately repeat the cursor.
+
+## Loopback JMAP submission • 2026-12-22
+
+[F step 4](design/submission.md#step-4--loopback-jmap-submission) is complete in daemon tests. [D29](research/protocol-trials.md#d29--jmap-submission) describes the wire decisions and [T29](logs/index.md) records the checks. The focused tests run with `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::wire::submission` in the Nix shell. No new dependency, schema change or live JMAP account.
+
+Sync and submission take turns behind one saved pause. A long sync can delay a send. After a lost receipt, only a matching final submission confirms acceptance. If a lock or crash cuts off the evidence check, the result stays unknown across restart. It never retries automatically. A failed move to Sent after acceptance still needs a user-visible repair path.
+
+Next is the [IMAP adapter](design/provider-interface.md#order-of-work). Review [imap-next](research/protocol-trials.md#d7--recovery-evidence-and-recommendation) and obtain dependency approval before adding it to the daemon. Production HTTP, TLS, authentication and live tests remain open.

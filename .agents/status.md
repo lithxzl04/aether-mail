@@ -9,3 +9,7 @@ The [adapter contract](design/provider-interface.md) is approved ([ADR-0009](dec
 ## JMAP over loopback • 2026-12-22
 
 The daemon tests now also use a [JMAP adapter](design/provider-interface.md#jmap-over-loopback) with scripted HTTP peers ([D28](research/protocol-trials.md#d28--jmap-in-the-daemon-tests), [T28](logs/index.md)). The installed binary still syncs synthetic accounts only. JMAP submission is next in the [backlog](backlog.md).
+
+## JMAP submission over loopback • 2026-12-22
+
+[F step 4](design/submission.md#step-4--loopback-jmap-submission) is implemented in daemon tests ([D29](research/protocol-trials.md#d29--jmap-submission), [T29](logs/index.md)). A shared login waits for its saved pause before claiming a send. No new packages or schema changes. The installed daemon still uses SMTP for stored accounts and has no Send command. The next protocol adapter is IMAP.

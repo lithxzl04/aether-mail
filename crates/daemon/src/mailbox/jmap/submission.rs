@@ -1,0 +1,347 @@
+//! Loopback JMAP submission. Only content() may issue EmailSubmission/set.
+//! A lost delivery reply allows one read-only check while the attempt is still held.
+use super::*;
+use crate::outbox::{Opened, Transport};
+use aether_storage::{Attempt, Reply};
+
+pub(crate) struct Prepared {
+    session: Session,
+    request: RequestBuilder,
+    submission: Value,
+}
+
+fn reply(code: u16) -> Reply {
+    Reply {
+        code,
+        enhanced: None,
+    }
+}
+
+// The composer supplies a single unfolded Message-ID. Never upload a Bcc header.
+fn message_id(bytes: &[u8]) -> Option<&str> {
+    let header = &bytes[..bytes.len().min(64 << 10)];
+    let end = header.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let mut found = None;
+    let mut previous_id = false;
+    for line in std::str::from_utf8(&header[..end]).ok()?.split("\r\n") {
+        if line.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        if line.starts_with([' ', '\t']) {
+            if previous_id {
+                return None;
+            }
+            continue;
+        }
+        let (name, value) = line.split_once(':')?;
+        let name = name.trim_end();
+        if name.eq_ignore_ascii_case("bcc") || name.eq_ignore_ascii_case("resent-bcc") {
+            return None;
+        }
+        previous_id = name.eq_ignore_ascii_case("message-id");
+        if previous_id {
+            let value = value.trim();
+            let inner = value.strip_prefix('<')?.strip_suffix('>')?;
+            if found.is_some()
+                || !inner.contains('@')
+                || inner.contains(['<', '>'])
+                || !inner.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
+}
+
+fn key(value: &Value) -> Result<&str> {
+    value.as_str().filter(|s| id(s)).ok_or(Protocol)
+}
+
+fn unique<'a>(list: &'a [Value], field: &str, value: &str) -> Result<&'a str> {
+    let mut matches = list.iter().filter(|row| row[field] == value);
+    let row = matches.next().ok_or(AccessLost)?;
+    if matches.next().is_some() {
+        return Err(Protocol);
+    }
+    key(&row["id"])
+}
+
+// RFC 8620 §5.3. Only a receipt for this creation id can settle the attempt.
+enum Creation<'a> {
+    Created(&'a Value),
+    Rejected(&'a str),
+}
+
+fn creation(response: &Value) -> Result<Creation<'_>> {
+    let success = &response["created"];
+    let failed = &response["notCreated"];
+    let only = |v: &Value| {
+        v.as_object()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("out"))
+    };
+    if !response["newState"].is_string() {
+        return Err(Protocol);
+    }
+    if only(success) && (failed.is_null() || failed == &json!({})) {
+        key(&success["out"]["id"])?;
+        Ok(Creation::Created(&success["out"]))
+    } else if only(failed) && (success.is_null() || success == &json!({})) {
+        Ok(Creation::Rejected(string(&failed["out"]["type"])?))
+    } else {
+        Err(Protocol)
+    }
+}
+
+impl Session {
+    async fn records(&mut self, method: &str, args: Value) -> Result<Vec<Value>> {
+        let mut response = self.read(method, args).await?;
+        if response["notFound"] != json!([]) || !response["state"].is_string() {
+            return Err(Protocol);
+        }
+        match response["list"].take() {
+            Value::Array(rows) if rows.len() <= self.max_get => Ok(rows),
+            _ => Err(Protocol),
+        }
+    }
+
+    async fn lookup(&mut self, method: &str, filter: Value) -> Result<Option<String>> {
+        let response = self
+            .read(
+                method,
+                json!({"filter":filter,"calculateTotal":true,"limit":1}),
+            )
+            .await?;
+        let list = ids(&response["ids"], 1)?;
+        if response["position"] != 0 || response["total"] != list.len() {
+            return Err(Protocol);
+        }
+        Ok(list.first().map(|id| id.to_string()))
+    }
+
+    async fn draft(
+        &mut self,
+        header: &str,
+        drafts: &str,
+        upload: Url,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let request = self
+            .http
+            .post(upload)
+            .header(header::CONTENT_TYPE, "message/rfc822")
+            .body(bytes.to_vec());
+        let blob = exchange(request).await?;
+        if blob["accountId"] != self.account
+            || blob["size"] != bytes.len()
+            || blob["type"] != "message/rfc822"
+        {
+            return Err(Protocol);
+        }
+        let blob_id = key(&blob["blobId"])?;
+        let query =
+            json!({"inMailbox":drafts,"hasKeyword":"$draft","header":["Message-ID",header]});
+        if let Some(email) = self.lookup("Email/query", query).await? {
+            // Header search can be a substring match. Never submit a different message.
+            let rows = self
+                .records(
+                    "Email/get",
+                    json!({"ids":[email],"properties":["id","blobId","mailboxIds","keywords"]}),
+                )
+                .await?;
+            let [row] = rows.as_slice() else {
+                return Err(Protocol);
+            };
+            let marks = marks(row)?;
+            if row["id"] != email
+                || row["blobId"] != blob_id
+                || !marks.mailboxes.contains(drafts)
+                || !marks.flags.contains("$draft")
+            {
+                return Err(Protocol);
+            }
+            // A pre-existing submission could otherwise confirm a later lost request.
+            if self
+                .lookup("EmailSubmission/query", json!({"emailIds":[email]}))
+                .await?
+                .is_some()
+            {
+                return Err(Protocol);
+            }
+            return Ok(email);
+        }
+        let import = json!({"emails":{"out":{"blobId":blob_id,"mailboxIds":{(drafts):true},"keywords":{"$draft":true}}}});
+        let response = self.read("Email/import", import).await?;
+        let Creation::Created(row) = creation(&response)? else {
+            return Err(Protocol);
+        };
+        if row["blobId"] != blob_id || row["size"] != bytes.len() {
+            return Err(Protocol);
+        }
+        Ok(key(&row["id"])?.to_owned())
+    }
+
+    async fn prepare(mut self, attempt: &Attempt, header: &str) -> Result<Option<Prepared>> {
+        let (template, limit) = self.upload.as_ref().ok_or(AccessLost)?;
+        if !self.writable || !template.contains("{accountId}") {
+            return Err(AccessLost);
+        }
+        if attempt.message.len() as u64 > *limit {
+            return Ok(None);
+        }
+        let expanded = template.replace("{accountId}", &self.account);
+        if expanded.contains(['{', '}']) {
+            return Err(Protocol);
+        }
+        let url = endpoint(&self.api, &expanded)?;
+        let identities = self
+            .records("Identity/get", json!({"properties":["id","email"]}))
+            .await?;
+        let identity = unique(&identities, "email", &attempt.sender)?;
+        let boxes = self
+            .records("Mailbox/get", json!({"properties":["id","role"]}))
+            .await?;
+        let drafts = unique(&boxes, "role", "drafts")?;
+        let sent = unique(&boxes, "role", "sent")?;
+        if drafts == sent {
+            return Err(Protocol);
+        }
+        let email = self.draft(header, drafts, url, &attempt.message).await?;
+        let recipients: Vec<_> = attempt
+            .recipients
+            .iter()
+            .map(|address| json!({"email":address}))
+            .collect();
+        let submission = json!({"identityId":identity,"emailId":email,
+            "envelope":{"mailFrom":{"email":attempt.sender},"rcptTo":recipients}});
+        let args = json!({"create":{"out":submission},"onSuccessUpdateEmail":{"#out":{
+            (format!("mailboxIds/{drafts}")):null,(format!("mailboxIds/{sent}")):true,"keywords/$draft":null
+        }}});
+        let request = self.request("EmailSubmission/set", args)?;
+        Ok(Some(Prepared {
+            session: self,
+            request,
+            submission,
+        }))
+    }
+
+    async fn evidence(&mut self, expected: &Value) -> Result<bool> {
+        let filter =
+            json!({"emailIds":[expected["emailId"]],"identityIds":[expected["identityId"]]});
+        let Some(receipt) = self.lookup("EmailSubmission/query", filter).await? else {
+            return Ok(false);
+        };
+        let rows = self
+            .records(
+                "EmailSubmission/get",
+                json!({"ids":[receipt],
+            "properties":["id","emailId","identityId","envelope","undoStatus"]}),
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(Protocol);
+        };
+        Ok(row["id"] == receipt
+            && row["emailId"] == expected["emailId"]
+            && row["identityId"] == expected["identityId"]
+            && row["envelope"] == expected["envelope"]
+            && row["undoStatus"] == "final")
+    }
+}
+
+impl Jmap {
+    async fn deliver(&mut self, session: &mut Session, request: RequestBuilder) -> Result<Reply> {
+        let envelope = exchange(request).await?;
+        let (error, result) = session.unpack(envelope, "EmailSubmission/set")?;
+        if error {
+            // A method error has no receipt for this creation. Honor a rate limit
+            // without making a readback request or assuming delivery failed.
+            return Err(if result["type"] == "rateLimit" {
+                Paused(Some(Duration::ZERO))
+            } else {
+                Protocol
+            });
+        }
+        match creation(&result)? {
+            Creation::Created(_) => Ok(reply(250)),
+            Creation::Rejected("rateLimit") => {
+                self.failure = Some(Paused(Some(Duration::ZERO)));
+                Ok(reply(451))
+            }
+            Creation::Rejected("overQuota" | "serverUnavailable") => Ok(reply(451)),
+            Creation::Rejected(
+                "tooLarge" | "forbiddenFrom" | "forbiddenMailFrom" | "forbiddenToSend"
+                | "invalidRecipients" | "noRecipients" | "invalidEmail" | "tooManyRecipients"
+                | "forbidden" | "invalidProperties",
+            ) => Ok(reply(550)),
+            Creation::Rejected(_) => Err(Protocol),
+        }
+    }
+}
+
+impl Transport for Jmap {
+    const SHARED_LOGIN: bool = true;
+    type Data = Prepared;
+
+    fn take_failure(&mut self) -> Option<Failure> {
+        self.failure.take()
+    }
+
+    async fn open(&mut self, attempt: &Attempt) -> Opened<Prepared> {
+        let all = |code| {
+            attempt
+                .recipients
+                .iter()
+                .map(|a| (a.clone(), reply(code)))
+                .collect()
+        };
+        let Some(header) = message_id(&attempt.message) else {
+            return Opened::NotSent(all(550));
+        };
+        let prepared = async {
+            let session = Session::discover(self.port, &self.account).await?;
+            session.prepare(attempt, header).await
+        }
+        .await;
+        match prepared {
+            Ok(Some(prepared)) => Opened::Ready(prepared, all(250)),
+            Ok(None) => Opened::NotSent(all(552)),
+            Err(LoginRefused) => Opened::LoginRefused,
+            Err(error) => {
+                self.failure = Some(error);
+                Opened::NotSent(vec![])
+            }
+        }
+    }
+
+    async fn content(&mut self, data: Prepared, _: &[u8]) -> Option<Reply> {
+        let Prepared {
+            mut session,
+            request,
+            submission,
+        } = data;
+        match self.deliver(&mut session, request).await {
+            Ok(result) => return Some(result),
+            Err(failure @ (Paused(_) | LoginRefused | AccessLost)) => {
+                self.failure = Some(failure);
+                return None;
+            }
+            Err(_) => {}
+        }
+        // Do not replay the submission. The durable sending phase survives cancellation
+        // during this check as unknown, including a lock or crash after remote acceptance.
+        let check = async {
+            let mut fresh = Session::discover(self.port, &self.account).await?;
+            fresh.evidence(&submission).await
+        };
+        match tokio::time::timeout(super::super::CALL_LIMIT, check).await {
+            Ok(Ok(true)) => Some(reply(250)),
+            Ok(Err(error)) => {
+                self.failure = Some(error);
+                None
+            }
+            _ => None,
+        }
+    }
+}

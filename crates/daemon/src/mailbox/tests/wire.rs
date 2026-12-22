@@ -14,8 +14,11 @@ use tokio::{
     time::timeout,
 };
 
+mod submission;
+
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
 fn session(limit: usize) -> Value {
     json!({"state":"session","apiUrl":"/api","capabilities":{
@@ -49,6 +52,11 @@ fn delta(old: &str, new: &str, created: &[&str], updated: &[&str], destroyed: &[
 // One connection per response, as in experiments/protocols/tests/jmap.rs. Strings are raw
 // HTTP replies, including deliberate truncation. Keep the requests for assertions.
 async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
+    let (port, server) = serve(script).await;
+    (Jmap::loopback(port, "a"), server)
+}
+
+async fn serve(script: Vec<Value>) -> (u16, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -60,16 +68,21 @@ async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
                 let mut line = String::new();
                 conn.read_line(&mut line).await.unwrap();
                 let discovery = line == "GET /.well-known/jmap HTTP/1.1\r\n";
-                if !discovery {
+                let upload = line == "POST /upload/a HTTP/1.1\r\n";
+                if !discovery && !upload {
                     assert_eq!(line, "POST /api HTTP/1.1\r\n");
                 }
                 let mut length = 0;
+                let mut mime = false;
                 loop {
                     line.clear();
                     assert_ne!(conn.read_line(&mut line).await.unwrap(), 0);
                     if line == "\r\n" {
                         break;
                     }
+                    mime |= line
+                        .trim()
+                        .eq_ignore_ascii_case("content-type: message/rfc822");
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = v.trim().parse().unwrap();
                     }
@@ -78,16 +91,31 @@ async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
                     assert!((1..=8192).contains(&length));
                     let mut body = vec![0; length];
                     conn.read_exact(&mut body).await.unwrap();
-                    let mut request: Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(request["using"], json!([CORE, MAIL]));
-                    assert_eq!(request["methodCalls"].as_array().unwrap().len(), 1);
-                    let call = request["methodCalls"][0].take();
-                    assert_eq!(call[1]["accountId"], "a");
-                    assert_eq!(call[2], "0");
-                    calls.push(call);
+                    if upload {
+                        assert!(mime);
+                        calls.push(json!(["upload", String::from_utf8(body).unwrap()]));
+                    } else {
+                        let mut request: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(request["methodCalls"].as_array().unwrap().len(), 1);
+                        let call = request["methodCalls"][0].take();
+                        let method = call[0].as_str().unwrap();
+                        let using =
+                            if method.starts_with("EmailSubmission/") || method == "Identity/get" {
+                                json!([CORE, MAIL, SUBMISSION])
+                            } else {
+                                json!([CORE, MAIL])
+                            };
+                        assert_eq!(request["using"], using);
+                        assert_eq!(call[1]["accountId"], "a");
+                        assert_eq!(call[2], "0");
+                        calls.push(call);
+                    }
                 }
                 if answer["apiUrl"] == "/api" {
                     answer["apiUrl"] = json!(format!("http://{addr}/api"));
+                }
+                if answer["uploadUrl"] == "/upload/{accountId}" {
+                    answer["uploadUrl"] = json!(format!("http://{addr}/upload/{{accountId}}"));
                 }
                 let raw = match answer {
                     Value::String(raw) => raw,
@@ -105,7 +133,7 @@ async fn peer(script: Vec<Value>) -> (Jmap, JoinHandle<Vec<Value>>) {
         .await
         .unwrap()
     });
-    (Jmap::loopback(addr.port(), "a"), server)
+    (addr.port(), server)
 }
 
 fn mail(key: &str) -> Value {

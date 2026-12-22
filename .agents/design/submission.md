@@ -53,7 +53,7 @@ If no recipient got 250, the client sends QUIT without DATA and the attempt is `
    - `created` → `accepted`
    - `notCreated` → `deferred` for rateLimit; `refused` for tooLarge, forbiddenFrom, forbiddenMailFrom, forbiddenToSend, invalidRecipients or noRecipients
    - no reply → `unknown`
-4. **Evidence after `unknown`:** EmailSubmission/query filtered by the Email ID. If a submission is found, the outcome is `accepted`. If none is found, it stays `unknown`, because servers may delete old submission records. JMAP is the one transport where an unknown can become known without the user.
+4. **Evidence after a lost reply** comes from EmailSubmission/query filtered by Email ID and identity, followed by EmailSubmission/get. Only one final record matching the account, Email, identity and envelope can confirm acceptance. Missing evidence leaves the outcome `unknown`, because servers may delete old submission records.
 
 ## Unknown outcomes
 
@@ -169,3 +169,13 @@ Limits:
 - lettre does not wipe its copy of the credentials from memory. The transport keeps its own copy in a wiped buffer and makes lettre's only for the AUTH command.
 - An upload that breaks off before the end is unknown, although the server cannot have accepted it. This follows the lifecycle above and could be refined.
 - Tested only against a scripted loopback server, never a real one.
+
+## Step 4 • Loopback JMAP submission
+
+Implemented for synthetic accounts in [the JMAP transport](../../crates/daemon/src/mailbox/jmap/submission.rs) and [the account task](../../crates/daemon/src/mailbox.rs). See [D29](../research/protocol-trials.md#d29--jmap-submission) and [T29](../logs/index.md). No schema change or new dependencies.
+
+The transport looks for one matching sender identity and unambiguous Drafts and Sent roles. It uploads the frozen bytes to the same loopback origin and checks account, size, media type and blob ID. Message-ID search narrows draft candidates. Reuse requires the same blob, draft keyword and mailbox, and no visible earlier submission for that Email. A mismatch defers the attempt. A server may assign a different blob ID to identical bytes, so reuse can fail safely.
+
+The writer commits `sending` before delivery. The envelope contains only the recipients in the claim, including any Bcc recipients. A successful creation counts as accepted independently of filing. A rate limit pauses the login. A specific `notCreated` rejection defers delivery. A method-level rate limit without a creation receipt leaves the outcome unknown. A lost reply permits one fresh discovery, one EmailSubmission/query and at most one EmailSubmission/get. Only a single final submission matching account, Email, identity and the exact envelope confirms acceptance. A server that normalizes the envelope or discards records can leave a send unknown. An HTTP pause during delivery leaves it unknown and stops further requests, including evidence checks.
+
+The attempt stays in `sending` during readback. If lock grace expires or the process exits, existing recovery makes it unknown. The remote Email ID is held only in memory. No evidence lookup resumes after a restart. Never resend automatically. The fixture accepts a single unfolded Message-ID in a UTF-8 header block within 64 KiB, rejects Bcc headers and copies the bounded message once for upload. Large accounts can exceed a single Identity/get or Mailbox/get. Resolve these limitations before live use. There is no user-visible filing repair yet.

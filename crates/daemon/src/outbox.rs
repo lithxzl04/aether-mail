@@ -1,6 +1,6 @@
 //! Sends queued mail: one task per account on the network thread, and the storage thread's
 //! side of each step. See ADR-0007 and .agents/design/submission.md.
-use crate::{hold, session::Event};
+use crate::{hold, mailbox::Failure, session::Event};
 use aether_storage::{Attempt, Ended, Error, Interrupter, Reply, Store};
 use std::{
     collections::BTreeMap,
@@ -24,7 +24,7 @@ const POLL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30)
 };
-/// Bound on connecting through DATA. Nothing has been sent, so giving up is a safe retry.
+/// Bound on preparation. No delivery is possible yet, so giving up is a safe retry.
 const OPEN_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -35,9 +35,9 @@ const OPEN_LIMIT: Duration = if cfg!(test) {
 pub type Replies = Vec<(String, Reply)>;
 
 pub enum Opened<D> {
-    /// The server answered DATA with 354. Lists the RCPT reply of every recipient.
+    /// Ready for delivery. Lists the result for every envelope recipient.
     Ready(D, Replies),
-    /// The attempt ended before any content. Lists the replies that name a recipient.
+    /// The attempt ended before delivery. Lists the replies that name a recipient.
     NotSent(Replies),
     /// The server does not accept the account's credentials.
     LoginRefused,
@@ -46,11 +46,17 @@ pub enum Opened<D> {
 /// Sends one attempt over a new connection. Futures are dropped at an await point when the
 /// session locks, and must never block the runtime thread.
 pub trait Transport: Send + 'static {
-    /// A transaction waiting for content. Dropping it must close the connection.
+    /// A shared login runs on the sync task, behind its persisted account pause.
+    const SHARED_LOGIN: bool = false;
+    /// An account failure reported by the last attempt, separate from its delivery outcome.
+    fn take_failure(&mut self) -> Option<Failure> {
+        None
+    }
+    /// A transaction awaiting the durable permission to deliver.
     type Data: Send;
-    /// Everything up to the reply to DATA. Must not send content.
+    /// May upload a draft, but must do nothing that could deliver it.
     fn open(&mut self, attempt: &Attempt) -> impl Future<Output = Opened<Self::Data>> + Send;
-    /// Content and its terminator. `None` if the final reply was lost. Must end by itself if
+    /// Deliver once. `None` if acceptance is uncertain. Must end by itself if
     /// the server stops answering.
     fn content(
         &mut self,
@@ -97,34 +103,53 @@ impl Outbox {
     }
 }
 
-/// Runs until the session locks or the server refuses the credentials. Trying them again
-/// would use up the attempts of every queued message, and could block the account.
+pub enum Step {
+    Idle,
+    Attempted,
+    Locked,
+    Failed(Failure),
+}
+
+/// Run at most one attempt. The login owner must honor server pauses before calling this.
+pub async fn send_one<T: Transport>(account: u64, transport: &mut T, outbox: &Outbox) -> Step {
+    let attempt = match outbox.ask(|answer| Request::Claim(account, answer)).await {
+        Some(Some(attempt)) => attempt,
+        Some(None) => return Step::Idle,
+        None => return Step::Locked,
+    };
+    let outcome = match timeout(OPEN_LIMIT, transport.open(&attempt)).await {
+        Ok(Opened::Ready(data, replies)) => {
+            let begin = |answer| Request::Begin(attempt.clone(), replies, answer);
+            match outbox.ask(begin).await {
+                Some(true) => match transport.content(data, &attempt.message).await {
+                    Some(reply) => Outcome::Final(reply),
+                    None => Outcome::Unknown,
+                },
+                Some(false) => Outcome::NotSent(Vec::new()),
+                None => return Step::Locked,
+            }
+        }
+        Ok(Opened::NotSent(replies)) => Outcome::NotSent(replies),
+        Ok(Opened::LoginRefused) => {
+            outbox.send(Request::End(attempt, Outcome::LoginRefused));
+            return Step::Failed(Failure::LoginRefused);
+        }
+        Err(_) => Outcome::NotSent(Vec::new()),
+    };
+    outbox.send(Request::End(attempt, outcome));
+    transport
+        .take_failure()
+        .map_or(Step::Attempted, Step::Failed)
+}
+
+/// A separate SMTP login runs until lock or a refused login.
 pub async fn submit<T: Transport>(account: u64, mut transport: T, outbox: Outbox) {
-    while let Some(claimed) = outbox.ask(|answer| Request::Claim(account, answer)).await {
-        let Some(attempt) = claimed else {
-            sleep(POLL).await;
-            continue;
-        };
-        let outcome = match timeout(OPEN_LIMIT, transport.open(&attempt)).await {
-            Ok(Opened::Ready(data, replies)) => {
-                let begin = |answer| Request::Begin(attempt.clone(), replies, answer);
-                match outbox.ask(begin).await {
-                    Some(true) => match transport.content(data, &attempt.message).await {
-                        Some(reply) => Outcome::Final(reply),
-                        None => Outcome::Unknown,
-                    },
-                    Some(false) => Outcome::NotSent(Vec::new()),
-                    None => return,
-                }
-            }
-            Ok(Opened::NotSent(replies)) => Outcome::NotSent(replies),
-            Ok(Opened::LoginRefused) => {
-                outbox.send(Request::End(attempt, Outcome::LoginRefused));
-                return;
-            }
-            Err(_) => Outcome::NotSent(Vec::new()),
-        };
-        outbox.send(Request::End(attempt, outcome));
+    loop {
+        match send_one(account, &mut transport, &outbox).await {
+            Step::Idle => sleep(POLL).await,
+            Step::Attempted => {}
+            Step::Locked | Step::Failed(_) => return,
+        }
     }
 }
 

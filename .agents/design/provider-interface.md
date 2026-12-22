@@ -79,13 +79,13 @@ Every failure is shown per account, without server text, because that can contai
 
 ## Submission (F step 4)
 
-JMAP submission fits the daemon's existing `Transport` with three changes:
+The [loopback transport](../../crates/daemon/src/mailbox/jmap/submission.rs) uses the daemon's existing recipient ledger ([T29](../logs/index.md)).
 
-- `open` uploads the message and creates the draft, then reports 250 for each recipient. Its rule changes from "must not send content" to "must do nothing that can deliver".
-- `content` sends EmailSubmission/set and turns the answer into the reply codes the ledger already knows, as the SMTP transport does for its own refusals.
-- One new step, `evidence`, runs after an unknown outcome and may only turn it into accepted ([submission](submission.md#jmap-lifecycle)). SMTP has none.
+- `open` can prepare a draft but cannot deliver. It returns the prepared request and a 250 for each claimed recipient.
+- `content` sends EmailSubmission/set once after the writer acknowledges `sending`. The primary creation receipt determines delivery even if the implicit Email/set fails.
+- A lost receipt permits a bounded [evidence check](submission.md#step-4--loopback-jmap-submission) inside the held attempt. Only a positive match can turn uncertainty into acceptance. SMTP has no equivalent.
 
-A paused login must wait *before* claiming a submission. Otherwise each pause uses up one of its 8 attempts.
+For a shared login, [the account task](../../crates/daemon/src/mailbox.rs) honors the saved server pause before claiming a submission. It can attempt one message before each sync round. A pause from submission also stops sync. An independent SMTP login keeps its own task.
 
 ## Accounts
 
@@ -119,7 +119,7 @@ Each JSON response is capped at 1 MiB before decoding. A page that repeats the a
 
 1. Storage, schema v5 and v6: done.
 2. The trait in the daemon: done, still synthetic.
-3. The JMAP adapter against the loopback scripts is done ([T28](../logs/index.md)). Next is F step 4, JMAP submission.
+3. JMAP sync and submission against loopback scripts are done ([T28 and T29](../logs/index.md)).
 4. The IMAP adapter. It needs a decision on imap-next (D7).
 
 Live accounts remain backlog I.
@@ -133,4 +133,4 @@ Known limits of the sync task:
 - Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
 - Nothing queues a change yet, so changes are looked for once per poll (30 s) instead of at once.
 - The only change is setting or clearing one flag.
-- In a pause the whole account waits, but outgoing mail does not look at the pause yet. That comes with JMAP submission.
+- Serializing JMAP sends and sync honors login-wide pauses but a long scan can delay the next send.
