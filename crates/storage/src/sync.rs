@@ -52,6 +52,27 @@ pub enum OperationState {
     Blocked,
 }
 
+/// Why a change certainly did not and will not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The server's state had moved on.
+    Conflict,
+    Forbidden,
+    /// The message no longer exists.
+    Gone,
+    Invalid,
+    /// The server, or this version of Aether, cannot do it.
+    Unsupported,
+}
+
+const REFUSALS: [(Refusal, &str); 5] = [
+    (Refusal::Conflict, "conflict"),
+    (Refusal::Forbidden, "forbidden"),
+    (Refusal::Gone, "gone"),
+    (Refusal::Invalid, "invalid"),
+    (Refusal::Unsupported, "unsupported"),
+];
+
 pub struct Operation {
     pub id: [u8; 16],
     pub payload: Vec<u8>,
@@ -441,7 +462,7 @@ impl Store {
         Ok(())
     }
 
-    /// Persist uncertainty before handing work to the network. An unresolved
+    /// Persist uncertainty before handing work to the network. A pending, uncertain or blocked
     /// head blocks later actions in this scope, never an unrelated account.
     pub fn claim(&mut self, scope: Scope) -> Result<Option<Operation>> {
         let tx = self.db.transaction()?;
@@ -449,7 +470,7 @@ impl Store {
             .query_row(
                 "UPDATE intent SET state='uncertain',reads=0,wait=0
              WHERE state='pending' AND seq=(
-                SELECT seq FROM intent WHERE account=? AND scope=? AND state!='done'
+                SELECT seq FROM intent WHERE account=? AND scope=? AND state NOT IN ('done','refused')
                 ORDER BY seq LIMIT 1
              ) RETURNING id,payload",
                 [scope.account.to_be_bytes(), scope.id.to_be_bytes()],
@@ -471,7 +492,7 @@ impl Store {
             .db
             .query_row(
                 "SELECT id,payload,state,reads,wait FROM intent
-             WHERE account=? AND scope=? AND state!='done' ORDER BY seq LIMIT 1",
+             WHERE account=? AND scope=? AND state NOT IN ('done','refused') ORDER BY seq LIMIT 1",
                 [scope.account.to_be_bytes(), scope.id.to_be_bytes()],
                 |r| {
                     let state = match r.get::<_, String>(2)?.as_str() {
@@ -534,11 +555,57 @@ impl Store {
         Ok(())
     }
 
+    /// Record that a claimed intent certainly did not happen. It no longer holds up the queue,
+    /// and stays listed until it is resolved.
+    pub fn refuse(&mut self, scope: Scope, id: [u8; 16], refusal: Refusal) -> Result<()> {
+        let why = REFUSALS.iter().find(|(known, _)| *known == refusal);
+        let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
+        let updated = self.db.execute(
+            "UPDATE intent SET state='refused',refusal=? WHERE account=? AND scope=? AND id=?
+            AND state='uncertain'",
+            params![why.map(|(_, text)| text), account, folder, id],
+        )?;
+        if updated == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Refused intents the user has not resolved yet, oldest first.
+    pub fn refused(&self, scope: Scope) -> Result<Vec<(Operation, Refusal)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,payload,refusal FROM intent
+            WHERE account=? AND scope=? AND state='refused' ORDER BY seq",
+        )?;
+        let key = [scope.account.to_be_bytes(), scope.id.to_be_bytes()];
+        let refused = stmt.query_map(key, |r| {
+            let why: String = r.get(2)?;
+            let (refusal, _) = REFUSALS
+                .into_iter()
+                .find(|(_, text)| *text == why)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let (id, payload) = (r.get(0)?, r.get(1)?);
+            Ok((Operation { id, payload }, refusal))
+        })?;
+        Ok(refused.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many of an account's intents were refused, and how many are uncertain or blocked.
+    pub fn attention(&self, account: u64) -> Result<(u32, u32)> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FILTER (WHERE state='refused'),
+                count(*) FILTER (WHERE state IN ('uncertain','blocked'))
+            FROM intent WHERE account=?",
+            [account.to_be_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     /// Resolve only after confirming the remote effect or explicit user resolution.
     pub fn resolve(&mut self, scope: Scope, id: [u8; 16]) -> Result<()> {
         let updated = self.db.execute(
             "UPDATE intent SET state='done' WHERE account=? AND scope=? AND id=?
-             AND state IN ('uncertain','blocked','done')",
+             AND state IN ('uncertain','blocked','refused','done')",
             params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
         )?;
         if updated == 0 {

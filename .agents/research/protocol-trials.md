@@ -351,7 +351,7 @@ Next candidate: how a login leaves a pause that is unreadable or far too long. T
 
 ## D27 • One page contract over the real store
 
-2026-12-22 • [Model trial](../../experiments/protocols/tests/contract.rs) extending 804ae57, supporting the proposed [adapter contract](../design/provider-interface.md). High confidence that the page rules converge on these models. The servers are in-memory models, so this adds no wire evidence.
+2026-12-22 • Model trial (experiments/protocols/tests/contract.rs at 9647fee, since moved to the daemon's [mailbox tests](../../crates/daemon/src/mailbox/tests.rs)) extending 804ae57, supporting the proposed [adapter contract](../design/provider-interface.md). High confidence that the page rules converge on these models. The servers are in-memory models, so this adds no wire evidence.
 
 **Setup.** One driver commits pages from two adapters into the encrypted store. The JMAP model pages changes and queries. The IMAP model has UID windows, epochs and an undivided QRESYNC report. Pages hold 3 changes. Each of 40 seeds ran both models for 60 random steps: edits, edits between two requests of one page, lost history or a new UIDVALIDITY, reconnects, and pages that arrived but were never committed. That gave 165 resets, 510 lost pages and 209 split deltas. When the server went quiet, IDs, flags and contents all matched it.
 

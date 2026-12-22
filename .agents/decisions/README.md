@@ -17,3 +17,5 @@
 [ADR-0008](ADR-0008-account-passwords.md) keeps account passwords in the encrypted profile instead of the desktop keyring, and adds schema v4.
 
 [ADR-0009](ADR-0009-adapter-contract.md) approves the adapter contract, schema v5 and one login per account.
+
+[ADR-0010](ADR-0010-refused-changes.md) gives changes the server refused their own state, in schema v6.

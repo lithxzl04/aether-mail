@@ -93,7 +93,7 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     }
     let id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if id != 0x41455448 || version != 5 {
+    if id != 0x41455448 || version != 6 {
         return Err(Error::UnsupportedSchema);
     }
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;

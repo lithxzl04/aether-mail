@@ -1,7 +1,7 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
     Account, Change, Error, Marks, Operation, OperationState, Outgoing, Page, RecipientState,
-    Reply, Store,
+    Refusal, Reply, Store,
 };
 use std::{collections::BTreeSet, fs, time::Duration};
 use zeroize::Zeroizing;
@@ -249,6 +249,48 @@ fn only_a_write_that_never_left_returns_to_the_queue() {
 }
 
 #[test]
+fn a_refused_change_leaves_the_queue_and_stays_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let _key = Store::create(&dir, PASS).unwrap();
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let base = db.checkpoint(A).unwrap();
+    let saved = db.apply(&base, Page::Complete("one".into()), &[]).unwrap();
+    let all = [
+        Refusal::Conflict,
+        Refusal::Forbidden,
+        Refusal::Gone,
+        Refusal::Invalid,
+        Refusal::Unsupported,
+    ];
+    for (n, why) in (1..).zip(all) {
+        db.enqueue(&saved, &op(n)).unwrap();
+        // Only a claimed change has an outcome.
+        assert_eq!(db.refuse(A, op(n).id, why), Err(Error::Conflict));
+        // The one refused before does not hold this one up.
+        assert_eq!(db.claim(A).unwrap().unwrap().id, op(n).id);
+        db.refuse(A, op(n).id, why).unwrap();
+    }
+    drop(db);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    assert!(db.outstanding(A).unwrap().is_none());
+    assert_eq!(db.release(A, op(1).id), Err(Error::Conflict));
+    let listed: Vec<_> = db.refused(A).unwrap().iter().map(|r| r.1).collect();
+    assert_eq!(listed, all);
+    assert!(db.refused(B).unwrap().is_empty());
+    db.enqueue(&saved, &op(6)).unwrap();
+    db.enqueue(&saved, &op(7)).unwrap();
+    db.claim(A).unwrap().unwrap();
+    assert_eq!(db.attention(A.account), Ok((5, 1)));
+    assert_eq!(db.attention(B.account), Ok((0, 0)));
+    db.resolve(A, op(1).id).unwrap();
+    assert_eq!(db.attention(A.account), Ok((4, 1)));
+    // Queueing a dismissed change again does not revive it.
+    db.enqueue(&saved, &op(1)).unwrap();
+    assert_eq!(db.refused(A).unwrap().len(), 4);
+}
+
+#[test]
 fn a_folder_keeps_its_scope() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
@@ -342,9 +384,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
         Err(Error::UnsafeProfile)
     ));
 
-    // v1 to v4 profiles are refused, not migrated (ADR-0006 to ADR-0009). Future versions too.
+    // v1 to v5 profiles are refused, not migrated (ADR-0006 to ADR-0010). Future versions too.
     let file = path.join("profile.db");
-    for version in [1, 2, 3, 4, 6] {
+    for version in [1, 2, 3, 4, 5, 7] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();

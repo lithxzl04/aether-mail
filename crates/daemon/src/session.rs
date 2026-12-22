@@ -1,10 +1,12 @@
 //! One unlocked profile: a storage thread plus a network runtime thread.
 //! See ADR-0005 for lock ordering and cancellation.
-use crate::outbox::{self, Outbox, Queue, Transport};
-use aether_core::Scope;
-use aether_storage::{Account, Change, Error, Interrupter, Marks, Page, Store};
+use crate::{
+    mailbox::{self, Job, Mailbox},
+    outbox::{self, Outbox, Queue, Transport},
+};
+use aether_storage::{Account, Error, Interrupter, Store};
 use std::{
-    future::Future,
+    collections::BTreeMap,
     io,
     path::PathBuf,
     sync::{
@@ -21,7 +23,6 @@ use tokio::{
         oneshot,
     },
     task::JoinSet,
-    time::sleep,
 };
 use zeroize::Zeroizing;
 
@@ -32,97 +33,15 @@ const CLEAN_BATCH: usize = 25;
 /// Longest a lock waits for network tasks after the store has closed.
 pub const LOCK_DEADLINE: Duration = Duration::from_secs(2);
 
-/// Fetch futures are dropped at an await point when the session locks. They must
-/// never block the runtime thread, and a dropped request has an unknown outcome.
-pub trait Provider: Send + 'static {
-    fn fetch(&mut self) -> impl Future<Output = io::Result<&'static str>> + Send;
-}
-
-pub struct SyntheticProvider {
-    body: &'static str,
-    disconnects_left: u32,
-}
-
-impl Provider for SyntheticProvider {
-    async fn fetch(&mut self) -> io::Result<&'static str> {
-        if self.disconnects_left > 0 {
-            self.disconnects_left -= 1;
-            return Err(io::ErrorKind::ConnectionReset.into());
-        }
-        Ok(self.body)
-    }
-}
-
-pub fn synthetic() -> Vec<SyntheticProvider> {
-    vec![
-        SyntheticProvider {
-            body: "synthetic alpha",
-            disconnects_left: 0,
-        },
-        SyntheticProvider {
-            body: "synthetic beta",
-            disconnects_left: 2,
-        },
-    ]
-}
-
 pub enum Event {
-    Retry(usize, u32),
-    Snapshot(usize, &'static str),
+    /// What to show for an account in the status.
+    State(u64, String),
+    /// A sync step. Dropped unanswered on lock.
+    Store(Job),
     Status(std_mpsc::SyncSender<String>),
     Lock,
     /// A submission request is waiting in its own channel.
     Wake,
-}
-
-fn backoff(failures: u32, random: u64) -> Duration {
-    let ceiling = (1000_u64 << failures.saturating_sub(1).min(6)).min(60_000);
-    Duration::from_millis(ceiling / 2 + random % (ceiling / 2 + 1))
-}
-
-async fn account<P: Provider>(index: usize, mut provider: P, events: mpsc::Sender<Event>) {
-    let mut failures = 0u32;
-    loop {
-        let (event, delay) = match provider.fetch().await {
-            Ok(body) => {
-                failures = 0;
-                (Event::Snapshot(index, body), Duration::from_secs(30))
-            }
-            Err(_) => {
-                failures = failures.saturating_add(1);
-                (
-                    Event::Retry(index, failures),
-                    backoff(failures, getrandom::u64().unwrap_or(0)),
-                )
-            }
-        };
-        if events.send(event).await.is_err() {
-            return;
-        }
-        sleep(delay).await;
-    }
-}
-
-fn synchronize(store: &mut Store, index: usize, body: &str) -> aether_storage::Result<String> {
-    let scope = Scope {
-        account: index as u64 + 1,
-        id: 1,
-    };
-    let base = store.checkpoint(scope)?;
-    let checkpoint = match base.cursor() {
-        Some("synthetic-v1") => base,
-        None if store.continuation(scope)?.is_none() => store.apply(
-            &base,
-            Page::Complete("synthetic-v1".into()),
-            &[Change::Put {
-                id: "1",
-                body,
-                marks: &Marks::default(),
-            }],
-        )?,
-        _ => return Ok("unexpected-state".into()),
-    };
-    Ok(format!("synced@{}", checkpoint.revision()))
 }
 
 fn write_events(
@@ -130,9 +49,8 @@ fn write_events(
     mut rx: mpsc::Receiver<Event>,
     mut outbox: Queue,
     lock: &AtomicBool,
-    n: usize,
+    mut states: BTreeMap<u64, String>,
 ) {
-    let mut states = vec!["starting".to_owned(); n];
     // A crash or an earlier lock can leave dead rows, so clean once after unlock.
     let mut dirty = true;
     while !lock.load(Ordering::Acquire) {
@@ -145,7 +63,7 @@ fn write_events(
         let event = match rx.try_recv() {
             Ok(event) => event,
             Err(TryRecvError::Empty) if dirty && !lock.load(Ordering::Acquire) => {
-                // Any error, including an interrupt, pauses cleanup until the next snapshot.
+                // Any error, including an interrupt, pauses cleanup until the next sync step.
                 dirty = store.clean(CLEAN_BATCH).unwrap_or(false);
                 continue;
             }
@@ -160,17 +78,15 @@ fn write_events(
             break;
         }
         match event {
-            Event::Retry(i, count) => states[i] = format!("backoff-{count}"),
-            Event::Snapshot(i, body) => {
-                states[i] =
-                    synchronize(&mut store, i, body).unwrap_or_else(|_| "storage-error".into());
+            Event::State(account, state) => drop(states.insert(account, state)),
+            Event::Store(job) => {
+                job(&mut store);
                 dirty = true;
             }
             Event::Status(reply) => {
                 let accounts: Vec<_> = states
                     .iter()
-                    .enumerate()
-                    .map(|(i, state)| format!("{}={state}", i + 1))
+                    .map(|(account, state)| format!("{account}={state}"))
                     .collect();
                 let mut status = format!("unlocked {}", accounts.join(" "));
                 for (i, (account, problem)) in outbox.problems.iter().enumerate() {
@@ -227,10 +143,10 @@ pub struct Session {
 impl Session {
     /// Blocks for the passphrase KDF. Call outside any async runtime. `connect` gets the
     /// profile's accounts and returns a transport for each account that sends mail.
-    pub fn unlock<P: Provider, T: Transport>(
+    pub fn unlock<M: Mailbox, T: Transport>(
         path: PathBuf,
         pass: Zeroizing<String>,
-        providers: Vec<P>,
+        mailboxes: Vec<(u64, M)>,
         connect: impl FnOnce(Vec<(u64, Account)>) -> aether_storage::Result<Vec<(u64, T)>>,
     ) -> aether_storage::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -243,7 +159,8 @@ impl Session {
         let (ready, opened) = std_mpsc::sync_channel(0);
         let lock_requested = Arc::new(AtomicBool::new(false));
         let flag = lock_requested.clone();
-        let count = providers.len();
+        let starting = |(account, _): &(u64, M)| (*account, "starting".to_owned());
+        let states = mailboxes.iter().map(starting).collect();
         let writer = thread::Builder::new()
             .name("storage".into())
             .spawn(move || {
@@ -252,7 +169,7 @@ impl Session {
                 match result.and_then(|store| Ok((store.accounts()?, store))) {
                     Ok((accounts, store)) => {
                         if ready.send(Ok((store.interrupter(), accounts))).is_ok() {
-                            write_events(store, rx, queue, &flag, count);
+                            write_events(store, rx, queue, &flag, states);
                         }
                     }
                     Err(error) => {
@@ -287,8 +204,8 @@ impl Session {
             .spawn(move || {
                 runtime.block_on(async {
                     let mut tasks = JoinSet::new();
-                    for (index, provider) in providers.into_iter().enumerate() {
-                        tasks.spawn(account(index, provider, sender.clone()));
+                    for (account, mailbox) in mailboxes {
+                        tasks.spawn(mailbox::sync(account, mailbox, sender.clone()));
                     }
                     for (account, transport) in transports {
                         tasks.spawn(outbox::submit(account, transport, outbox.clone()));
@@ -352,8 +269,12 @@ impl Drop for Session {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{outbox::Request, smtp};
-    use aether_storage::{Outgoing, Reply};
+    use crate::{
+        mailbox::{Batch, Failure, Mutation, Position, Written, synthetic},
+        outbox::Request,
+        smtp,
+    };
+    use aether_storage::{Change, Marks, Outgoing, Page, Reply};
     use std::{io::Read, net::TcpListener, time::Instant};
     use tokio::{io::AsyncReadExt, net::TcpStream};
 
@@ -370,24 +291,34 @@ pub(crate) mod tests {
         (tmp, dir, pass())
     }
 
-    /// Blocks the runtime thread, like a provider that ignores cancellation.
-    pub(crate) struct Blocking(pub Duration);
-
-    impl Provider for Blocking {
-        async fn fetch(&mut self) -> io::Result<&'static str> {
-            thread::sleep(self.0);
-            Ok("late")
-        }
+    /// A server that is never past its first answer.
+    pub(crate) enum Stuck {
+        /// Blocks the runtime thread, like an adapter that ignores cancellation.
+        Blocking(Duration),
+        Hanging(std::net::SocketAddr),
     }
 
-    struct Hanging(std::net::SocketAddr);
-
-    impl Provider for Hanging {
-        async fn fetch(&mut self) -> io::Result<&'static str> {
-            let mut socket = TcpStream::connect(self.0).await?;
-            socket.read_u8().await?;
-            Ok("never")
+    impl Mailbox for Stuck {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            match self {
+                Self::Blocking(time) => thread::sleep(*time),
+                Self::Hanging(address) => {
+                    let mut socket = TcpStream::connect(*address).await.unwrap();
+                    let _ = socket.read_u8().await;
+                }
+            }
+            Err(Failure::Interrupted)
         }
+        async fn page(&mut self, _: &str, _: Position<'_>, _: usize) -> Result<Batch, Failure> {
+            unreachable!()
+        }
+        async fn write(&mut self, _: &str, _: &Mutation) -> Written {
+            unreachable!()
+        }
+        async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+            unreachable!()
+        }
+        fn disconnect(&mut self) {}
     }
 
     #[test]
@@ -408,12 +339,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lock_cancels_a_provider_that_never_answers() {
+    fn lock_cancels_a_server_that_never_answers() {
         let (_tmp, dir, pass) = profile();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let session =
-            Session::unlock(dir.clone(), pass, vec![Hanging(address)], smtp::connect).unwrap();
+        let mailboxes = vec![(1, Stuck::Hanging(address))];
+        let session = Session::unlock(dir.clone(), pass, mailboxes, smtp::connect).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(LOCK_DEADLINE)).unwrap();
         let start = Instant::now();
@@ -426,8 +357,8 @@ pub(crate) mod tests {
     #[test]
     fn lock_stops_cleanup_and_a_later_session_finishes_it() {
         let (_tmp, dir, pass) = profile();
-        let scope = Scope { account: 1, id: 1 };
         let mut store = Store::unlock(&dir, PASS).unwrap();
+        let scope = store.bind(1, "INBOX").unwrap();
         let items: Vec<_> = (0..1000)
             .map(|item| {
                 let words = (0..1200).map(|w| format!("w{:x} ", (w * 7919 + item * 31) % 50_000));
@@ -487,8 +418,8 @@ pub(crate) mod tests {
     #[test]
     fn blocked_network_thread_cannot_keep_the_store_open() {
         let (_tmp, dir, pass) = profile();
-        let providers = vec![Blocking(LOCK_DEADLINE + Duration::from_secs(2))];
-        let session = Session::unlock(dir.clone(), pass, providers, smtp::connect).unwrap();
+        let stuck = Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2));
+        let session = Session::unlock(dir.clone(), pass, vec![(1, stuck)], smtp::connect).unwrap();
         thread::sleep(Duration::from_millis(50));
         let Closed::Stuck(draining) = session.lock().unwrap() else {
             panic!("expected a stuck network thread");
@@ -518,7 +449,7 @@ pub(crate) mod tests {
         requests.send(Request::Claim(1, claim)).unwrap();
         let writer = thread::spawn(move || {
             let queue = Queue::new(submissions, Arc::default());
-            write_events(store, rx, queue, &AtomicBool::new(false), 0);
+            write_events(store, rx, queue, &AtomicBool::new(false), BTreeMap::new());
         });
         let attempt = claimed.blocking_recv().unwrap().unwrap();
         assert!(!statuses.recv().unwrap().contains("outbox"));
@@ -542,13 +473,5 @@ pub(crate) mod tests {
         assert!(statuses.recv().unwrap().ends_with("outbox=1:storage-error"));
         drop((events, requests));
         writer.join().unwrap();
-    }
-
-    #[test]
-    fn retries_grow_with_jitter_and_saturate() {
-        for (attempt, max) in [(1, 1000), (2, 2000), (3, 4000), (u32::MAX, 60000)] {
-            assert_eq!(backoff(attempt, 0).as_millis(), max / 2);
-            assert_eq!(backoff(attempt, max as u64 / 2).as_millis(), max);
-        }
     }
 }

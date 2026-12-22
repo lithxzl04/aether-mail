@@ -25,7 +25,7 @@ Still open: final page caps and lock deadline (they need measurement) and backlo
 
 ## Outgoing mail • 2026-12-22
 
-[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Step 2 is done ([T21](logs/index.md), [design](design/submission.md#step-2-implemented--t21--2026-12-22)): a daemon task per account, a priority channel, a 2 s lock grace and process-exit crash tests, all against a loopback SMTP script. Step 3 is done ([T23](logs/index.md), [design](design/submission.md#step-3-implemented--t23--2026-12-22)): SMTP over TLS with lettre, whose approval and choices are in ADR-0007. Step 4 (JMAP submission) waits for the backlog C adapter contract. Parallel agents follow the claim rule in [workflow](workflow.md). Work through T18 is pushed. T19 to T24 are committed locally. The user declined a push on 2026-12-22, so ask before pushing.
+[ADR-0007](decisions/ADR-0007-outgoing-mail.md) approved the [outbox design](design/submission.md). Step 1 is done ([T19](logs/index.md)): schema v3 holds frozen messages, a per-recipient ledger and the attempt phase, and recovery at open turns an interrupted `sending` into unknown. Step 2 is done ([T21](logs/index.md), [design](design/submission.md#step-2-implemented--t21--2026-12-22)): a daemon task per account, a priority channel, a 2 s lock grace and process-exit crash tests, all against a loopback SMTP script. Step 3 is done ([T23](logs/index.md), [design](design/submission.md#step-3-implemented--t23--2026-12-22)): SMTP over TLS with lettre, whose approval and choices are in ADR-0007. Step 4 (JMAP submission) waits for the backlog C adapter contract. Parallel agents follow the claim rule in [workflow](workflow.md). Ask before pushing.
 
 Page caps (125 changes or 1 MiB) are a written contract only. Never use real mailboxes or credentials. Keep all untracked sources.
 
@@ -70,8 +70,10 @@ Open:
 
 Build output lives on the user's external disk through the local .cargo/config.toml, and `path:` flake references are banned ([rule](../AGENTS.md), [T25](logs/index.md)). The three workspaces share one target folder, so parallel Cargo builds wait for each other and `cargo clean` in one clears all. A separate worktree does not inherit the config unless it is copied there. The user declined the resume-rule trial that D26 suggests next.
 
-## Adapter contract approved, schema v5 done • 2026-12-22
+## Adapter contract in the daemon • 2026-12-22
 
-The user approved the [adapter contract](design/provider-interface.md), schema v5 and one login per account ([ADR-0009](decisions/ADR-0009-adapter-contract.md)). Schema v5 is implemented ([T26](logs/index.md)) and v4 profiles are refused, so existing synthetic profiles must be created again.
+The user approved the [adapter contract](design/provider-interface.md), schema v5 and one login per account ([ADR-0009](decisions/ADR-0009-adapter-contract.md)), then a refused state with schema v6 ([ADR-0010](decisions/ADR-0010-refused-changes.md)). Storage ([T26](logs/index.md)) and the sync task with its trait ([T27](logs/index.md)) are done. Older synthetic profiles must be created again.
 
-Next is step 2 of the contract's [order of work](design/provider-interface.md#order-of-work): the trait in the daemon in place of `Provider`, tested with the D27 models. It has to settle what a `Refused` write becomes. New adapter dependencies need approval, and how an unreadable or very long server pause ends stays open.
+Next is step 3 of the [order of work](design/provider-interface.md#order-of-work): the JMAP adapter against the loopback scripts. It needs approval for jmap-client and httpdate in the daemon, which only the trials may use so far. The step's known limits are listed at the end of the contract. How an unreadable or very long server pause ends stays open.
+
+30847bc and earlier are pushed.

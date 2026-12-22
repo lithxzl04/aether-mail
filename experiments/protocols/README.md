@@ -35,4 +35,4 @@ D25 adds [`set::checks::throttle::`](tests/jmap/set/throttle.rs). One clock per 
 
 D26 extends the same tests with Retry-After dates, measured from the response's Date header with httpdate.
 
-Run `cargo test --locked --offline --test contract` for D27. It drives JMAP and IMAP models through one page contract into the real encrypted store, with random edits, lost pages and resets. It needs the Nix shell for SQLCipher.
+D27 moved to the daemon's [mailbox tests](../../crates/daemon/src/mailbox/tests.rs), where its models drive the real sync task. The trial's own version is `tests/contract.rs` at 30847bc.

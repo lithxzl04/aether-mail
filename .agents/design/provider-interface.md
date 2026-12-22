@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md). The storage half exists (schema v5, [T26](../logs/index.md)). The traits below are not in the daemon yet. It replaces the short proposal that stood here. Evidence: protocol trials [D9 to D27](../research/protocol-trials.md), [provider study](../research/providers.md) and the [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). It covers mail over JMAP and IMAP. Gmail and Graph are expected to fit but are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md). The storage half exists (schema v5, [T26](../logs/index.md)). The trait and the sync task are in the daemon ([T27](../logs/index.md)), with a synthetic adapter only. [ADR-0010](../decisions/ADR-0010-refused-changes.md) amended it. It replaces the short proposal that stood here. Evidence: protocol trials [D9 to D27](../research/protocol-trials.md), [provider study](../research/providers.md) and the [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). It covers mail over JMAP and IMAP. Gmail and Graph are expected to fit but are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -16,29 +16,22 @@ An adapter never touches the store and never retries on its own. The one excepti
 
 ## Reads
 
+The code is [mailbox.rs](../../crates/daemon/src/mailbox.rs). In short:
+
 ```rust
-enum Position<'a> { Start, Resume(&'a str), Since(&'a str) }
-
-enum Coverage {
-    Part(String),                          // more of a full scan follows
-    Full(String),                          // end of a full scan
-    Delta { cursor: String, more: bool },
-}
-
-struct Batch { coverage: Coverage, changes: Vec<Change> }
-
 trait Mailbox: Send + 'static {
-    async fn scopes(&mut self) -> Result<Vec<RemoteScope>, Failure>;
-    async fn page(&mut self, scope: &RemoteScope, from: Position<'_>, limit: usize)
+    async fn folders(&mut self) -> Result<Vec<String>, Failure>;
+    async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize)
         -> Result<Batch, Failure>;
-    async fn content(&mut self, scope: &RemoteScope, id: &str, limit: u64, sink: &mut Sink)
-        -> Result<(), Failure>;
-    async fn write(&mut self, scope: &RemoteScope, change: &Mutation) -> Written;
-    async fn observe(&mut self, scope: &RemoteScope, id: &str) -> Result<Observed, Failure>;
+    async fn write(&mut self, folder: &str, change: &Mutation) -> Written;
+    async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure>;
+    fn disconnect(&mut self);
 }
 ```
 
-A `Change` is a message with its text and marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, the page is refused, because rule 2 was broken.
+A folder is the string the adapter needs to find it again. `content` is left out until message bodies on demand have a design.
+
+An `Item` is a message with its text and marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, rule 2 was broken and the same page would fail forever, so the folder is scanned again.
 
 `Part`, `Full` and `Delta` map one to one to the store's `More`, `Complete` and `Delta`. Resetting is the daemon's job.
 
@@ -48,7 +41,7 @@ Rules, each with the reason it exists:
 2. **A cursor never promises more than was returned.** Replaying from it must report everything not yet returned. IMAP has no checkpoint inside a QRESYNC report, so a report longer than one page repeats the *old* cursor until its last page (D9, D27). An interrupted report starts over and converges.
 3. **A scan's cursor dates from its start.** The first delta after `Full` then reports what changed during the scan.
 4. **`more: false` means current as of the report,** not as of now. A split report can be older than its last page.
-5. **Reconnect after any error, `Expired`, dropped call or failed commit.** The old connection can hold the rest of a report for a position that no longer applies. The daemon enforces this by dropping the adapter's connection, so no adapter has to remember it.
+5. **Reconnect after any error, `Expired`, dropped call or failed commit.** The old connection can hold the rest of a report for a position that no longer applies. The daemon calls `disconnect`, and the adapter then forgets the connection and everything read ahead on it.
 6. **Page cap:** 125 changes or 1 MiB (ADR-0005). The daemon checks it and refuses the page.
 7. **JMAP: page a scan by anchor, not by position.** A deletion elsewhere shifts positions and hides a message that no later change will mention. If the anchor itself is gone, the scan is `Expired`.
 8. **JMAP: `notFound` for an ID from this page is a deletion.** This replaces D15's rule to reject the page. RFC 8620 §5.2 allows an ID to be created in one page and destroyed in a later one, so rejecting would replay the same page forever. It holds only after the reply's account has been checked.
@@ -77,11 +70,10 @@ enum Written {
 |---|---|
 |`Interrupted`|Reconnect and retry with backoff|
 |`Paused(Option<Duration>)`|Hold back the login's sync, writes, checks and submissions for that long, saved across restarts (D25, D26). `None` is a delay that cannot be read. How such a pause ends is undecided|
-|`Expired`|Reset the scope and scan again. Expired at `Start` is an error, so it cannot loop|
+|`Expired`|Reset the scope and scan again. Expired at `Start`, or twice in one round, is an error, so it cannot loop|
 |`LoginRefused`|Stop the account until the user acts, as SMTP does today|
-|`AccessLost`|Stop this scope, keep its messages and intents, and tell the user|
+|`AccessLost`|Skip this folder until the next poll, keep its messages and intents, and tell the user|
 |`Protocol`|Commit nothing, retry with backoff, and show it if it persists|
-|`Unsupported`|Keep the intent and show that the server cannot do it|
 
 Every failure is shown per account, without server text, because that can contain addresses.
 
@@ -109,14 +101,14 @@ Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 4. **`save_check`** keeps the spent reads and the wait on the intent itself. One change per call means one intent per check, so D24's list of IDs is not needed. Claiming starts the record at zero in the same write, as D23 requires. Reads cannot go down.
 5. **Marks** are columns of `message`, and the text is in `message_text`. A change of marks writes neither the text nor the search index. In a full scan, a message with changed marks still gets a new row with its text.
 
-Not provided yet: a write the server `Refused` stays uncertain until it is resolved, although its outcome is known. The daemon step has to decide what the user sees and whether that needs a state of its own.
+6. **`refuse`** ends a claimed intent whose outcome is a certain no, with the reason (schema v6). It no longer holds up the queue and is listed by `refused` until it is resolved.
 
 Attachments and message bodies on demand need their own design before `content` is built.
 
 ## Order of work
 
-1. Schema v5: done.
-2. The trait in the daemon in place of `Provider`, with the D27 models as its tests. Still synthetic.
+1. Storage, schema v5 and v6: done.
+2. The trait in the daemon: done, still synthetic.
 3. The JMAP adapter against the loopback scripts, then F step 4.
 4. The IMAP adapter. It needs a decision on imap-next (D7).
 
@@ -125,3 +117,10 @@ Live accounts remain backlog I.
 ## Still open
 
 Before live accounts: how a pause ends when its delay is unreadable or far too long.
+
+Known limits of the sync task:
+
+- Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
+- Nothing queues a change yet, so changes are looked for once per poll (30 s) instead of at once.
+- The only change is setting or clearing one flag.
+- In a pause the whole account waits, but outgoing mail does not look at the pause yet. That comes with JMAP submission.

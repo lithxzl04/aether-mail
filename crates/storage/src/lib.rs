@@ -16,7 +16,7 @@ pub use outbox::{
     Resolution, Submission,
 };
 pub use profile::RecoveryKey;
-pub use sync::{Change, Marks, Operation, OperationState, Page};
+pub use sync::{Change, Marks, Operation, OperationState, Page, Refusal};
 
 pub struct Store {
     db: Connection,

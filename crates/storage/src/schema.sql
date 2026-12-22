@@ -38,9 +38,10 @@ END;
 CREATE TABLE intent (
     seq INTEGER PRIMARY KEY, account BLOB NOT NULL, scope BLOB NOT NULL,
     id BLOB NOT NULL, payload BLOB NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','uncertain','blocked','done')),
+    state TEXT NOT NULL CHECK(state IN ('pending','uncertain','blocked','refused','done')),
     generation INTEGER NOT NULL,
     reads INTEGER NOT NULL DEFAULT 0, wait INTEGER NOT NULL DEFAULT 0,
+    refusal TEXT CHECK(refusal IS NOT NULL OR state!='refused'),
     UNIQUE(account,id)
 ) STRICT;
 CREATE INDEX intent_work ON intent(account,scope,state,seq);
@@ -80,5 +81,5 @@ INSERT INTO sqlite_sequence VALUES('account',2);
 -- What was left of a server's pause when it was saved, in milliseconds. NULL if the server's
 -- delay could not be read.
 CREATE TABLE pause (account BLOB PRIMARY KEY, wait INTEGER) STRICT;
-PRAGMA user_version=5;
+PRAGMA user_version=6;
 COMMIT;

@@ -346,8 +346,9 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mailbox::synthetic;
     use crate::session::{
-        Closed, Session, synthetic,
+        Closed, Session,
         tests::{PASS, pass, profile},
     };
     use aether_storage::{Outgoing, RecipientState, Store};

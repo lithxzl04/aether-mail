@@ -2,17 +2,19 @@
 //! only when an account has queued mail.
 #![forbid(unsafe_code)]
 mod accounts;
+mod mailbox;
 mod outbox;
 mod session;
 mod smtp;
 
 use aether_storage::{Error, Store};
+use mailbox::{Mailbox, synthetic};
 use rustix::{
     io::Errno,
     net::sockopt::socket_peercred,
     process::{DumpableBehavior, Resource, Rlimit, geteuid, set_dumpable_behavior, setrlimit},
 };
-use session::{Closed, Draining, Provider, Session, synthetic};
+use session::{Closed, Draining, Session};
 use std::{
     env,
     fs::{self, File},
@@ -193,12 +195,12 @@ impl Vault {
     }
 
     /// `epoch` is read when the request arrives. Any later lock request wins.
-    fn unlock<P: Provider>(
+    fn unlock<M: Mailbox>(
         &self,
         epoch: u64,
         path: PathBuf,
         pass: Zeroizing<String>,
-        providers: Vec<P>,
+        mailboxes: Vec<(u64, M)>,
     ) -> &'static str {
         let _transition = hold(&self.transition);
         match &*hold(&self.state) {
@@ -208,7 +210,7 @@ impl Vault {
             }
             _ => {}
         }
-        let session = match Session::unlock(path, pass, providers, smtp::connect) {
+        let session = match Session::unlock(path, pass, mailboxes, smtp::connect) {
             Ok(session) => session,
             Err(error) => return unlock_error(&error),
         };
@@ -427,7 +429,7 @@ mod tests {
     use super::*;
     use session::{
         LOCK_DEADLINE,
-        tests::{Blocking, profile},
+        tests::{Stuck, profile},
     };
 
     #[test]
@@ -463,8 +465,8 @@ mod tests {
     fn stuck_session_blocks_unlock_until_it_exits() {
         let (_tmp, dir, pass) = profile();
         let vault = Vault::new();
-        let providers = vec![Blocking(LOCK_DEADLINE + Duration::from_secs(2))];
-        let reply = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), providers);
+        let mailboxes = vec![(1, Stuck::Blocking(LOCK_DEADLINE + Duration::from_secs(2)))];
+        let reply = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), mailboxes);
         assert_eq!(reply, "unlocked");
         thread::sleep(Duration::from_millis(50));
         thread::scope(|scope| {

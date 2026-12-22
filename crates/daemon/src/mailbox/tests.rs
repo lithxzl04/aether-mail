@@ -1,0 +1,856 @@
+//! The driver against two in-memory servers with random faults (first run as trial D27), and
+//! against scripted answers to a write.
+use super::*;
+use aether_storage::Operation;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, JoinHandle},
+};
+
+const PASS: &str = "synthetic mailbox test";
+
+/// A storage thread that only runs sync steps.
+struct Bench {
+    _tmp: tempfile::TempDir,
+    events: Option<mpsc::Sender<Event>>,
+    states: Arc<Mutex<Vec<String>>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        Store::create(&dir, PASS).unwrap();
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let (events, mut rx) = mpsc::channel(8);
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let shown = states.clone();
+        let writer = thread::spawn(move || {
+            while let Some(event) = rx.blocking_recv() {
+                match event {
+                    Event::Store(job) => job(&mut store),
+                    Event::State(_, state) => shown.lock().unwrap().push(state),
+                    _ => unreachable!(),
+                }
+            }
+        });
+        Self {
+            _tmp: tmp,
+            events: Some(events),
+            states,
+            writer: Some(writer),
+        }
+    }
+
+    fn events(&self) -> mpsc::Sender<Event> {
+        self.events.clone().unwrap()
+    }
+
+    fn db(&self, account: u64) -> Db {
+        Db {
+            account,
+            events: self.events(),
+        }
+    }
+
+    fn states(&self) -> Vec<String> {
+        self.states.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.events = None;
+        let ended = self.writer.take().unwrap().join();
+        assert!(ended.is_ok() || thread::panicking());
+    }
+}
+
+fn run<T>(test: impl Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap().block_on(test)
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+struct Mail {
+    key: u32,
+    seen: bool,
+}
+
+/// One mailbox. `log` holds (state, id, created) for every change since `oldest`.
+struct Server {
+    mail: BTreeMap<u32, Mail>,
+    log: Vec<(u64, u32, bool)>,
+    state: u64,
+    oldest: u64,
+    epoch: u32,
+    next: u32,
+    keys: u32,
+    random: Random,
+    /// Others change the mailbox and pages get lost.
+    busy: bool,
+    /// Expired positions, lost pages, deltas that took more than one page.
+    seen: [u32; 3],
+}
+
+impl Server {
+    fn new(seed: u64) -> Self {
+        Self {
+            mail: BTreeMap::new(),
+            log: Vec::new(),
+            state: 0,
+            oldest: 0,
+            epoch: 1,
+            next: 1,
+            keys: 0,
+            random: Random(seed),
+            busy: true,
+            seen: [0; 3],
+        }
+    }
+
+    fn touch(&mut self, id: u32, created: bool) {
+        self.state += 1;
+        self.log.push((self.state, id, created));
+    }
+
+    /// Email/changes lists created IDs apart. In IMAP they are the UIDs from the old UIDNEXT on.
+    fn created_since(&self, state: u64, id: u32) -> bool {
+        self.log
+            .iter()
+            .any(|&(at, new, created)| at > state && new == id && created)
+    }
+
+    fn edit(&mut self) {
+        let ids: Vec<u32> = self.mail.keys().copied().collect();
+        let kind = self.random.below(5);
+        if ids.len() < 2 || kind < 2 && ids.len() < 20 {
+            // Sparse identifiers, as in a real mailbox.
+            let id = self.next + self.random.below(3) as u32;
+            self.next = id + 1;
+            self.keys += 1;
+            let (key, seen) = (self.keys, false);
+            self.mail.insert(id, Mail { key, seen });
+            return self.touch(id, true);
+        }
+        let id = ids[self.random.below(ids.len() as u64) as usize];
+        if kind < 4 {
+            let mail = self.mail.get_mut(&id).unwrap();
+            mail.seen = !mail.seen;
+        } else {
+            self.mail.remove(&id);
+        }
+        self.touch(id, false);
+    }
+
+    /// Someone else may change the mailbox between any two requests.
+    fn race(&mut self) {
+        if self.busy && self.random.below(2) == 0 {
+            self.edit();
+        }
+    }
+
+    /// History is lost. For IMAP every UID now names a different message.
+    fn forget(&mut self) {
+        let old: Vec<Mail> = std::mem::take(&mut self.mail).into_values().rev().collect();
+        self.epoch += 1;
+        self.next = 1;
+        self.state += 1;
+        self.oldest = self.state;
+        self.log.clear();
+        for mail in old {
+            self.mail.insert(self.next, mail);
+            self.next += 1;
+        }
+    }
+
+    /// The text is fetched only for a message the client does not have yet.
+    fn message(&self, id: u32, text: bool) -> Item {
+        let Some(Mail { key, seen }) = self.mail.get(&id) else {
+            return Item::Gone;
+        };
+        let mut marks = Marks::default();
+        if *seen {
+            marks.flags.insert("$seen".into());
+        }
+        if text {
+            Item::Put(format!("all k{key}"), marks)
+        } else {
+            Item::Mark(marks)
+        }
+    }
+}
+
+type Changes = Vec<(String, Item)>;
+
+/// Email/query and Email/get for scans, Email/changes and Email/get for deltas.
+fn jmap_scan(server: &mut Server, state: u64, anchor: Option<u32>) -> Result<Batch, Failure> {
+    if state < server.oldest || anchor.is_some_and(|id| !server.mail.contains_key(&id)) {
+        return Err(Failure::Expired);
+    }
+    let after = anchor.map_or(0, |id| id + 1);
+    let ids: Vec<_> = server
+        .mail
+        .range(after..)
+        .map(|(&id, _)| (id, true))
+        .take(PAGE)
+        .collect();
+    let coverage = match ids.last() {
+        Some((last, _)) if ids.len() == PAGE => Coverage::Part(format!("{state} {last}")),
+        _ => Coverage::Full(state.to_string()),
+    };
+    let changes = jmap_get(server, ids);
+    Ok(Batch { coverage, changes })
+}
+
+fn jmap_get(server: &mut Server, ids: Vec<(u32, bool)>) -> Changes {
+    server.race();
+    // notFound is a deletion. Its own entry may be on a later page or never come. JMAP IDs
+    // never change, so the epoch stands for the account's identity.
+    ids.into_iter()
+        .map(|(id, text)| (format!("{}-{id}", server.epoch), server.message(id, text)))
+        .collect()
+}
+
+fn jmap(server: &mut Server, from: Position<'_>) -> Result<Batch, Failure> {
+    let since: u64 = match from {
+        Position::Start => {
+            let state = server.state;
+            server.race();
+            return jmap_scan(server, state, None);
+        }
+        Position::Resume(token) => {
+            let n = numbers(token);
+            return jmap_scan(server, n[0], Some(n[1] as u32));
+        }
+        Position::Since(cursor) => cursor.parse().unwrap(),
+    };
+    if since < server.oldest {
+        return Err(Failure::Expired);
+    }
+    let (mut ids, mut state) = (Vec::new(), since);
+    for &(at, id, _) in server.log.iter().filter(|(at, ..)| *at > since) {
+        if !ids.iter().any(|&(known, _)| known == id) {
+            if ids.len() == PAGE {
+                break;
+            }
+            ids.push((id, server.created_since(since, id)));
+        }
+        state = at;
+    }
+    let (cursor, more) = (state.to_string(), state < server.state);
+    let changes = jmap_get(server, ids);
+    let coverage = Coverage::Delta { cursor, more };
+    Ok(Batch { coverage, changes })
+}
+
+fn numbers(token: &str) -> Vec<u64> {
+    token.split(' ').map(|n| n.parse().unwrap()).collect()
+}
+
+/// UID windows for scans, SELECT with QRESYNC for deltas. QRESYNC reports have no
+/// intermediate modseq, so a long one keeps the old cursor until its last page.
+fn imap(
+    server: &mut Server,
+    rest: &mut Option<(Changes, String)>,
+    from: Position<'_>,
+) -> Result<Batch, Failure> {
+    let scan = match from {
+        Position::Start => [server.epoch.into(), server.state, 1, server.next.into()],
+        Position::Resume(token) => numbers(token).try_into().unwrap(),
+        Position::Since(cursor) => {
+            let n = numbers(cursor);
+            if n[0] != u64::from(server.epoch) {
+                return Err(Failure::Expired);
+            }
+            let (mut report, done) = rest.take().unwrap_or_else(|| {
+                let changed = server.log.iter().filter(|(at, ..)| *at > n[1]);
+                let mut uids: Vec<u32> = changed.map(|&(_, uid, _)| uid).collect();
+                uids.sort_unstable();
+                uids.dedup();
+                let item = |uid| {
+                    let text = server.created_since(n[1], uid);
+                    (format!("{}/{uid}", n[0]), server.message(uid, text))
+                };
+                let report = uids.into_iter().map(item).collect();
+                (report, format!("{} {}", n[0], server.state))
+            });
+            // Only a new scan may move a folder to another epoch.
+            assert_eq!(numbers(&done)[0], n[0]);
+            let changes = report.drain(..PAGE.min(report.len())).collect();
+            let more = !report.is_empty();
+            let mut next = done;
+            if more {
+                *rest = Some((report, std::mem::replace(&mut next, cursor.to_owned())));
+            }
+            let coverage = Coverage::Delta { cursor: next, more };
+            return Ok(Batch { coverage, changes });
+        }
+    };
+    server.race();
+    let [epoch, modseq, first, end] = scan;
+    if epoch != u64::from(server.epoch) {
+        return Err(Failure::Expired);
+    }
+    let stop = end.min(first + PAGE as u64);
+    let changes = (first..stop)
+        .filter(|uid| server.mail.contains_key(&(*uid as u32)))
+        .map(|uid| (format!("{epoch}/{uid}"), server.message(uid as u32, true)))
+        .collect();
+    let coverage = if stop < end {
+        Coverage::Part(format!("{epoch} {modseq} {stop} {end}"))
+    } else {
+        Coverage::Full(format!("{epoch} {modseq}"))
+    };
+    Ok(Batch { coverage, changes })
+}
+
+struct Model {
+    jmap: bool,
+    server: Arc<Mutex<Server>>,
+    rest: Option<(Changes, String)>,
+}
+
+impl Mailbox for Model {
+    async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+        Ok(vec!["INBOX".into()])
+    }
+
+    async fn page(&mut self, _: &str, from: Position<'_>, _: usize) -> Result<Batch, Failure> {
+        let server = &mut *self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        // Also between two pages of one report.
+        if server.busy && server.random.below(25) == 0 {
+            server.forget();
+        }
+        let batch = if self.jmap {
+            jmap(server, from)
+        } else {
+            imap(server, &mut self.rest, from)
+        };
+        server.seen[0] += u32::from(matches!(batch, Err(Failure::Expired)));
+        if server.busy && server.random.below(6) == 0 {
+            // The page arrived, but never reached the store.
+            server.seen[1] += 1;
+            return Err(Failure::Interrupted);
+        }
+        if let Ok(batch) = &batch {
+            let split = matches!(batch.coverage, Coverage::Delta { more: true, .. });
+            server.seen[2] += u32::from(split);
+        }
+        batch
+    }
+
+    async fn write(&mut self, _: &str, _: &Mutation) -> Written {
+        unreachable!()
+    }
+
+    async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+        unreachable!()
+    }
+
+    fn disconnect(&mut self) {
+        self.rest = None;
+    }
+}
+
+#[test]
+fn both_protocol_shapes_converge_on_the_server_after_random_faults() {
+    let bench = Bench::new();
+    let mut seen = [0; 3];
+    for account in 1..=60_u64 {
+        let jmap = account % 2 == 0;
+        let case = format!("account {account} jmap {jmap}");
+        let server = Server::new(account.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let server = Arc::new(Mutex::new(server));
+        let mut dice = Random(account ^ 0x5555);
+        let mut mailbox = Model {
+            jmap,
+            server: server.clone(),
+            rest: None,
+        };
+        let db = bench.db(account);
+        run(async {
+            for _ in 0..40 {
+                match dice.below(20) {
+                    0 | 1 => server.lock().unwrap().forget(),
+                    2..=11 => {
+                        // Enough at once for reports of several pages.
+                        for _ in 0..=dice.below(8) {
+                            server.lock().unwrap().edit();
+                        }
+                    }
+                    _ => match round(&db, &mut mailbox).await {
+                        Ok(_) => {}
+                        // A folder may expire twice in a round while others keep changing it.
+                        Err(Stop::Server(Failure::Interrupted | Failure::Expired)) => {}
+                        Err(stop) => panic!("{case}: {stop:?}"),
+                    },
+                }
+            }
+            server.lock().unwrap().busy = false;
+            // A split report is as old as its first page, so poll once more after it.
+            for _ in 0..2 {
+                let quiet = timeout(Duration::from_secs(10), round(&db, &mut mailbox));
+                quiet.await.expect("no progress").unwrap();
+            }
+        });
+
+        let server = server.lock().unwrap();
+        for (sum, n) in seen.iter_mut().zip(server.seen) {
+            *sum += n;
+        }
+        let join = if jmap { '-' } else { '/' };
+        let mut expected: Vec<_> = server
+            .mail
+            .iter()
+            .map(|(id, mail)| (format!("{}{join}{id}", server.epoch), mail.key, mail.seen))
+            .collect();
+        expected.sort_unstable();
+        let ids: Vec<_> = expected.iter().map(|(id, ..)| id.clone()).collect();
+        run(db.ask(move |store| {
+            let scope = store.bind(account, "INBOX")?;
+            let mut all = store.search(scope, "all")?;
+            all.sort_unstable();
+            assert_eq!(all, ids, "{case}");
+            for (id, key, seen) in expected {
+                assert_eq!(
+                    store.search(scope, &format!("k{key}"))?,
+                    [id.as_str()],
+                    "{case}"
+                );
+                let marks = store.marks(scope, &id)?.unwrap();
+                assert_eq!(marks.flags.contains("$seen"), seen, "{case}");
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
+    // The faults this test exists for did happen.
+    println!("expired, lost, split: {seen:?}");
+    assert!(seen[0] > 20 && seen[1] > 100 && seen[2] > 50, "{seen:?}");
+}
+
+/// Answers from lists, and writes down every call that changes or checks a message.
+#[derive(Default)]
+struct Script {
+    pages: VecDeque<Result<Batch, Failure>>,
+    /// `None` never answers.
+    writes: VecDeque<Option<Written>>,
+    /// Whether the flag is set, or `None` for a message that is gone.
+    observed: VecDeque<Result<Option<bool>, Failure>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Mailbox for Script {
+    async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+        Ok(vec!["INBOX".into()])
+    }
+
+    async fn page(&mut self, _: &str, from: Position<'_>, _: usize) -> Result<Batch, Failure> {
+        if let Some(page) = self.pages.pop_front() {
+            self.calls.lock().unwrap().push("page".into());
+            return page;
+        }
+        let coverage = match from {
+            Position::Since(cursor) => Coverage::Delta {
+                cursor: cursor.into(),
+                more: false,
+            },
+            _ => Coverage::Full("s1".into()),
+        };
+        let changes = Vec::new();
+        Ok(Batch { coverage, changes })
+    }
+
+    async fn write(&mut self, _: &str, change: &Mutation) -> Written {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("write {}", change.id));
+        match self.writes.pop_front().unwrap() {
+            Some(written) => written,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn observe(&mut self, _: &str, id: &str) -> Result<Option<Marks>, Failure> {
+        self.calls.lock().unwrap().push(format!("read {id}"));
+        let set = self.observed.pop_front().unwrap()?;
+        Ok(set.map(|set| Marks {
+            flags: set.then(|| "$seen".to_owned()).into_iter().collect(),
+            ..Marks::default()
+        }))
+    }
+
+    fn disconnect(&mut self) {}
+}
+
+/// Queues one change per payload, with IDs from 1.
+async fn queue(db: &Db, payloads: &[&'static str]) -> Scope {
+    let (account, payloads) = (db.account, payloads.to_vec());
+    db.ask(move |store| {
+        let scope = store.bind(account, "INBOX")?;
+        let base = store.checkpoint(scope)?;
+        let base = store.apply(&base, Page::Complete("s1".into()), &[])?;
+        for (n, payload) in (1..).zip(payloads) {
+            let payload = payload.as_bytes().to_vec();
+            store.enqueue(
+                &base,
+                &Operation {
+                    id: [n; 16],
+                    payload,
+                },
+            )?;
+        }
+        Ok(scope)
+    })
+    .await
+    .unwrap()
+}
+
+#[test]
+fn what_is_known_about_a_write_decides_what_happens_to_it() {
+    use Failure::{Interrupted, Paused};
+    const SET: &str = "+$seen a";
+    const CLEAR: &str = "-$seen b";
+    let twice = Some(Duration::from_secs(9));
+    let uncertain = |reads| Some((1, Some(reads)));
+    // Queue, answers to writes and reads, then the calls of two rounds, the first round's
+    // result, the head of the queue with the reads spent on it, and what was refused.
+    type Case = (
+        &'static [&'static str],
+        Vec<Option<Written>>,
+        Vec<Result<Option<bool>, Failure>>,
+        &'static [&'static str],
+        Result<&'static str, Stop>,
+        Option<(u8, Option<u32>)>,
+        &'static [(u8, Refusal)],
+    );
+    let cases: Vec<Case> = vec![
+        (
+            &[SET, CLEAR],
+            vec![Some(Written::Done), Some(Written::Done)],
+            vec![],
+            &["write a", "write b"],
+            Ok("synced@1"),
+            None,
+            &[],
+        ),
+        // A refusal does not hold up the next change.
+        (
+            &[SET, CLEAR],
+            vec![
+                Some(Written::Refused(Refusal::Forbidden)),
+                Some(Written::Done),
+            ],
+            vec![],
+            &["write a", "write b"],
+            Ok("synced@1,refused-1"),
+            None,
+            &[(1, Refusal::Forbidden)],
+        ),
+        // Not sent, so sent again. The order stays.
+        (
+            &[SET, CLEAR],
+            vec![
+                Some(Written::NotSent(Interrupted)),
+                Some(Written::Done),
+                Some(Written::Done),
+            ],
+            vec![],
+            &["write a", "write a", "write b"],
+            Err(Stop::Server(Interrupted)),
+            None,
+            &[],
+        ),
+        // Unknown, then found done.
+        (
+            &[CLEAR, SET],
+            vec![Some(Written::Unknown), Some(Written::Done)],
+            vec![Ok(Some(false))],
+            &["write b", "read b", "write a"],
+            Ok("synced@1"),
+            None,
+            &[],
+        ),
+        // Unknown to the end. Neither it nor a later change is sent.
+        (
+            &[SET, CLEAR],
+            vec![Some(Written::Unknown)],
+            vec![Ok(Some(false)), Err(Interrupted), Ok(Some(false))],
+            &["write a", "read a", "read a", "read a"],
+            Ok("synced@1,review-1"),
+            uncertain(3),
+            &[],
+        ),
+        (
+            &[SET],
+            vec![Some(Written::Unknown)],
+            vec![Ok(None)],
+            &["write a", "read a"],
+            Ok("synced@1,refused-1"),
+            None,
+            &[(1, Refusal::Gone)],
+        ),
+        // A pause during a check ends the round. That read is spent.
+        (
+            &[SET],
+            vec![Some(Written::Unknown)],
+            vec![Err(Paused(twice)), Ok(Some(true))],
+            &["write a", "read a", "read a"],
+            Err(Stop::Server(Paused(twice))),
+            None,
+            &[],
+        ),
+        (
+            &["*$seen a", "+$seen", "+ a", SET],
+            vec![Some(Written::Done)],
+            vec![],
+            &["write a"],
+            Ok("synced@1,refused-3"),
+            None,
+            &[
+                (1, Refusal::Unsupported),
+                (2, Refusal::Unsupported),
+                (3, Refusal::Unsupported),
+            ],
+        ),
+    ];
+    let bench = Bench::new();
+    for (account, case) in (1..).zip(cases) {
+        let (payloads, writes, observed, calls, first, head, refused) = case;
+        let mut script = Script {
+            writes: writes.into(),
+            observed: observed.into(),
+            ..Script::default()
+        };
+        let db = bench.db(account);
+        run(async {
+            let scope = queue(&db, payloads).await;
+            let result = round(&db, &mut script).await;
+            assert_eq!(result, first.map(str::to_owned), "{account}");
+            round(&db, &mut script).await.unwrap();
+            assert_eq!(*script.calls.lock().unwrap(), calls, "{account}");
+            let left = db.ask(move |store| {
+                let head = store.outstanding(scope)?.map(|(op, state)| {
+                    let reads = match state {
+                        OperationState::Uncertain { reads, .. } => Some(reads),
+                        _ => None,
+                    };
+                    (op.id[0], reads)
+                });
+                let refused = store.refused(scope)?;
+                let refused: Vec<_> = refused.iter().map(|(op, why)| (op.id[0], *why)).collect();
+                Ok((head, refused))
+            });
+            assert_eq!(left.await.unwrap(), (head, refused.to_vec()), "{account}");
+        });
+    }
+}
+
+#[test]
+fn a_lock_during_a_write_leaves_only_checks() {
+    let bench = Bench::new();
+    let db = bench.db(1);
+    let mut script = Script {
+        writes: [None].into(),
+        observed: [Ok(Some(true))].into(),
+        ..Script::default()
+    };
+    run(async {
+        queue(&db, &["+$seen a"]).await;
+        let calls = script.calls.clone();
+        let locked = timeout(Duration::from_millis(500), round(&db, &mut script));
+        assert!(locked.await.is_err());
+        assert_eq!(*calls.lock().unwrap(), ["write a"]);
+        // The round was dropped after the request had left.
+        assert_eq!(round(&db, &mut script).await.unwrap(), "synced@1");
+        assert_eq!(*calls.lock().unwrap(), ["write a", "read a"]);
+    });
+}
+
+fn page(coverage: Coverage, changes: Changes) -> Result<Batch, Failure> {
+    Ok(Batch { coverage, changes })
+}
+
+#[test]
+fn unusable_pages_commit_nothing_and_never_loop() {
+    let delta = |cursor: &str, more| Coverage::Delta {
+        cursor: cursor.into(),
+        more,
+    };
+    let put = |n: usize, body: &str| (n.to_string(), Item::Put(body.into(), Marks::default()));
+    let mark = || vec![("9".to_owned(), Item::Mark(Marks::default()))];
+    let huge = "x".repeat(PAGE_BYTES);
+    let protocol = Err(Stop::Server(Failure::Protocol));
+    let expired = Err(Stop::Server(Failure::Expired));
+    let cases = [
+        // Over the cap, in changes or bytes.
+        (
+            vec![page(
+                delta("s2", false),
+                (0..=PAGE).map(|n| put(n, "x")).collect(),
+            )],
+            protocol,
+            1,
+        ),
+        (
+            vec![page(delta("s2", false), vec![put(1, &huge)])],
+            Err(Stop::Server(Failure::Protocol)),
+            1,
+        ),
+        // More of nothing.
+        (
+            vec![page(delta("s1", true), vec![])],
+            Err(Stop::Server(Failure::Protocol)),
+            1,
+        ),
+        // A scan where a delta belongs.
+        (
+            vec![page(Coverage::Full("s2".into()), vec![])],
+            Err(Stop::Server(Failure::Protocol)),
+            1,
+        ),
+        // Marks for an unknown message: scan again once, 1 + reset + scan.
+        (
+            vec![page(delta("s2", false), mark())],
+            Ok("synced@3".to_owned()),
+            3,
+        ),
+        // Every position expires. Only the first is answered with a new scan.
+        (
+            vec![
+                Err(Failure::Expired),
+                page(Coverage::Part("p1".into()), vec![put(1, "x")]),
+                Err(Failure::Expired),
+            ],
+            expired,
+            3,
+        ),
+    ];
+    let bench = Bench::new();
+    for (account, (pages, expected, revision)) in (1..).zip(cases) {
+        let mut script = Script {
+            pages: pages.into(),
+            ..Script::default()
+        };
+        let db = bench.db(account);
+        run(async {
+            let scope = queue(&db, &[]).await;
+            assert_eq!(round(&db, &mut script).await, expected, "{account}");
+            let at = db.ask(move |store| Ok(store.checkpoint(scope)?.revision()));
+            assert_eq!(at.await.unwrap(), revision, "{account}");
+            // The next round recovers.
+            round(&db, &mut script).await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_pause_holds_the_account_across_sessions() {
+    let bench = Bench::new();
+    let db = bench.db(1);
+    let saved = || db.ask(|store| store.pause(1));
+    let limit = |time| Duration::from_millis(time);
+    run(async {
+        // Longer than the first retry, which waits a second at most.
+        let script = || Script {
+            pages: [Err(Failure::Paused(Some(limit(1100))))].into(),
+            ..Script::default()
+        };
+        let paused = script();
+        let calls = paused.calls.clone();
+        assert!(
+            timeout(limit(400), sync(1, paused, bench.events()))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(saved().await, Ok(Some(Pause::For(limit(1100)))));
+        assert_eq!(bench.states(), ["paused"]);
+
+        // Each session waits it again in full. What was left of it, 700 ms, would be too short.
+        for (time, called) in [(900, false), (1600, true)] {
+            let next = script();
+            let calls = next.calls.clone();
+            let session = timeout(limit(time), sync(1, next, bench.events()));
+            assert!(session.await.is_err());
+            assert_eq!(!calls.lock().unwrap().is_empty(), called, "{time}");
+        }
+
+        // An unreadable delay has no end, also in later sessions.
+        let set = |pause| db.ask(move |store| store.set_pause(1, pause));
+        set(Some(Pause::Unreadable)).await.unwrap();
+        let held = script();
+        let calls = held.calls.clone();
+        assert!(
+            timeout(limit(200), sync(1, held, bench.events()))
+                .await
+                .is_err()
+        );
+        assert!(calls.lock().unwrap().is_empty());
+
+        // A refused login ends the task, so the credentials are not tried again.
+        set(None).await.unwrap();
+        let refused = Script {
+            pages: [Err(Failure::LoginRefused)].into(),
+            ..Script::default()
+        };
+        timeout(limit(2000), sync(1, refused, bench.events()))
+            .await
+            .unwrap();
+        assert_eq!(saved().await, Ok(None));
+        assert_eq!(bench.states().last().unwrap(), "login-refused");
+    });
+}
+
+#[test]
+fn a_lost_folder_does_not_stop_the_others() {
+    struct Lost(Script);
+    impl Mailbox for Lost {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            Ok(vec!["Lost".into(), "INBOX".into()])
+        }
+        async fn page(
+            &mut self,
+            folder: &str,
+            from: Position<'_>,
+            n: usize,
+        ) -> Result<Batch, Failure> {
+            match folder {
+                "Lost" => Err(Failure::AccessLost),
+                _ => self.0.page(folder, from, n).await,
+            }
+        }
+        async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
+            self.0.write(folder, change).await
+        }
+        async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure> {
+            self.0.observe(folder, id).await
+        }
+        fn disconnect(&mut self) {}
+    }
+    let bench = Bench::new();
+    let state = run(round(&bench.db(1), &mut Lost(Script::default())));
+    assert_eq!(state.unwrap(), "synced@1,no-access-1");
+}
+
+#[test]
+fn retries_grow_with_jitter_and_saturate() {
+    for (attempt, max) in [(1, 1000), (2, 2000), (3, 4000), (u32::MAX, 60000)] {
+        assert_eq!(backoff(attempt, 0).as_millis(), max / 2);
+        assert_eq!(backoff(attempt, max as u64 / 2).as_millis(), max);
+    }
+}
