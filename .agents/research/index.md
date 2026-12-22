@@ -34,3 +34,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D17 Shared accounts and small JMAP limits](protocol-trials.md#d17--shared-accounts-and-small-jmap-limits) covers split requests, account checks and nullable Mail capability loss.
 
 [D18 JMAP session rediscovery](protocol-trials.md#d18--jmap-session-rediscovery) covers read replay after a limit change and rejection after access loss.
+
+[D19 JMAP flag updates and partial results](protocol-trials.md#d19--jmap-flag-updates-and-partial-results) covers keyword removal, mixed receipts, stateMismatch and a lost reply.

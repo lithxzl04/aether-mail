@@ -22,3 +22,5 @@ See [evaluation and limitations](../../.agents/research/protocol-trials.md). The
 D17 runs in the same JMAP test target. It exercises a read-only shared account with one method per request. A passing characterization also confirms that jmap-client 0.4.5 loses typed Mail details for a null mailbox depth.
 
 D18 uses the same target. The server changes session state between Email/changes and Email/get. The reader discards that page, fetches the session again and gets one chance to replay with tighter limits. Other scripts cover account removal, lost Mail access, unusable settings, incomplete discovery and repeated changes.
+
+Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap set::` for [D19](tests/jmap/set.rs). These loopback trials model read/unread flag updates, partial receipts, stale state and a lost response. The pinned keyword-removal test passes when the builder emits false. The wire trial sends null explicitly.

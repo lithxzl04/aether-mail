@@ -1,4 +1,7 @@
 //! Synthetic HTTP trials for jmap-client 0.4.5. No provider or application store.
+#[path = "jmap/set.rs"]
+mod set;
+
 use aether_core::{Checkpoint, Scope};
 use jmap_client::{
     URI,
@@ -504,11 +507,26 @@ async fn single(
     session: &Session,
     mut request: jmap_client::core::request::Request<'_>,
 ) -> Result<TaggedMethodResponse, Failure> {
-    let core = session.core_capabilities().ok_or(Failure::Unavailable)?;
     request.using = vec![URI::Core, URI::Mail];
     let bytes = serde_json::to_vec(&request).map_err(|_| Failure::UnexpectedResponse)?;
-    if request.method_calls.len() != 1
-        || core.max_calls_in_request() == 0
+    if request.method_calls.len() != 1 {
+        return Err(Failure::Unavailable);
+    }
+    let (reply, changed) = exchange(http, session, bytes).await?;
+    if changed {
+        return Err(Failure::SessionChanged);
+    }
+    Ok(reply)
+}
+
+// A valid write receipt can still settle an intent when session metadata changes.
+async fn exchange(
+    http: &reqwest::Client,
+    session: &Session,
+    bytes: Vec<u8>,
+) -> Result<(TaggedMethodResponse, bool), Failure> {
+    let core = session.core_capabilities().ok_or(Failure::Unavailable)?;
+    if core.max_calls_in_request() == 0
         || core.max_concurrent_requests() == 0
         || bytes.len() > core.max_size_request()
     {
@@ -532,10 +550,7 @@ async fn single(
     if reply.call_id() != "s0" {
         return Err(Failure::UnexpectedResponse);
     }
-    if changed {
-        return Err(Failure::SessionChanged);
-    }
-    Ok(reply)
+    Ok((reply, changed))
 }
 
 async fn split_page(client: &Client, session: &Session, current: &View) -> Result<View, Failure> {
