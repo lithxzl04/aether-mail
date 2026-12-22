@@ -5,7 +5,7 @@ use jmap_client::{
     client::Client,
     core::{
         error::MethodErrorType,
-        response::{MethodResponse, TaggedMethodResponse},
+        response::{EmailChangesResponse, MethodResponse, TaggedMethodResponse},
     },
     email::Property,
 };
@@ -79,19 +79,27 @@ async fn serve_wire(
 }
 
 async fn session() -> (Client, TcpListener) {
+    session_with(|_| {}).await
+}
+
+async fn session_with(configure: impl FnOnce(&mut Value)) -> (Client, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let session = json!({
+    let mut session = json!({
         "capabilities": {(CORE): {"maxSizeUpload":4096,"maxConcurrentUpload":1,
             "maxSizeRequest":8192,"maxConcurrentRequests":1,"maxCallsInRequest":3,
             "maxObjectsInGet":125,"maxObjectsInSet":125,"collationAlgorithms":[]}, (MAIL):{}},
         "accounts":{"a":{"name":"synthetic","isPersonal":true,"isReadOnly":false,
-            "accountCapabilities":{(MAIL):{}}}},
+            "accountCapabilities":{(MAIL):{
+                "maxMailboxesPerEmail":null, "maxMailboxDepth":10, "maxSizeMailboxName":255,
+                "maxSizeAttachmentsPerEmail":4096, "emailQuerySortOptions":[],
+                "mayCreateTopLevelMailbox":false}}}},
         "primaryAccounts":{(MAIL):"a"}, "username":"synthetic", "state":"session",
         "apiUrl":format!("{url}/api"), "downloadUrl":format!("{url}/blob/{{accountId}}/{{blobId}}"),
         "uploadUrl":format!("{url}/upload/{{accountId}}"), "eventSourceUrl":format!("{url}/events")
-    })
-    .to_string();
+    });
+    configure(&mut session);
+    let session = session.to_string();
     let connect = Client::new()
         .credentials("synthetic")
         .timeout(Duration::from_secs(3))
@@ -150,6 +158,39 @@ struct View {
     inbox: BTreeSet<String>,
 }
 
+fn merge_get(
+    inbox: &mut BTreeSet<String>,
+    account: &str,
+    reply: TaggedMethodResponse,
+    ids: &[String],
+    destroyed: &[String],
+) -> Option<()> {
+    let get = reply.unwrap_get_email().ok()?;
+    if get.account_id() != Some(account) || get.list().len() + get.not_found().len() != ids.len() {
+        return None;
+    }
+    let mut missing: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    for id in get.not_found() {
+        // RFC 8620 §5.2 permits an ID in both updated and destroyed.
+        if !missing.remove(id.as_str()) || !destroyed.contains(id) {
+            return None;
+        }
+    }
+    for email in get.list() {
+        let id = email.id()?;
+        let mailboxes = email.mailbox_ids();
+        if !missing.remove(id) || mailboxes.is_empty() || destroyed.iter().any(|dead| dead == id) {
+            return None;
+        }
+        if mailboxes.contains(&"inbox") {
+            inbox.insert(id.to_owned());
+        } else {
+            inbox.remove(id);
+        }
+    }
+    Some(())
+}
+
 fn apply(
     current: &View,
     snapshot: &Checkpoint,
@@ -177,33 +218,17 @@ fn apply(
     }
     let mut inbox = current.inbox.clone();
     for (reply, ids) in [(created, page.created()), (updated, page.updated())] {
-        let get = reply.unwrap_get_email().ok()?;
-        if get.account_id() != Some("a") || get.list().len() + get.not_found().len() != ids.len() {
-            return None;
-        }
-        let mut missing: BTreeSet<_> = ids.iter().map(String::as_str).collect();
-        for id in get.not_found() {
-            // RFC 8620 §5.2 permits an ID in both updated and destroyed.
-            if !missing.remove(id.as_str()) || !page.destroyed().contains(id) {
-                return None;
-            }
-        }
-        for email in get.list() {
-            let id = email.id()?;
-            let mailboxes = email.mailbox_ids();
-            if !missing.remove(id)
-                || mailboxes.is_empty()
-                || page.destroyed().iter().any(|dead| dead == id)
-            {
-                return None;
-            }
-            if mailboxes.contains(&"inbox") {
-                inbox.insert(id.to_owned());
-            } else {
-                inbox.remove(id);
-            }
-        }
+        merge_get(&mut inbox, "a", reply, ids, page.destroyed())?;
     }
+    finish_page(current, snapshot, &page, inbox)
+}
+
+fn finish_page(
+    current: &View,
+    snapshot: &Checkpoint,
+    page: &EmailChangesResponse,
+    mut inbox: BTreeSet<String>,
+) -> Option<View> {
     for id in page.destroyed() {
         inbox.remove(id);
     }
@@ -463,5 +488,222 @@ async fn json_requires_complete_bounded_body_before_decoding() {
         };
         let (_, outcome) = tokio::join!(serve_wire(&listener, "POST /api", &wire, false), read);
         assert_eq!(outcome, expected);
+    }
+}
+
+// D17 fallback for servers that cannot fit D15's three calls in a request.
+async fn single(
+    http: &reqwest::Client,
+    client: &Client,
+    mut request: jmap_client::core::request::Request<'_>,
+) -> Option<TaggedMethodResponse> {
+    let session = client.session();
+    let core = session.core_capabilities()?;
+    request.using = vec![URI::Core, URI::Mail];
+    let bytes = serde_json::to_vec(&request).ok()?;
+    if request.method_calls.len() != 1
+        || core.max_calls_in_request() == 0
+        || core.max_concurrent_requests() == 0
+        || bytes.len() > core.max_size_request()
+    {
+        return None;
+    }
+    let response = http
+        .post(session.api_url())
+        .header("Content-Type", "application/json")
+        .body(bytes)
+        .send()
+        .await
+        .ok()?;
+    let (body, _) = bounded(response, 1024 * 1024, Vec::new()).await.ok()?;
+    let decoded: jmap_client::core::response::Response<TaggedMethodResponse> =
+        serde_json::from_slice(&body).ok()?;
+    if decoded.session_state() != session.state() {
+        return None;
+    }
+    let [reply]: [_; 1] = decoded.unwrap_method_responses().try_into().ok()?;
+    (reply.call_id() == "s0").then_some(reply)
+}
+
+async fn split_page(client: &Client, current: &View) -> Option<View> {
+    // Saved local bindings in this fixture. Missing accounts never fall back to a primary.
+    let account = match current.checkpoint.scope().account {
+        1 => "a",
+        2 => "shared",
+        _ => return None,
+    };
+    let session = client.session();
+    if !session.has_capability(MAIL) || session.account(account)?.capability(MAIL).is_none() {
+        return None;
+    }
+    let limit = session.core_capabilities()?.max_objects_in_get().min(125);
+    if limit == 0 {
+        return None;
+    }
+    let http = transport();
+    let mut request = client.build().account_id(account);
+    let before = current.checkpoint.cursor()?;
+    request.changes_email(before).max_changes(limit);
+    let page = single(&http, client, request)
+        .await?
+        .unwrap_changes_email()
+        .ok()?;
+    if page.account_id() != account || page.old_state() != before || page.total_changes() > limit {
+        return None;
+    }
+    let mut inbox = current.inbox.clone();
+    let mut ids = page.created().to_vec();
+    ids.extend_from_slice(page.updated());
+    ids.sort_unstable();
+    ids.dedup();
+    if !ids.is_empty() {
+        let mut get = client.build().account_id(account);
+        get.get_email()
+            .ids(&ids)
+            .properties([Property::Id, Property::MailboxIds]);
+        let reply = single(&http, client, get).await?;
+        merge_get(&mut inbox, account, reply, &ids, page.destroyed())?;
+    }
+    finish_page(current, &current.checkpoint, &page, inbox)
+}
+
+fn shared_view() -> View {
+    View {
+        checkpoint: Checkpoint::restore(Scope { account: 2, id: 7 }, 1, Some("before".into())),
+        inbox: BTreeSet::from(["B".into()]),
+    }
+}
+
+fn small_server(session: &mut Value) {
+    session["accounts"]["shared"] = session["accounts"]["a"].clone();
+    session["accounts"]["shared"]["isPersonal"] = json!(false);
+    session["accounts"]["shared"]["isReadOnly"] = json!(true);
+    session["accounts"]["shared"]["accountCapabilities"][MAIL]["maxMailboxDepth"] = Value::Null;
+    session["capabilities"][CORE]["maxCallsInRequest"] = json!(1);
+    session["capabilities"][CORE]["maxObjectsInGet"] = json!(2);
+    session["capabilities"][CORE]["maxSizeRequest"] = json!(256);
+}
+
+#[tokio::test]
+async fn shared_mail_uses_its_own_account_on_both_requests() {
+    use jmap_client::core::session::Capabilities;
+    let (client, listener) = session_with(small_server).await;
+    assert_eq!(client.default_account_id(), "a");
+    // A valid null maxMailboxDepth loses typed mail details in 0.4.5.
+    let session = client.session();
+    assert!(matches!(
+        session.account("a").unwrap().capability(MAIL),
+        Some(Capabilities::Mail(_))
+    ));
+    assert!(matches!(
+        session.account("shared").unwrap().capability(MAIL),
+        Some(Capabilities::Empty(_))
+    ));
+    let current = shared_view();
+    for source in ["a", "shared"] {
+        let server = async {
+            for (method, result) in [
+                (
+                    "Email/changes",
+                    json!({"accountId":"shared","oldState":"before","newState":"page",
+                    "hasMoreChanges":true,"created":["A"],"updated":["B"],"destroyed":[]}),
+                ),
+                (
+                    "Email/get",
+                    json!({"accountId":source,"state":"later","notFound":[],"list":[
+                    {"id":"A","mailboxIds":{"inbox":true}},{"id":"B","mailboxIds":{"archive":true}}]}),
+                ),
+            ] {
+                let reply =
+                    json!({"sessionState":"session","methodResponses":[[method,result,"s0"]]})
+                        .to_string();
+                let wire = serve(&listener, "POST /api", &reply, false).await;
+                assert_eq!(wire["using"], json!([CORE, MAIL]));
+                assert!(serde_json::to_vec(&wire).unwrap().len() <= 256);
+                assert_eq!(wire["methodCalls"].as_array().unwrap().len(), 1);
+                let call = &wire["methodCalls"][0];
+                assert_eq!(call[0], method);
+                assert_eq!(call[1]["accountId"], "shared");
+                if method == "Email/changes" {
+                    assert_eq!(call[1]["maxChanges"], 2);
+                    assert_eq!(call[1]["sinceState"], "before");
+                } else {
+                    assert_eq!(call[1]["ids"], json!(["A", "B"]));
+                }
+            }
+        };
+        let (_, result) = tokio::join!(server, split_page(&client, &current));
+        if source == "a" {
+            assert!(result.is_none());
+        } else {
+            let next = result.unwrap();
+            assert_eq!(next.inbox, BTreeSet::from(["A".into()]));
+            assert_eq!(next.checkpoint.cursor(), Some("page"));
+            assert_eq!(next.checkpoint.scope(), current.checkpoint.scope());
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_mail_or_impossible_limits_send_no_request() {
+    let current = shared_view();
+    for key in [
+        "account",
+        "mail",
+        "accountMail",
+        "core",
+        "maxObjectsInGet",
+        "maxCallsInRequest",
+        "maxSizeRequest",
+        "maxConcurrentRequests",
+    ] {
+        let (client, listener) = session_with(|s| {
+            small_server(s);
+            match key {
+                "account" => {
+                    s["accounts"].as_object_mut().unwrap().remove("shared");
+                }
+                "mail" => {
+                    s["capabilities"].as_object_mut().unwrap().remove(MAIL);
+                }
+                "accountMail" => s["accounts"]["shared"]["accountCapabilities"] = json!({}),
+                "core" => {
+                    s["capabilities"].as_object_mut().unwrap().remove(CORE);
+                }
+                "maxSizeRequest" => s["capabilities"][CORE][key] = json!(1),
+                _ => s["capabilities"][CORE][key] = json!(0),
+            }
+        })
+        .await;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected request for {key}"),
+            result = split_page(&client, &current) => assert!(result.is_none(),"{key}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_changes_never_trigger_a_followup_get() {
+    let (client, listener) = session_with(small_server).await;
+    let current = shared_view();
+    for (path, bad) in [
+        ("/sessionState", json!("changed")),
+        ("/methodResponses/0/1/accountId", json!("a")),
+        ("/methodResponses/0/1/created", json!(["A", "B", "C"])),
+    ] {
+        let mut reply = json!({"sessionState":"session","methodResponses":[["Email/changes",{
+            "accountId":"shared","oldState":"before","newState":"page","hasMoreChanges":false,
+            "created":["A"],"updated":[],"destroyed":[]},"s0"]]});
+        *reply.pointer_mut(path).unwrap() = bad;
+        let server = async {
+            serve(&listener, "POST /api", &reply.to_string(), false).await;
+            listener.accept().await.unwrap();
+        };
+        tokio::select! {
+            biased;
+            _ = server => panic!("unexpected followup for {path}"),
+            result = split_page(&client, &current) => assert!(result.is_none(),"{path}"),
+        }
     }
 }

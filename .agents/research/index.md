@@ -30,3 +30,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D15 JMAP batches and download limits](protocol-trials.md#d15--jmap-batches-and-download-limits) covers method errors, expired state, replay and unbounded buffering.
 
 [D16 Bounded JMAP response bodies](protocol-trials.md#d16--bounded-jmap-response-bodies) tests early rejection, interruption and staging failure.
+
+[D17 Shared accounts and small JMAP limits](protocol-trials.md#d17--shared-accounts-and-small-jmap-limits) covers split requests, account checks and nullable Mail capability loss.

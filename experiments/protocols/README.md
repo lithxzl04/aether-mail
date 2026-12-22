@@ -18,3 +18,5 @@ Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap` for the [JMAP
 Run `cargo test --locked --offline --test smtp` for the synthetic SMTP scripts. They bind IPv4 loopback on ephemeral ports. One child exits after a final 250 reply and leaves a synced three-recipient status record in a temporary directory for the parent to check and remove.
 
 See [evaluation and limitations](../../.agents/research/protocol-trials.md). The main application build excludes this workspace.
+
+D17 runs in the same JMAP test target. It exercises a read-only shared account with one method per request. A passing characterization also confirms that jmap-client 0.4.5 loses typed Mail details for a null mailbox depth.
