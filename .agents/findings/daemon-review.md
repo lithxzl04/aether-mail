@@ -34,7 +34,7 @@ W7 • updated 2026-12-22. Checked locally: in the linked SQLCipher 4.21.0 commu
 Inferred, not verified: with the pragma off, SQLite's general allocations are not wiped when freed. Those include decrypted page-cache pages, which means plaintext mail can stay in freed heap until it is reused. T12 confirmed that `sqlcipher_mem_free` wipes only when the pragma is on, that `sqlcipher_codec_ctx_free` reaches `sqlcipher_cipher_ctx_free` for both contexts, and that rusqlite 0.44.0 `key()` passes a pointer without copying. No memory dump was inspected.
 
 Options, decided in [ADR-0006](../decisions/ADR-0006-lock-follow-ups.md):
-- turn on `cipher_memory_security`: approved for measurement only, not yet run
+- turn on `cipher_memory_security`: approved for measurement only. **Measured in [T18](../logs/index.md):** with it on, page commits took 2.1–2.4× as long, cleanup 1.4–1.9× and its median batch 2.1–2.6×. Publish and warm search did not change. Once on, SQLCipher 4.21 keeps it on for the whole process: setting OFF afterwards still reads back 1. It stays off until the user decides.
 - disable core dumps: **fixed in [T15](../logs/index.md)**. `PR_SET_DUMPABLE` and `RLIMIT_CORE` are 0 from the start of `main`. On this host an aborted daemon left no core file and no coredump journal entry, while an aborted `sleep` left both.
 
 Swap still needs encrypted swap at the host level. Same-UID attackers are out of scope.

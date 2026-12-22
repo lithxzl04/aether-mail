@@ -300,12 +300,23 @@ fn timed(step: impl FnOnce()) -> Duration {
 /// REPLACE_N messages (default 2000), REPLACE_TEXT=uniform|skewed. REPLACE_CLEANUP=1 runs only
 /// full turnover with batched cleanup. During cleanup, REPLACE_AUTOCHECKPOINT sets
 /// wal_autocheckpoint and REPLACE_AUTOMERGE sets FTS5 automerge (0 turns either off).
+/// REPLACE_MEMSEC=1 turns on cipher_memory_security for the whole process.
 #[test]
 #[ignore = "measurement, run with --release --ignored --nocapture"]
 fn measure() {
     let count: usize = std::env::var("REPLACE_N").map_or(2000, |n| n.parse().unwrap());
     let uniform = std::env::var("REPLACE_TEXT").is_ok_and(|t| t == "uniform");
-    println!("{count} messages, uniform={uniform}. Times in ms.");
+    let probe = Connection::open_in_memory().unwrap();
+    if std::env::var("REPLACE_MEMSEC").is_ok_and(|v| v == "1") {
+        // Process-wide. SQLCipher 4.21 keeps it on once set, so off runs need their own process.
+        probe
+            .execute_batch("PRAGMA cipher_memory_security=ON")
+            .unwrap();
+    }
+    let memsec: String = probe
+        .query_row("PRAGMA cipher_memory_security", [], |r| r.get(0))
+        .unwrap();
+    println!("{count} messages, uniform={uniform}, cipher_memory_security={memsec}. Times in ms.");
     println!(
         "case|index|unchanged|delete|scan total|scan max|publish|clean total|clean p50|clean p95|clean max|max at batch|batches over 500|checkpoint|search before clean|search after|file MiB"
     );

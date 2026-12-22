@@ -3,6 +3,7 @@
 
 
 
+
 [ADR-0005](decisions/ADR-0005-lock-and-cancellation.md) is complete: Tokio network tasks, `lock.sock`, a lock that cancels an unlock in progress, and a lock that interrupts a running storage transaction ([T13](logs/index.md)).
 
 ## W9 implemented • 2026-12-22
@@ -13,7 +14,7 @@ Schema v2 publishes a rescan by moving the scope's visible generation, and the d
 
 Decided in ADR-0006:
 - core dumps are off ([T15](logs/index.md))
-- `cipher_memory_security` is approved for measurement only, not run yet
+- `cipher_memory_security` was measured in [T18](logs/index.md): writes take about twice as long, and search is unchanged. It is still off, and turning it on needs the user's decision
 - a submission in flight on lock gets a short grace period only inside the commit window, a contract for backlog F
 - D-Bus triggers are deferred until before backlog I
 - verified commits are pre-authorized, with the repo-local noreply identity
