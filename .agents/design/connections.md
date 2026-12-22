@@ -103,7 +103,7 @@ Built in step 1. It removed `Pause::Unreadable` and the state that nothing could
 
 **A flaw fixed with it.** A saved pause used to start again in full at every unlock, because D22 trusts no clock across a restart. Someone who locks Aether every evening would never have reached the end of a 24-hour pause. So the end is saved as wall-clock time together with the length, and the shorter wait counts. A clock set back cannot make the wait longer than the server asked, and a clock set forward costs one early request. The outbox already uses the wall clock for its retries.
 
-Within one session the wait still uses the monotonic clock, which stands still during suspend. The pause is then longer by that time, until a lock at suspend (backlog I) ends the session.
+Within one session the wait still uses the monotonic clock, which stands still during suspend. The pause is then longer by that time, until the session ends. Since T42 every suspend [ends it](session-lock.md).
 
 ## Accounts, schema v7
 
@@ -159,7 +159,7 @@ Each step ends with the usual checks, and only uses loopback servers and synthet
 4. **JMAP:** done ([T34](../logs/index.md)). TLS, discovery and login, tested with redirects and API addresses inside and outside the allowed hosts, relative ones, a redirect loop, plain HTTP, and 401 in the middle of a session. Tried by hand against a [real server](../research/protocol-trials.md#d33--the-jmap-adapter-against-stalwart) on loopback, which found a bug in sending.
 5. **Session:** done ([T35](../logs/index.md)). Each account's adapters are made from its stored servers, `aetherd account add` takes IMAP and JMAP servers, and the daemon [syncs them on request](#accounts-in-a-session). Tried by hand with the real program against [two real servers](../research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart) on loopback.
 
-Real accounts still wait for a real profile in backlog I.
+The [real profile](profile-recovery.md) (T41) and [locking with the desktop session](session-lock.md) (T42) followed.
 
 ## Changes without QRESYNC
 
@@ -167,4 +167,4 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-- Locking when the desktop session locks (backlog I, [proposed](session-lock.md)).
+Nothing is left to build. [Locking with the desktop session](session-lock.md) has to be tried once by hand, with a real screen lock and a real suspend. Then the user decides about the first test account at a hosted provider.

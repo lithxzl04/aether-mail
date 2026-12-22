@@ -47,7 +47,7 @@ nix build
 )
 ```
 
-Account 1 should reach `synced@1` while account 2 backs off twice. Both should then reach `synced@1`. Each control command exits independently. The daemon remains unlocked until explicit lock, stop or process exit. The temporary profile stays under the generated directory until system cleanup. No service is installed. See [control protocol](.agents/design/ipc.md).
+Account 1 should reach `synced@1` while account 2 backs off twice. Both should then reach `synced@1`. Each control command exits independently. The daemon remains unlocked until explicit lock, stop or process exit, or until a screen is locked or the computer sleeps. It hears about both from logind on the system bus and does not unlock without it. The temporary profile stays under the generated directory until system cleanup. No service is installed. See [control protocol](.agents/design/ipc.md).
 
 ## Storage tests
 
@@ -57,4 +57,4 @@ nix develop -c cargo test --locked -p aether-storage
 
 SQLCipher may report page authentication errors during deliberate wrong-key tests. Check the final test result. Use only synthetic profiles. The [storage contract](.agents/design/encrypted-storage.md) covers key handling and limits. Anyone with the recovery code can open the profile. Keep it separate from the database and backups. A passphrase change alone cannot revoke that code.
 
-The Nix build vendors locked Cargo sources, links the system-independent Nix SQLCipher package and checks both libraries. The output contains aetherd, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).
+The Nix build vendors locked Cargo sources, links the system-independent Nix packages of SQLCipher and libdbus and checks both libraries. The output contains aetherd, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).

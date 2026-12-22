@@ -20,7 +20,7 @@ Prefer a random per-profile database key protected by an established, reviewed k
 |Manual unlock|Open and verify storage, then reconcile unfinished work and uncertain submissions before normal scheduling.|
 |Last GUI closes|Continue background sync while independently unlocked. Retain an accessible explicit lock command.|
 |Manual lock, session lock or suspend|Stop admitting work, cancel fetches, commit or roll back bounded writes, preserve uncertain sends, close readers and writer, clear sensitive UI and notification content, release secrets.|
-|Unlock signal lost or unreliable|Do not promise automatic locking. Test dwl integration and require explicit policy for headless operation.|
+|Lock signal lost or unreliable|Lock, and refuse to unlock until logind can be heard again ([ADR-0016](../decisions/ADR-0016-session-lock.md)).|
 
 Lock is complete only after all holders release access. Use the pre-send durable uncertainty marker if interruption prevents final acknowledgment. Never equate closing a window with locking the vault. Check display lock signals and suspend ordering on target hardware. Document memory, swap and malicious same-user limitations.
 
@@ -32,7 +32,7 @@ Changing a passphrase can rewrap the key. If a key is compromised, rotate the da
 
 ## Remaining policy decisions
 
-Recommend explicit passphrase unlock, offline recovery and pause on session lock. Automatic session locking, recovery handoff UX, plaintext exports and unattended access remain undecided.
+Explicit passphrase unlock, the [recovery code](profile-recovery.md) and [locking with the desktop session](session-lock.md) are decided and built. Plaintext exports and unattended access remain undecided.
 
 ## Implemented contract • 2026-12-22
 

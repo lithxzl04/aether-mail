@@ -244,3 +244,23 @@ T41 • 2026-12-23 • [A real profile with a recovery code](../design/profile-r
 The example in the README was run with the new program.
 
 Not tested: lost power and a full disk.
+
+T42 • 2026-12-23 • [Locking with the desktop session](../design/session-lock.md), all of ADR-0016 at base 943afba.
+
+- `nix flake check --cores 2 --no-write-lock-file -L` passed. The configured builder ran 126 tests (8 core, 27 storage, 91 daemon, one storage measurement ignored) and built `d8an8nd3knkrxhw95xmx9nd7d73d7b4a-aetherd`. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 126 tests passed. An assertion was added to one test after that. That test was run again by itself, and the flake check covers the final sources.
+- `cargo audit` found no vulnerabilities in 174 packages, only the known chrono warning. New are `dbus` 0.9.12 and `libdbus-sys` 0.2.7. No schema change.
+
+The end-to-end tests now start a private bus with an invented logind and never use the bus of the computer.
+
+**On the real system bus,** with a throwaway profile and nothing locked or suspended: logind listed the request to delay sleep, a forged `Lock` sent straight to the daemon did nothing, the listening process did not wake up once in 3 idle seconds, and the request was gone after `aetherd stop`.
+
+**Deliberate faults** in a scratch copy each failed a test, 15 in all:
+
+- Signals: accepting `Lock` or a changed owner of logind's name from anyone, ignoring `Lock`, ignoring a changed owner.
+- Sleep: letting the computer sleep before the lock or never, allowing an unlock before the wake-up, no new request to delay sleep after it, refusing every unlock after it.
+- Connection: unlocking without logind, staying open when it is lost, counting it as lost without locking, never trying again, taking requests before the first attempt, and a failed listening thread that leaves the daemon running.
+
+The fault for requests before the first attempt was not noticed at first, because the test waited for logind itself. It now checks that there is no control socket before the first answer.
+
+Not tested: a real screen lock, a real suspend and a restart of the real logind.

@@ -8,7 +8,14 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
-**Next, before real accounts** ([open points](design/connections.md#still-open-before-a-real-account)): locking Aether when the desktop session locks (backlog I). The [proposal](design/session-lock.md) waits for the user's approval of its three decisions. No code before that. The [recovery code](design/profile-recovery.md) is done. The next migration has to treat its copy like [this one](design/migration-copy.md).
+**Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
+
+**Next:**
+1. With the user: one real screen lock and one real suspend while Aether is unlocked. Nobody tried either yet. Do not lock the user's screen or suspend the laptop without asking.
+2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
+3. Independent of both: the UI comparison (backlog G).
+
+The next migration has to treat its copy like [this one](design/migration-copy.md).
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 
@@ -26,7 +33,7 @@ Decided in ADR-0006:
 - core dumps are off ([T15](logs/index.md))
 - `cipher_memory_security` was measured in [T18](logs/index.md): writes take about twice as long, and search is unchanged. It is still off, and turning it on needs the user's decision
 - a submission in flight on lock gets a short grace period only inside the commit window, implemented in [T21](logs/index.md)
-- D-Bus triggers are deferred until before backlog I
+- D-Bus triggers were deferred until before backlog I, and are done in [T42](logs/index.md)
 - verified commits are pre-authorized, with the repo-local noreply identity
 
 Still open: final page caps and lock deadline (they need measurement) and backlog G.
@@ -43,7 +50,6 @@ Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-p
 
 Open:
 - OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
-- Before real accounts (backlog I): the D-Bus lock triggers.
 - Nothing checks a login when an account is added. A wrong password shows only when mail is due.
 
 ## Protocol research • 2026-12-22

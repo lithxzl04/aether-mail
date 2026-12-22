@@ -1,10 +1,19 @@
-# Locking with the desktop session • proposal • 2026-12-23
+# Locking with the desktop session • approved • 2026-12-23
 
-Not approved. It would change the [daemon](../../crates/daemon/src/main.rs), add one dependency and a system library, and change the Nix build. No schema change.
+Approved in [ADR-0016](../decisions/ADR-0016-session-lock.md) and done ([T42](../logs/index.md)), except for the [try by hand](#tests). It adds [one file](../../crates/daemon/src/desktop.rs) to the daemon, one dependency and a system library, and changes the Nix build. No schema change.
+
+## As built
+
+Four things go beyond the proposal or are more exact than it:
+
+- **The sender is compared with the connection that answered the request to delay sleep.** That needs no extra question to the bus. If logind's name changes hands, Aether locks and connects again.
+- **Between the sleep signal and the wake-up nothing can be unlocked.** Otherwise an unlock right after the lock would let the computer sleep with an open profile.
+- **The daemon takes requests only after its first attempt to reach logind,** or after 5 seconds. An unlock right after the start would be refused otherwise.
+- **If the listening thread fails, the daemon locks and exits.**
 
 ## Problem
 
-Aether stays unlocked until someone runs `aetherd lock`. If the laptop is locked or asleep, the key and the open mail stay in memory. The [storage contract](encrypted-storage.md) says that a session lock or suspend locks the profile, but nothing tells the daemon about either. It is the last item before [real accounts](connections.md#still-open-before-a-real-account).
+This describes the program before the change. Aether stays unlocked until someone runs `aetherd lock`. If the laptop is locked or asleep, the key and the open mail stay in memory. The [storage contract](encrypted-storage.md) says that a session lock or suspend locks the profile, but nothing tells the daemon about either. It is the last item before [real accounts](connections.md#still-open-before-a-real-account).
 
 ## Where the signals come from
 
@@ -94,10 +103,10 @@ The source of `swayidle`, `swaylock` and GNOME's lock screen and the manual of l
 
 The end-to-end tests get a private bus with an invented logind. They have to show: a `Lock` from any session locks, sleep waits until the store is closed, a wake-up asks logind to wait again, a forged signal does nothing, `unlock` fails without logind, a lost bus or logind locks and a new connection allows unlocking again, and a signal during an unlock wins.
 
-By hand, together with the user: lock the screen once and close the lid once.
+All of these pass ([T42](../logs/index.md)).
 
-## Decisions for the user
+**Still to do** by hand, together with the user: lock the screen once and close the lid once.
 
-1. Lock Aether at every screen lock and every suspend, although no mail arrives while it is locked?
-2. Refuse to unlock if Aether cannot hear logind, and lock if the connection is lost?
-3. Add `dbus` 0.9.12 with the system library `libdbus`, and `pkg-config` and `dbus-daemon` for building and testing?
+## Decided
+
+The user chose the recommended answer to all three questions: lock at every screen lock and every suspend, refuse to unlock without logind, and use `dbus` 0.9.12.

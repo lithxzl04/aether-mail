@@ -2,6 +2,7 @@
 //! has queued mail, and to IMAP and JMAP servers only with `--sync`.
 #![forbid(unsafe_code)]
 mod accounts;
+mod desktop;
 mod mailbox;
 mod outbox;
 mod session;
@@ -23,10 +24,12 @@ use std::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -177,6 +180,8 @@ enum State {
 /// `state` only for a moment, so status never waits for either.
 struct Vault {
     epoch: AtomicU64,
+    /// Whether a screen lock or sleep would be noticed. Nothing is unlocked otherwise.
+    listening: AtomicBool,
     transition: Mutex<()>,
     state: Mutex<State>,
 }
@@ -189,6 +194,7 @@ impl Vault {
     fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            listening: AtomicBool::new(false),
             transition: Mutex::new(()),
             state: Mutex::new(State::Locked),
         }
@@ -196,6 +202,21 @@ impl Vault {
 
     fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// The epoch for an unlock, if one is allowed. It is read first, so that an unlock which
+    /// still sees `listening` is cancelled by the lock that follows when that ends.
+    fn admit(&self) -> Option<u64> {
+        let epoch = self.epoch();
+        self.listening.load(Ordering::SeqCst).then_some(epoch)
+    }
+
+    /// Locks if screen locks and sleep are no longer noticed.
+    fn listen(&self, listening: bool) {
+        self.listening.store(listening, Ordering::SeqCst);
+        if !listening {
+            self.lock();
+        }
     }
 
     fn status(&self) -> String {
@@ -208,7 +229,7 @@ impl Vault {
         handle.get()
     }
 
-    /// `epoch` is read when the request arrives. Any later lock request wins.
+    /// `epoch` comes from [`Vault::admit`] when the request arrives. Any later lock wins.
     fn unlock(
         &self,
         epoch: u64,
@@ -327,6 +348,19 @@ fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
     thread::Builder::new()
         .name("lock".into())
         .spawn(move || serve_lock(&lock_listener, &lock_vault))?;
+    let (tried, first) = mpsc::sync_channel(1);
+    let desktop_vault = vault.clone();
+    thread::Builder::new()
+        .name("desktop".into())
+        .spawn(move || {
+            let follow = || desktop::follow(&desktop_vault, &tried);
+            let _ = catch_unwind(AssertUnwindSafe(follow));
+            // Without this thread the daemon would miss a screen lock.
+            desktop_vault.lock();
+            std::process::exit(1);
+        })?;
+    // An unlock right after the start would be refused otherwise.
+    let _ = first.recv_timeout(desktop::ANSWER);
     let listener = bind(path)?;
     loop {
         let mut stream = accept(&listener)?;
@@ -335,9 +369,10 @@ fn serve(path: &Path, sync: bool, synthetic: bool) -> io::Result<()> {
         };
         let response = match cmd {
             STATUS => vault.status(),
-            UNLOCK => vault
-                .unlock(vault.epoch(), profile.clone(), pass, connect)
-                .into(),
+            UNLOCK => match vault.admit() {
+                Some(epoch) => vault.unlock(epoch, profile.clone(), pass, connect).into(),
+                None => "error cannot reach logind, so a screen lock would be missed".into(),
+            },
             LOCK | STOP => vault.lock().into(),
             _ => unreachable!(),
         };
@@ -495,6 +530,19 @@ mod tests {
         assert_eq!(reply, "error locked during unlock");
         assert_eq!(vault.status(), "locked");
         assert!(Store::unlock(&dir, &pass).is_ok());
+    }
+
+    #[test]
+    fn losing_logind_cancels_an_unlock_in_progress() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        assert_eq!(vault.admit(), None);
+        vault.listen(true);
+        let requested = vault.admit().unwrap();
+        vault.listen(false);
+        let reply = vault.unlock(requested, dir, pass, offline);
+        assert_eq!(reply, "error locked during unlock");
+        assert_eq!(vault.admit(), None);
     }
 
     #[test]

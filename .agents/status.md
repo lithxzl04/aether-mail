@@ -53,3 +53,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 ## A real profile with a recovery code • 2026-12-23
 
 [ADR-0015](decisions/ADR-0015-profile-recovery.md) is complete ([T41](logs/index.md)). `aetherd init` shows a recovery code, `aetherd confirm` makes the profile usable once the code was typed back, and `aetherd recover` sets a new passphrase with it. The profile is stored in `aether/profile`, and the invented accounts run only with `serve --synthetic`. Real accounts still wait for locking with the desktop session.
+
+## Locking with the desktop session • 2026-12-23
+
+[ADR-0016](decisions/ADR-0016-session-lock.md) is complete ([T42](logs/index.md)), except that nobody tried a real screen lock and a real suspend yet. Aether locks when a screen is locked and before the computer sleeps, and it does not unlock while it cannot hear logind. Nothing is left to build before a first test account at a hosted provider, which needs the user's approval.

@@ -29,3 +29,5 @@
 [ADR-0014](ADR-0014-migration-copy.md) deletes the copy that a migration keeps after 7 days, or with a removed account or changed password, and marks waiting mail in it as unknown.
 
 [ADR-0015](ADR-0015-profile-recovery.md) gives the real profile its own folder and a recovery code that has to be typed back before the profile counts.
+
+[ADR-0016](ADR-0016-session-lock.md) locks Aether with every screen lock and before sleep, refuses to unlock without logind, and adds `dbus` with the system's `libdbus`.

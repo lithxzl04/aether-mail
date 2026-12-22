@@ -1,10 +1,14 @@
 use aether_core::Scope;
 use aether_storage::{Error, Outgoing, RecipientState, Store};
+use dbus::{Message, channel::Channel};
 use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     path::Path,
     process::{Child, Command, Output, Stdio},
     thread::sleep,
@@ -17,8 +21,14 @@ fn command(root: &Path, action: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_aetherd"));
     cmd.arg(action)
         .env("XDG_RUNTIME_DIR", root)
-        .env("XDG_DATA_HOME", root);
+        .env("XDG_DATA_HOME", root)
+        // Never the bus of this computer.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", address(root));
     cmd
+}
+
+fn address(root: &Path) -> String {
+    format!("unix:path={}/bus", root.display())
 }
 
 fn input(root: &Path, action: &str, pass: &str) -> Output {
@@ -61,6 +71,118 @@ impl Drop for Daemon {
     }
 }
 
+const LOGIND: &str = "/org/freedesktop/login1";
+const SESSION: &str = "org.freedesktop.login1.Session";
+const MANAGER: &str = "org.freedesktop.login1.Manager";
+
+fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < until, "{what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// A private system bus.
+fn start_bus(root: &Path) -> Daemon {
+    let config = root.join("bus.conf");
+    let listen = address(root);
+    let rules = r#"<allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>"#;
+    let text = format!(
+        "<busconfig><listen>{listen}</listen><policy context=\"default\">{rules}</policy></busconfig>"
+    );
+    fs::write(&config, text).unwrap();
+    let mut cmd = Command::new("dbus-daemon");
+    cmd.arg("--nofork").arg("--config-file").arg(config);
+    Daemon(cmd.spawn().unwrap())
+}
+
+fn join_bus(root: &Path) -> Channel {
+    eventually("no bus", || {
+        let mut bus = Channel::open_private(&address(root)).ok()?;
+        bus.register().ok()?;
+        Some(bus)
+    })
+}
+
+fn signal(from: &Channel, to: Option<&str>, path: &str, interface: &str, name: &str) {
+    let mut message = Message::new_signal(path, interface, name).unwrap();
+    if name == "PrepareForSleep" {
+        message = message.append1(true);
+    }
+    message.set_destination(to.map(Into::into));
+    from.send(message).unwrap();
+    from.flush();
+}
+
+/// An invented logind.
+struct Logind(Channel);
+
+impl Logind {
+    fn start(root: &Path) -> Self {
+        let bus = join_bus(root);
+        let driver = "org.freedesktop.DBus";
+        let call = Message::new_method_call(driver, "/org/freedesktop/DBus", driver, "RequestName");
+        let call = call.unwrap().append2("org.freedesktop.login1", 4u32);
+        let wait = Duration::from_secs(10);
+        let reply = bus.send_with_reply_and_block(call, wait).unwrap();
+        assert_eq!(reply.read1::<u32>().unwrap(), 1, "the name is taken");
+        Self(bus)
+    }
+
+    /// Waits until Aether asks to delay sleep. Returns its connection, and a stream that ends
+    /// when it lets the computer sleep.
+    fn delay(&self) -> (String, UnixStream) {
+        let (held, given) = UnixStream::pair().unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let wait = Duration::from_millis(1);
+        let call = eventually("no request to delay sleep", || {
+            let message = self.0.blocking_pop_message(wait).unwrap()?;
+            (message.member().as_deref() == Some("Inhibit")).then_some(message)
+        });
+        let args = call.read4::<&str, &str, &str, &str>().unwrap();
+        assert_eq!((args.0, args.3), ("sleep", "delay"));
+        let answer = call.method_return().append1(OwnedFd::from(given));
+        self.0.send(answer).unwrap();
+        self.0.flush();
+        (call.sender().unwrap().to_string(), held)
+    }
+
+    fn lock(&self, session: &str) {
+        let path = format!("{LOGIND}/session/{session}");
+        signal(&self.0, None, &path, SESSION, "Lock");
+    }
+}
+
+/// The daemon, a bus and a logind that announces nothing.
+fn serve(root: &Path, args: &[&str]) -> (Daemon, Daemon, Logind) {
+    let bus = start_bus(root);
+    let logind = Logind::start(root);
+    let service = Daemon(command(root, "serve").args(args).spawn().unwrap());
+    logind.delay();
+    (service, bus, logind)
+}
+
+fn refused_without_logind(root: &Path) {
+    let output = input(root, "unlock", PASS);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success() && error.contains("logind"),
+        "{error}"
+    );
+}
+
+/// Aether may need a moment to notice that logind is back.
+fn unlock_again(root: &Path) {
+    eventually("still refused", || {
+        input(root, "unlock", PASS).status.success().then_some(())
+    });
+}
+
 fn wait_status(root: &Path, expected: &str) {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -83,7 +205,7 @@ fn lock_disconnect_retry_and_restart() {
     let profile = root.join("aether/profile");
     create(root);
     assert!(!input(root, "init", PASS).status.success());
-    let mut service = Daemon(command(root, "serve").arg("--synthetic").spawn().unwrap());
+    let (mut service, _bus, logind) = serve(root, &["--synthetic"]);
     wait_status(root, "locked");
     // ADR-0006: not dumpable, so no core file and no same-UID access to its memory.
     // Never print the result: on failure it holds the inherited environment.
@@ -141,6 +263,7 @@ fn lock_disconnect_retry_and_restart() {
     service.0.kill().unwrap();
     service.0.wait().unwrap();
     let mut restarted = Daemon(command(root, "serve").arg("--synthetic").spawn().unwrap());
+    logind.delay();
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     wait_status(root, "unlocked 1=synced@1");
@@ -263,7 +386,7 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     drop(db);
     refused("remove a@example.test", &[PASS], "unfinished mail");
 
-    let _service = Daemon(command(root, "serve").spawn().unwrap());
+    let _running = serve(root, &[]);
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     refused("list", &[PASS], "aetherd lock first");
@@ -346,7 +469,7 @@ fn stored_accounts_sync_only_when_asked() {
     );
     assert_eq!(account(root, "list", &[PASS]).unwrap(), expected);
 
-    let mut service = Daemon(command(root, "serve").spawn().unwrap());
+    let (mut service, _bus, logind) = serve(root, &[]);
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     sleep(Duration::from_millis(500));
@@ -369,6 +492,7 @@ fn stored_accounts_sync_only_when_asked() {
             .success()
     );
     let _service = Daemon(command(root, "serve").arg("--sync").spawn().unwrap());
+    logind.delay();
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     for listener in [&imap, &imap, &jmap, &token] {
@@ -430,7 +554,7 @@ fn only_a_profile_with_a_confirmed_code_is_used_and_the_code_recovers_it() {
     let code = init();
     assert_ne!(lost, code);
 
-    let mut service = Daemon(command(root, "serve").spawn().unwrap());
+    let (mut service, _bus, _logind) = serve(root, &[]);
     wait_status(root, "locked");
     let before = files(&new);
     let plain = code.replace('-', "");
@@ -503,7 +627,7 @@ fn stalled_control_clients_cannot_delay_lock() {
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     create(root);
-    let _service = Daemon(command(root, "serve").spawn().unwrap());
+    let _running = serve(root, &[]);
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     let runtime = root.join("aether");
@@ -517,6 +641,108 @@ fn stalled_control_clients_cannot_delay_lock() {
     assert!(command(root, "lock").output().unwrap().status.success());
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(Store::unlock(&root.join("aether/profile"), PASS).is_ok());
+}
+
+#[test]
+fn screen_locks_and_sleep_lock_the_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = root.join("aether/profile");
+    create(root);
+    let bus = start_bus(root);
+    let logind = Logind::start(root);
+    let service = Daemon(command(root, "serve").spawn().unwrap());
+    // No requests before the first answer, so an unlock right after the start is not refused.
+    sleep(Duration::from_millis(300));
+    assert!(!root.join("aether/control.sock").exists());
+    let (aether, mut delay) = logind.delay();
+    wait_status(root, "locked");
+    for session in ["_31", "c2"] {
+        assert!(input(root, "unlock", PASS).status.success());
+        logind.lock(session);
+        wait_status(root, "locked");
+    }
+
+    assert!(input(root, "unlock", PASS).status.success());
+    let forger = join_bus(root);
+    for to in [None, Some(&*aether)] {
+        let driver = "org.freedesktop.DBus";
+        signal(
+            &forger,
+            to,
+            &format!("{LOGIND}/session/_31"),
+            SESSION,
+            "Lock",
+        );
+        signal(&forger, to, LOGIND, MANAGER, "PrepareForSleep");
+        signal(
+            &forger,
+            to,
+            "/org/freedesktop/DBus",
+            driver,
+            "NameOwnerChanged",
+        );
+    }
+    sleep(Duration::from_millis(300));
+    wait_status(root, "unlocked");
+
+    // Sleep waits until the store is closed, and nothing is unlocked before the wake-up.
+    signal(&logind.0, None, LOGIND, MANAGER, "PrepareForSleep");
+    assert_eq!(delay.read(&mut [0]).unwrap(), 0);
+    assert!(Store::unlock(&profile, PASS).is_ok());
+    refused_without_logind(root);
+    let awake = Message::new_signal(LOGIND, MANAGER, "PrepareForSleep");
+    logind.0.send(awake.unwrap().append1(false)).unwrap();
+    let (_, mut delay) = logind.delay();
+    unlock_again(root);
+    delay.set_nonblocking(true).unwrap();
+    let held = delay.read(&mut [0]).unwrap_err();
+    assert_eq!(held.kind(), std::io::ErrorKind::WouldBlock);
+    logind.lock("_31");
+    wait_status(root, "locked");
+
+    // During an unlock.
+    std::thread::scope(|scope| {
+        let unlock = scope.spawn(|| input(root, "unlock", PASS));
+        sleep(Duration::from_millis(100));
+        logind.lock("_31");
+        let error = unlock.join().unwrap().stderr;
+        let error = String::from_utf8(error).unwrap();
+        assert!(error.contains("locked during unlock"), "{error}");
+    });
+    wait_status(root, "locked");
+    drop((service, bus));
+}
+
+#[test]
+fn nothing_is_unlocked_without_logind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    create(root);
+    let _service = Daemon(command(root, "serve").spawn().unwrap());
+    wait_status(root, "locked");
+    refused_without_logind(root);
+    let bus = start_bus(root);
+    let logind = Logind::start(root);
+    logind.delay();
+    unlock_again(root);
+
+    drop(logind);
+    wait_status(root, "locked");
+    refused_without_logind(root);
+    let logind = Logind::start(root);
+    logind.delay();
+    unlock_again(root);
+
+    drop(bus);
+    wait_status(root, "locked");
+    refused_without_logind(root);
+    let _bus = start_bus(root);
+    let logind = Logind::start(root);
+    logind.delay();
+    unlock_again(root);
 }
 
 #[test]

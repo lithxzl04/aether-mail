@@ -6,16 +6,18 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      toolchain = with pkgs; [ cargo rustc rustfmt clippy pkg-config ];
+      libraries = [ pkgs.sqlcipher pkgs.dbus ];
+      # The tests start a private dbus-daemon.
+      toolchain = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus.out ];
     in {
       devShells.${system}.default = pkgs.mkShell {
-        buildInputs = [ pkgs.sqlcipher ];
+        buildInputs = libraries;
         packages = toolchain ++ [ pkgs.cargo-audit ];
       };
 
       packages.${system}.default = pkgs.stdenv.mkDerivation {
         name = "aetherd";
-        buildInputs = [ pkgs.sqlcipher ];
+        buildInputs = libraries;
         cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
         nativeBuildInputs = toolchain ++ [ pkgs.rustPlatform.cargoSetupHook ];
         src = pkgs.lib.fileset.toSource {
