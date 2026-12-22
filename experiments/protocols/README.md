@@ -28,3 +28,5 @@ Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap set::` for [D1
 D20 extends the same `set::` tests. After a truncated Email/set response, three scripted Email/get responses exercise one queued edit per message. The server checks the ID list on each read. Stale and malformed response fixtures cover revision checks and atomic rejection.
 
 Run `NO_PROXY=127.0.0.1 cargo test --locked --offline --test jmap set::checks::` for [D21](tests/jmap/set/checks.rs). A simulated clock drives up to three reads after an uncertain flag update. The scripts cover throttling, partial confirmation, cancellation and stopping for review without repeating the write.
+
+D22 extends `set::checks::`. A JSON string models the saved episode record. The scripts restart the process, lock during a wait and during each read, and load damaged records. Spent reads and the remaining server wait must survive every reload.

@@ -1,4 +1,4 @@
-//! D21. One reconciliation episode for the uncertain heads of one account.
+//! D21–22. One reconciliation episode for the uncertain heads of one account.
 use super::*;
 use std::cell::Cell;
 
@@ -44,6 +44,7 @@ impl Checks {
         pending: &mut Pending,
         clock: &Cell<Duration>,
         random: u64,
+        store: &mut String,
     ) {
         let Self::Due { at, reads } = *self else {
             return;
@@ -58,39 +59,110 @@ impl Checks {
             .collect();
         if requested.is_empty() {
             *self = Self::finished(pending);
+            *store = save(self, pending, clock.get());
             return;
         }
 
-        // Dropping the future during I/O must not allow an unbudgeted retry.
-        *self = Self::Stopped(Failure::Interrupted);
-        let floor = match read_flags(client, &client.session(), &requested).await {
-            Ok(reply) => {
-                if reconcile(pending, &requested, reply).is_none() {
-                    *self = Self::Stopped(Failure::UnexpectedResponse);
-                    return;
-                }
-                if !pending.values().any(|op| op.status == Status::Unknown) {
-                    *self = Self::finished(pending);
-                    return;
-                }
-                Duration::ZERO
-            }
-            Err(Failure::Backoff(floor)) => floor,
-            Err(Failure::Interrupted) => Duration::ZERO,
-            Err(error) => {
-                *self = Self::Stopped(error);
-                return;
-            }
-        };
-        if reads >= 2 {
-            *self = Self::NeedsReview;
-            return;
-        }
         // Match the daemon's equal jitter. A server floor may only extend the wait.
         let half_ms = 500_u64 << reads;
-        let delay = floor.max(Duration::from_millis(half_ms + random % (half_ms + 1)));
-        *self = Self::schedule(clock.get(), delay, reads + 1);
+        let local = Duration::from_millis(half_ms + random % (half_ms + 1));
+        let next = |floor: Duration| {
+            if reads >= 2 {
+                Self::NeedsReview
+            } else {
+                Self::schedule(clock.get(), floor.max(local), reads + 1)
+            }
+        };
+        // D22. Spend the read durably before sending it. A cancelled, crashed or
+        // locked read then resumes as an inconclusive one and never gets a refund.
+        *self = next(Duration::ZERO);
+        *store = save(self, pending, clock.get());
+        *self = match read_flags(client, &client.session(), &requested).await {
+            Ok(reply) => match reconcile(pending, &requested, reply) {
+                None => Self::Stopped(Failure::UnexpectedResponse),
+                Some(_) if pending.values().any(|op| op.status == Status::Unknown) => {
+                    next(Duration::ZERO)
+                }
+                Some(_) => Self::finished(pending),
+            },
+            Err(Failure::Backoff(floor)) => next(floor),
+            Err(Failure::Interrupted) => next(Duration::ZERO),
+            Err(error) => Self::Stopped(error),
+        };
+        *store = save(self, pending, clock.get());
     }
+}
+
+// D22. One record holds the queue, the spent reads and the remaining wait, written
+// together. A deadline cannot be saved: process clocks restart and wall clocks step.
+fn save(checks: &Checks, pending: &Pending, now: Duration) -> String {
+    let stage = match checks {
+        // Round up so that reloading never shortens the wait.
+        Checks::Due { at, reads } => json!([
+            reads,
+            u64::try_from(at.saturating_sub(now).as_nanos().div_ceil(1_000_000))
+                .unwrap_or(u64::MAX)
+        ]),
+        Checks::Confirmed | Checks::NeedsReview => json!("done"),
+        // shortcut: a stop keeps only its user-visible class. Save the reason once diagnostics need it.
+        Checks::Stopped(Failure::UnsupportedDelay | Failure::Backoff(_)) => json!("paused"),
+        Checks::Stopped(_) => json!("stopped"),
+    };
+    let queue: serde_json::Map<String, Value> = pending
+        .iter()
+        .map(|(id, op)| {
+            let status = format!("{:?}", op.status);
+            (id.to_string(), json!([op.revision, op.seen, status]))
+        })
+        .collect();
+    json!({"checks": stage, "pending": queue}).to_string()
+}
+
+// The deadline and the review outcome are recomputed. A damaged record is refused whole.
+fn load(saved: &str, now: Duration) -> Option<(Checks, Pending)> {
+    let record: Value = serde_json::from_str(saved).ok()?;
+    let mut pending = Pending::new();
+    for (id, op) in record["pending"].as_object()? {
+        let [revision, seen, status] = op.as_array()?.as_slice() else {
+            return None;
+        };
+        let status = match status.as_str()? {
+            "Ready" => Status::Ready,
+            "Unknown" => Status::Unknown,
+            "Refresh" => Status::Refresh,
+            "Blocked" => Status::Blocked,
+            _ => return None,
+        };
+        // shortcut: fixture IDs are static. A real store scopes owned IDs by account and epoch.
+        let id = ["A", "B"].into_iter().find(|known| known == id)?;
+        let (revision, seen) = (revision.as_u64()?, seen.as_bool()?);
+        pending.insert(
+            id,
+            Intent {
+                revision,
+                seen,
+                status,
+            },
+        );
+    }
+    let checks = match &record["checks"] {
+        Value::Array(due) => match due.as_slice() {
+            // schedule applies the 60-second cap again.
+            [reads, wait] => Checks::schedule(
+                now,
+                Duration::from_millis(wait.as_u64()?),
+                u8::try_from(reads.as_u64()?).ok().filter(|&r| r <= 2)?,
+            ),
+            _ => return None,
+        },
+        stage => match stage.as_str()? {
+            "done" => Checks::finished(&pending),
+            "paused" => Checks::Stopped(Failure::UnsupportedDelay),
+            "stopped" => Checks::Stopped(Failure::Unavailable),
+            _ => return None,
+        },
+    };
+    Some((checks, pending))
 }
 
 fn uncertain() -> Pending {
@@ -118,12 +190,16 @@ async fn rate_limit_then_partial_confirmation_only_rechecks_unresolved_ids() {
     let mut pending = uncertain();
     let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
     let clock = Cell::new(Duration::ZERO);
+    let mut store = String::new();
     let server = async {
         let wire = status_reply(&listener, "429 Too Many Requests", "Retry-After: 7\r\n").await;
         clock.set(Duration::from_secs(2));
         wire
     };
-    let (wire, _) = tokio::join!(server, checks.poll(&client, &mut pending, &clock, 0));
+    let (wire, _) = tokio::join!(
+        server,
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
     assert_eq!(wire["methodCalls"][0][0], "Email/get");
     assert_eq!(
         checks,
@@ -133,7 +209,9 @@ async fn rate_limit_then_partial_confirmation_only_rechecks_unresolved_ids() {
         }
     );
     clock.set(Duration::from_millis(8999));
-    checks.poll(&client, &mut pending, &clock, 0).await;
+    checks
+        .poll(&client, &mut pending, &clock, 0, &mut store)
+        .await;
     assert_eq!(pending, uncertain());
     assert_eq!(
         checks,
@@ -149,7 +227,7 @@ async fn rate_limit_then_partial_confirmation_only_rechecks_unresolved_ids() {
     );
     tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        checks.poll(&client, &mut pending, &clock, 1000)
+        checks.poll(&client, &mut pending, &clock, 1000, &mut store)
     );
     assert_eq!(pending, Pending::from([("B", uncertain()["B"])]));
     assert_eq!(
@@ -164,7 +242,7 @@ async fn rate_limit_then_partial_confirmation_only_rechecks_unresolved_ids() {
     let body = observed(json!([{"id":"B","keywords":{}}]));
     let (wire, _) = tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        checks.poll(&client, &mut pending, &clock, 0)
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
     );
     assert_eq!(wire["methodCalls"][0][1]["ids"], json!(["B"]));
     assert!(pending.is_empty());
@@ -177,10 +255,11 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
     let mut pending = uncertain();
     let clock = Cell::new(Duration::ZERO);
+    let mut store = String::new();
     let error = json!({"sessionState":"session","methodResponses":[["error",{"type":"serverUnavailable"},"s0"]]}).to_string();
     tokio::join!(
         serve(&listener, "POST /api", &error, false),
-        checks.poll(&client, &mut pending, &clock, 0)
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
     );
     assert_eq!(
         checks,
@@ -192,7 +271,7 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     clock.set(Duration::from_millis(500));
     tokio::join!(
         status_reply(&listener, "503 Service Unavailable", "Retry-After: 0\r\n"),
-        checks.poll(&client, &mut pending, &clock, 0)
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
     );
     assert_eq!(
         checks,
@@ -205,7 +284,7 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     let body = observed(json!([{"id":"A","keywords":{}},{"id":"B","keywords":{"$seen":true}}]));
     tokio::join!(
         serve(&listener, "POST /api", &body, false),
-        checks.poll(&client, &mut pending, &clock, 0)
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
     );
     assert_eq!(checks, Checks::NeedsReview);
     assert!(checks.status().contains("Review pending changes"));
@@ -213,7 +292,7 @@ async fn persistent_uncertainty_stops_even_after_a_large_clock_jump() {
     tokio::select! {
         biased;
         _ = listener.accept() => panic!("retry after exhaustion"),
-        _ = checks.poll(&client,&mut pending,&clock,0) => {}
+        _ = checks.poll(&client,&mut pending,&clock,0,&mut store) => {}
     }
     assert_eq!(pending, uncertain());
     assert_eq!(
@@ -256,9 +335,10 @@ async fn unsafe_retry_delays_and_permanent_errors_stop_without_dropping_intent()
         let mut checks = Checks::schedule(Duration::ZERO, Duration::ZERO, 0);
         let mut pending = uncertain();
         let clock = Cell::new(Duration::ZERO);
+        let mut store = String::new();
         tokio::join!(
             status_reply(&listener, status, headers),
-            checks.poll(&client, &mut pending, &clock, 0)
+            checks.poll(&client, &mut pending, &clock, 0, &mut store)
         );
         assert_eq!(checks, Checks::Stopped(reason), "{headers}");
         assert_eq!(pending, uncertain());
@@ -266,7 +346,7 @@ async fn unsafe_retry_delays_and_permanent_errors_stop_without_dropping_intent()
 }
 
 #[tokio::test]
-async fn throttled_write_can_only_schedule_a_read_and_cancellation_stops_it() {
+async fn throttled_write_can_only_schedule_a_read_and_cancellation_spends_it() {
     let (client, listener) = session().await;
     let session = client.session();
     let mut pending = flags();
@@ -285,6 +365,7 @@ async fn throttled_write_can_only_schedule_a_read_and_cancellation_stops_it() {
     );
 
     let clock = Cell::new(Duration::ZERO);
+    let mut store = String::new();
     let mut checks = Checks::schedule(clock.get(), delay, 0);
     assert_eq!(
         checks,
@@ -299,8 +380,188 @@ async fn throttled_write_can_only_schedule_a_read_and_cancellation_stops_it() {
         biased;
         wire = serve_wire(&listener, "POST /api", "Content-Length: 20\r\n\r\n{", false) =>
             assert_eq!(wire["methodCalls"][0][0],"Email/get"),
-        _ = checks.poll(&client,&mut pending,&clock,0) => panic!("read finished before cancellation"),
+        _ = checks.poll(&client,&mut pending,&clock,0,&mut store) => panic!("read finished before cancellation"),
     }
-    assert_eq!(checks, Checks::Stopped(Failure::Interrupted));
+    // D21 stopped here. D22 saved the spent read first, so the wait resumes.
+    let spent = Checks::Due {
+        at: Duration::from_millis(3500),
+        reads: 1,
+    };
+    assert_eq!(load(&store, clock.get()), Some((spent, uncertain())));
     assert_eq!(pending, uncertain());
+}
+
+// Fail on any connection while polling.
+async fn no_request(
+    checks: &mut Checks,
+    client: &Client,
+    listener: &TcpListener,
+    pending: &mut Pending,
+    clock: &Cell<Duration>,
+    store: &mut String,
+) {
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("read before the saved wait or after the budget"),
+        _ = checks.poll(client, pending, clock, 0, store) => {}
+    }
+}
+
+#[tokio::test]
+async fn restart_and_relock_keep_spent_reads_and_the_server_wait() {
+    let (client, listener) = session().await;
+    let clock = Cell::new(Duration::ZERO);
+    let mut pending = uncertain();
+    let mut checks = Checks::schedule(clock.get(), Duration::ZERO, 0);
+    let mut store = save(&checks, &pending, clock.get());
+    let server = async {
+        status_reply(&listener, "429 Too Many Requests", "Retry-After: 7\r\n").await;
+        clock.set(Duration::from_secs(2));
+    };
+    tokio::join!(
+        server,
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
+    let queue = r#""pending":{"A":[1,true,"Unknown"],"B":[1,false,"Unknown"]}"#;
+    assert_eq!(store, format!(r#"{{"checks":[1,7000],{queue}}}"#));
+
+    // Restart: a new process with a rediscovered session and a new clock origin.
+    drop((client, listener, checks, pending));
+    let (client, listener) = session().await;
+    let clock = Cell::new(Duration::ZERO);
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    let due = |at, reads| Checks::Due {
+        at: Duration::from_millis(at),
+        reads,
+    };
+    assert_eq!((&checks, &pending), (&due(7000, 1), &uncertain()));
+    assert_eq!(checks.status(), "Checking read status");
+    clock.set(Duration::from_millis(6999));
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+
+    let neither = observed(json!([{"id":"A","keywords":{}},{"id":"B","keywords":{"$seen":true}}]));
+    clock.set(Duration::from_secs(7));
+    tokio::join!(
+        serve(&listener, "POST /api", &neither, false),
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
+    assert_eq!(checks, due(8000, 2));
+
+    // Lock while waiting and unlock after the old due time. The saved wait restarts in full.
+    drop((checks, pending));
+    clock.set(Duration::from_secs(9));
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    assert_eq!(checks, due(10_000, 2));
+    clock.set(Duration::from_millis(9999));
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+    clock.set(Duration::from_secs(10));
+    tokio::join!(
+        serve(&listener, "POST /api", &neither, false),
+        checks.poll(&client, &mut pending, &clock, 0, &mut store)
+    );
+    assert_eq!(checks, Checks::NeedsReview);
+    assert_eq!(store, format!(r#"{{"checks":"done",{queue}}}"#));
+
+    // A restart after the last read keeps the review prompt and sends nothing.
+    let (client, listener) = session().await;
+    let clock = Cell::new(Duration::MAX);
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    assert_eq!(
+        checks.status(),
+        "Read status still uncertain. Review pending changes."
+    );
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+    assert_eq!(pending, uncertain());
+    assert_eq!(
+        write(&client.session(), &mut pending, "fresh").await,
+        Err(Failure::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn locking_during_each_read_spends_the_budget() {
+    let (client, listener) = session().await;
+    let clock = Cell::new(Duration::ZERO);
+    let first = Checks::schedule(clock.get(), Duration::ZERO, 0);
+    let mut store = save(&first, &uncertain(), clock.get());
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        // Unlock reloads the record. Lock once the server has the request.
+        let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+        let Checks::Due { at, .. } = checks else {
+            break;
+        };
+        waits.push(at - clock.get());
+        clock.set(at);
+        tokio::select! {
+            biased;
+            _ = serve_wire(&listener, "POST /api", "Content-Length: 20\r\n\r\n{", false) => {}
+            _ = checks.poll(&client,&mut pending,&clock,0,&mut store) => panic!("read finished before the lock"),
+        }
+    }
+    assert_eq!(waits, [0, 500, 1000].map(Duration::from_millis));
+    let (mut checks, mut pending) = load(&store, clock.get()).unwrap();
+    assert_eq!((&checks, &pending), (&Checks::NeedsReview, &uncertain()));
+    clock.set(Duration::MAX);
+    no_request(
+        &mut checks,
+        &client,
+        &listener,
+        &mut pending,
+        &clock,
+        &mut store,
+    )
+    .await;
+}
+
+#[test]
+fn damaged_records_never_grant_a_fresh_budget() {
+    let now = Duration::from_secs(5);
+    let due = Checks::Due {
+        at: now + Duration::from_secs(7),
+        reads: 2,
+    };
+    let saved = save(&due, &uncertain(), now);
+    assert_eq!(load(&saved, now), Some((due, uncertain())));
+    for bad in [
+        saved[..saved.len() - 1].to_owned(),
+        saved.replace("[2,", "[3,"),
+        saved.replace("[2,7000]", "[2]"),
+        saved.replace("[2,7000]", r#""resume""#),
+        saved.replace("Unknown", "Sent"),
+        saved.replace(r#""A""#, r#""C""#),
+    ] {
+        assert_eq!(load(&bad, now), None, "{bad}");
+    }
+    let long = saved.replace("7000", "61000");
+    let paused = Checks::Stopped(Failure::Backoff(Duration::from_secs(61)));
+    assert_eq!(load(&long, now).unwrap().0, paused);
+    for stop in [paused, Checks::Stopped(Failure::UnexpectedResponse)] {
+        let (loaded, _) = load(&save(&stop, &uncertain(), now), now).unwrap();
+        assert_eq!(loaded.status(), stop.status());
+    }
 }
