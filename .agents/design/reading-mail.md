@@ -1,6 +1,6 @@
-# How the window reads mail • proposal • 2026-12-23
+# How the window reads mail • approved • 2026-12-23
 
-Not approved. It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
+Approved in [ADR-0018](../decisions/ADR-0018-reading-mail.md), with a different answer for section 3 than first proposed. Not built yet. It changes the profile (schema v8) and the [adapter contract](provider-interface.md), and adds a second way into the daemon.
 
 ## Problem
 
@@ -39,13 +39,11 @@ IMAP needs a parser for names such as `=?utf-8?q?J=C3=BCrgen?=`. That is chosen 
 - **A number is only for showing.** A later change will name the account, the folder and the server's ID, because a number can be used again for another message.
 - **Limits:** 4 connections, 1 MiB per answer, 2 seconds to accept one.
 
-### 3. The window has to give the passphrase
+### 3. Who may read
 
-Today no other program can get mail out of the daemon, even while it is unlocked. A socket that answers everyone would end that: every program that runs as the user could read all mail.
+Any program that runs as the user, while Aether is unlocked. The socket checks the user and nothing else. The window unlocks through the control socket, and opening it again needs no passphrase.
 
-So a connection has to send the passphrase before its first question. If Aether is locked, that also unlocks it. Then the connection may read until the next lock.
-
-**What it costs:** closing the window and opening it again asks for the passphrase again. **What it does not stop:** a program that records the keyboard, or that replaces the window. Wayland makes the first one harder.
+This is a change: until now no other program could get mail out of the daemon. The user chose it over asking for the passphrase on every connection, which would have kept other programs out at the price of typing it each time the window opens.
 
 ### Locking
 
@@ -70,7 +68,7 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 - **The window opens the profile itself.** It would need the key, and every change to the profile would have to be made in two programs.
 - **D-Bus.** Meant for short messages, and a bus would then carry mail.
 - **Ask for "50 rows from position N".** Less to send, but positions move whenever mail arrives.
-- **Any program of the user may read while Aether is unlocked.** Simpler, and closing the window would cost nothing. It gives up what section 3 describes.
+- **Ask for the passphrase on every connection.** See section 3. It can still be added.
 
 ## Order of work
 
@@ -84,9 +82,3 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 - The whole order grows with the mailbox. A million messages would be around 10 MB and a third of a second for each update, by calculation.
 - Conversations are not part of this. They need more headers.
 - Search is not part of this either. The profile can already do it, for one folder at a time.
-
-## Decisions for the user
-
-1. Store sender, subject, date and mailboxes, and fetch synced mail again once?
-2. A reading socket with a second, read-only connection to the profile?
-3. Does the window have to give the passphrase each time it is opened?

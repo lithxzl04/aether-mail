@@ -33,3 +33,5 @@
 [ADR-0016](ADR-0016-session-lock.md) locks Aether with every screen lock and before sleep, refuses to unlock without logind, and adds `dbus` with the system's `libdbus`.
 
 [ADR-0017](ADR-0017-user-interface.md) picks GTK4 without libadwaita for the window, and WebKitGTK for HTML mail with everything remote blocked and no network.
+
+[ADR-0018](ADR-0018-reading-mail.md) stores sender, date and mailboxes, and adds a socket through which any program of the user can read mail while Aether is unlocked.
