@@ -168,12 +168,9 @@ fn write_events(
                     .enumerate()
                     .map(|(i, state)| format!("{}={state}", i + 1))
                     .collect();
-                let failed = if outbox.failed {
-                    " outbox=storage-error"
-                } else {
-                    ""
-                };
-                let _ = reply.send(format!("unlocked {}{failed}", accounts.join(" ")));
+                let problem = outbox.problem.map(|problem| format!(" outbox={problem}"));
+                let problem = problem.unwrap_or_default();
+                let _ = reply.send(format!("unlocked {}{problem}", accounts.join(" ")));
             }
             Event::Wake => {}
             Event::Lock => break,

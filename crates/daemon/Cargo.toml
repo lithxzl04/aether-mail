@@ -8,10 +8,15 @@ publish = false
 aether-core = { path = "../core" }
 aether-storage = { path = "../storage" }
 getrandom = "0.4"
+# See ADR-0007 for the TLS choices. Without the default features there is no builder,
+# native-tls, connection pool or lookup of the host name.
+lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 rustix = { version = "1.1", features = ["net", "process"] }
 tokio = { version = "1.55", default-features = false, features = ["rt", "sync", "time"] }
 zeroize = "1.9"
 
 [dev-dependencies]
+# The TLS side of the loopback server, with the features lettre already enables.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tempfile = "3"
 tokio = { version = "1.55", default-features = false, features = ["io-util", "net"] }

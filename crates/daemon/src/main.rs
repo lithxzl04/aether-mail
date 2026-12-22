@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 mod outbox;
 mod session;
+// Nothing creates an account outside tests until backlog H and I.
+#[cfg_attr(not(test), expect(dead_code))]
+mod smtp;
 
 use aether_storage::{Error, Store};
 use rustix::{
@@ -11,7 +14,6 @@ use rustix::{
 };
 use session::{Closed, Draining, Provider, Session, synthetic};
 use std::{
-    convert::Infallible,
     env,
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
@@ -155,9 +157,8 @@ enum State {
     Draining(Draining),
 }
 
-/// The daemon queues nothing and sends nothing until the SMTP transport is approved
-/// (ADR-0007 step 3).
-const NO_TRANSPORT: Vec<(u64, Infallible)> = Vec::new();
+/// The daemon has no accounts yet, so it queues nothing and sends nothing (backlog H and I).
+const NO_TRANSPORT: Vec<(u64, smtp::Smtp)> = Vec::new();
 
 /// Orders lock and unlock. `transition` may be held for a KDF or a lock deadline,
 /// `state` only for a moment, so status never waits for either.

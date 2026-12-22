@@ -22,7 +22,10 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
         };
+        # The Cargo hook asks for a shared AWS-LC. Its names collide with the OpenSSL that
+        # SQLCipher loads, so build the crate's own copy, which prefixes them.
         buildPhase = ''
+          export AWS_LC_SYS_USE_SYSTEM=0
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --frozen -- -D warnings
           cargo test --workspace --frozen

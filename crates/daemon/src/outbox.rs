@@ -3,7 +3,6 @@
 use crate::{hold, session::Event};
 use aether_storage::{Attempt, Ended, Error, Interrupter, Reply, Store};
 use std::{
-    convert::Infallible,
     future::Future,
     sync::{Arc, Mutex, mpsc as std_mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,21 +29,17 @@ const OPEN_LIMIT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(300)
 };
-/// Bound on content and its final reply, after which the outcome is unknown.
-// shortcut: one bound sized for 50 MiB on a slow link. The SMTP transport (step 3) needs
-// RFC 5321 §4.5.3.2 timeouts per block and for the final reply.
-const CONTENT_LIMIT: Duration = Duration::from_secs(3600);
 
 /// RCPT replies by address.
 pub type Replies = Vec<(String, Reply)>;
 
-// Only tests have a transport until ADR-0007 step 3.
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum Opened<D> {
     /// The server answered DATA with 354. Lists the RCPT reply of every recipient.
     Ready(D, Replies),
     /// The attempt ended before any content. Lists the replies that name a recipient.
     NotSent(Replies),
+    /// The server does not accept the account's credentials.
+    LoginRefused,
 }
 
 /// Sends one attempt over a new connection. Futures are dropped at an await point when the
@@ -54,7 +49,8 @@ pub trait Transport: Send + 'static {
     type Data: Send;
     /// Everything up to the reply to DATA. Must not send content.
     fn open(&mut self, attempt: &Attempt) -> impl Future<Output = Opened<Self::Data>> + Send;
-    /// Content and its terminator. `None` if the final reply was lost.
+    /// Content and its terminator. `None` if the final reply was lost. Must end by itself if
+    /// the server stops answering.
     fn content(
         &mut self,
         data: Self::Data,
@@ -62,19 +58,9 @@ pub trait Transport: Send + 'static {
     ) -> impl Future<Output = Option<Reply>> + Send;
 }
 
-/// For a session without transports.
-impl Transport for Infallible {
-    type Data = Infallible;
-    async fn open(&mut self, _: &Attempt) -> Opened<Infallible> {
-        match *self {}
-    }
-    async fn content(&mut self, _: Infallible, _: &[u8]) -> Option<Reply> {
-        match *self {}
-    }
-}
-
 pub enum Outcome {
     NotSent(Replies),
+    LoginRefused,
     Final(Reply),
     Unknown,
 }
@@ -110,7 +96,8 @@ impl Outbox {
     }
 }
 
-/// Runs until the session locks.
+/// Runs until the session locks or the server refuses the credentials. Trying them again
+/// would use up the attempts of every queued message, and could block the account.
 pub async fn submit<T: Transport>(account: u64, mut transport: T, outbox: Outbox) {
     while let Some(claimed) = outbox.ask(|answer| Request::Claim(account, answer)).await {
         let Some(attempt) = claimed else {
@@ -121,18 +108,19 @@ pub async fn submit<T: Transport>(account: u64, mut transport: T, outbox: Outbox
             Ok(Opened::Ready(data, replies)) => {
                 let begin = |answer| Request::Begin(attempt.clone(), replies, answer);
                 match outbox.ask(begin).await {
-                    Some(true) => {
-                        let content = transport.content(data, &attempt.message);
-                        match timeout(CONTENT_LIMIT, content).await {
-                            Ok(Some(reply)) => Outcome::Final(reply),
-                            Ok(None) | Err(_) => Outcome::Unknown,
-                        }
-                    }
+                    Some(true) => match transport.content(data, &attempt.message).await {
+                        Some(reply) => Outcome::Final(reply),
+                        None => Outcome::Unknown,
+                    },
                     Some(false) => Outcome::NotSent(Vec::new()),
                     None => return,
                 }
             }
             Ok(Opened::NotSent(replies)) => Outcome::NotSent(replies),
+            Ok(Opened::LoginRefused) => {
+                outbox.send(Request::End(attempt, Outcome::LoginRefused));
+                return;
+            }
             Err(_) => Outcome::NotSent(Vec::new()),
         };
         outbox.send(Request::End(attempt, outcome));
@@ -166,8 +154,9 @@ pub struct Queue {
     shield: Arc<Mutex<()>>,
     /// Attempts whose content may have been sent and whose outcome is not committed.
     sending: usize,
-    /// A step could not be stored. Its attempt stays open until the next unlock.
-    pub failed: bool,
+    /// What keeps mail from being sent until the next unlock: a step that could not be
+    /// stored, or refused credentials.
+    pub problem: Option<&'static str>,
 }
 
 impl Queue {
@@ -176,7 +165,7 @@ impl Queue {
             requests,
             shield,
             sending: 0,
-            failed: false,
+            problem: None,
         }
     }
 
@@ -210,7 +199,9 @@ impl Queue {
         };
         // `Begin` returns InvalidInput for a server reply outside the protocol. The attempt
         // then ends as unsent.
-        self.failed |= !matches!(result, Ok(()) | Err(Error::InvalidInput));
+        if !matches!(result, Ok(()) | Err(Error::InvalidInput)) {
+            self.problem = Some("storage-error");
+        }
         true
     }
 
@@ -221,8 +212,10 @@ impl Queue {
         attempt: &Attempt,
         outcome: &Outcome,
     ) -> aether_storage::Result<()> {
-        if !matches!(outcome, Outcome::NotSent(_)) {
-            self.sending = self.sending.saturating_sub(1);
+        match outcome {
+            Outcome::Final(_) | Outcome::Unknown => self.sending = self.sending.saturating_sub(1),
+            Outcome::LoginRefused => self.problem = Some("login-refused"),
+            Outcome::NotSent(_) => {}
         }
         let at = retry_at(attempt);
         let mut end = |ended: Ended<'_>| store.end_attempt(attempt, ended, at);
@@ -230,6 +223,7 @@ impl Queue {
             Outcome::NotSent(replies) => {
                 (end(Ended::NotSent(&borrowed(replies))), Ended::NotSent(&[]))
             }
+            Outcome::LoginRefused => (end(Ended::NotSent(&[])), Ended::NotSent(&[])),
             Outcome::Final(reply) => (end(Ended::Final(*reply)), Ended::Unknown),
             Outcome::Unknown => (end(Ended::Unknown), Ended::Unknown),
         };
@@ -616,7 +610,7 @@ mod tests {
             while queue.step(&mut store) {}
             done.store(true, Ordering::Release);
         });
-        assert!(!queue.failed);
+        assert_eq!(queue.problem, None);
         for account in 1..=40 {
             assert_eq!(states(&store, account), [RecipientState::Accepted]);
         }

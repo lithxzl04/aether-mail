@@ -148,6 +148,24 @@ Differences from the text above:
 Limits:
 - A failed connection counts as an attempt, so a laptop that stays offline for about a day uses up all 8. The user can then send again. Detecting that the host is offline is left to step 3.
 - An empty queue is checked every 30 s, because no Send command exists yet to wake the task.
-- Opening is bounded at 5 minutes and content at 1 hour. Per-command SMTP timeouts belong to the transport.
+- Opening is bounded at 5 minutes in total. The transport bounds the content (step 3).
 - A storage error during a step shows as `outbox=storage-error` in status until the next unlock.
-- Pausing the account after an authentication failure waits for step 3, which adds AUTH.
+
+## Step 3 implemented • T23 • 2026-12-22
+
+[smtp.rs](../../crates/daemon/src/smtp.rs) implements `Transport` with lettre ([dependency record](../decisions/ADR-0007-outgoing-mail.md#smtp-dependency--2026-12-22)). It sends MAIL, RCPT and DATA itself, so every recipient's reply is known before any content.
+
+- **TLS:** implicit TLS or STARTTLS, chosen per account. Without STARTTLS on offer, or with a certificate that is untrusted or for another name, nothing but EHLO is sent. There is no plaintext mode and no option to skip verification.
+- **Login:** AUTH PLAIN for app passwords and XOAUTH2 for tokens. lettre has no OAUTHBEARER.
+- **Refused login:** the account's task stops until the next unlock, and status shows `outbox=login-refused`. The message that was tried is deferred and the others keep their attempts. A temporary failure (454) is an ordinary retry.
+- **SIZE** comes from a second EHLO, because lettre does not keep it. A message over the server's limit is refused without being sent.
+- **Refusals by the client** use the code a server would send, so they need no new state: 552 5.3.4 too large, 554 5.6.3 needs 8BITMIME, 553 5.6.7 needs SMTPUTF8, 553 5.1.3 and 5.1.7 for something that is not an address.
+- **Time limits:** 3 minutes without progress on a 64 KiB block, and 10 minutes for the final reply (RFC 5321). Giving up on either is unknown.
+- **Privacy:** EHLO says `[127.0.0.1]`. Reply text is dropped after its codes are read.
+
+Limits:
+- The daemon binary still sends nothing. Accounts, stored credentials and token refresh belong to backlog H and I.
+- A TLS or connection failure is retried like any other, and nothing tells the user that the certificate was the reason.
+- lettre does not wipe its copy of the credentials from memory. The transport keeps its own copy in a wiped buffer and makes lettre's only for the AUTH command.
+- An upload that breaks off before the end is unknown, although the server cannot have accepted it. This follows the lifecycle above and could be refined.
+- Tested only against a scripted loopback server, never a real one.
