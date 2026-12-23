@@ -74,3 +74,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D37 Answers the parser rejects](protocol-trials.md#d37--answers-the-parser-rejects) measures which IMAP answers stop a folder, what a header request costs instead of ENVELOPE, and whether the UID can be read from a rejected answer.
 
 [D38 The subject header against Dovecot](protocol-trials.md#d38--the-subject-header-against-dovecot) repeats the D36 trial with the new request, odd subjects and QRESYNC.
+
+[D41 Moving mail](protocol-trials.md#d41--moving-mail) shows that a move sent again after a broken connection can leave two copies, and which providers have a move command.

@@ -622,3 +622,43 @@ Not covered: nested mailboxes, more than a handful of messages, renaming a mailb
 One second of each time is the wait for more changes. Dovecot ran three times with CONDSTORE and QRESYNC and once with neither. The times are from the first three runs. The fourth was only checked for the same flags at the end.
 
 Not covered: a connection that breaks in the middle of a change (scripted in the daemon's tests), a server that is away for minutes, CONDSTORE without QRESYNC, and any hosted provider.
+
+## D41 • Moving mail
+
+2026-12-23 • For the [proposal](../design/moving-mail.md). Local tests with invented mail in a network namespace with nothing but loopback, and a search for what providers offer. No provider was contacted. The scripts are not kept.
+
+**Local tests.** High confidence for Dovecot 2.4.5 and Stalwart 0.15.5 as in D33 and D36, none for other servers.
+
+|Case|Result|
+|---|---|
+|Dovecot, the same `UID MOVE` again on the same connection|`OK No messages found`, one copy|
+|Dovecot, again from a connection that opened the folder earlier|`NO [EXPUNGEISSUED]`, 60 of 60 with one copy|
+|Dovecot, two connections at the same moment|both report success, 150 of 150 messages copied twice, none lost|
+|Dovecot, connection closed right after the command, a new one looks and sends again|the message still seemed to be there, 60 of 60 copied twice|
+|The same, but looking after one second|already moved, 15 of 15 with one copy|
+|Dovecot, folder missing|`NO [TRYCREATE]`, nothing moved|
+|Stalwart, the same `mailboxIds` change twice|same result|
+|Stalwart, removing the last mailbox, or adding one that does not exist|`invalidProperties`, nothing changed|
+
+The four cases with a second connection ran with maildir and sdbox, with the same result. The first script stopped reading at an empty line and counted nothing useful. Its numbers are not in the table.
+
+Dovecot reports a role only for folders whose role is in its configuration. `CREATE … (USE (\Trash))` answered OK and set none. Stalwart had trash, junk, sent and drafts, but no archive.
+
+**What providers offer**, from public reports. Medium confidence, some of it old.
+
+|Provider|`MOVE`|UIDPLUS|Roles seen|Source|
+|---|---|---|---|---|
+|iCloud ✓|no|yes|`\Trash` on `Deleted Messages`, not on `Trash`|[2019 after login](https://github.com/jstedfast/MailKit/issues/852), [2026-12](https://github.com/huacnlee/omamail/issues/645)|
+|Outlook ✓|yes|yes|`\Trash` on `Deleted`, none on `Archive` in [2018](https://github.com/Foundry376/Mailspring/issues/725)|[2025-03 after login](https://github.com/imapsync/imapsync/issues/495)|
+|Yahoo ✓|yes|yes|not checked|[2026-02 after login](https://github.com/iroco-co/aioimaplib/issues/126)|
+|Gmail|yes|yes|`\All`, `\Trash`, no `\Archive`|[list](https://gist.github.com/emersion/2c769bc1ed60a7b7945910d35b606801), [Google](https://developers.google.com/workspace/gmail/imap/imap-extensions)|
+|Fastmail|yes|yes|`\Archive`, `\Trash`|[2025-03](https://www.mail-archive.com/isync-devel@lists.sourceforge.net/msg04490.html)|
+|GMX|not found|not found|`\Trash` on `Gelöscht`|[2026](https://bugzilla.mozilla.org/show_bug.cgi?id=2085365)|
+
+✓ marks extension lists that were read at the source. The rest, and the 2018 folder list, come from a research agent's summary. Nothing was found for mailbox.org.
+
+**How long the trash is kept ✓:** [Gmail](https://support.google.com/mail/answer/7401) and [iCloud](https://support.apple.com/guide/icloud/delete-email-mm6b1a7ab7/icloud) 30 days, [Yahoo](https://help.yahoo.com/kb/SLN3518.html) 7.
+
+**Other programs**, from the same summary: without `MOVE`, Thunderbird, K-9 and Geary copy, mark and expunge. [K-9](https://github.com/thunderbird/thunderbird-android/blob/main/mail/protocols/imap/src/main/java/com/fsck/k9/mail/store/imap/RealImapFolder.kt) and [Geary](https://github.com/GNOME/geary/blob/main/src/engine/imap/api/imap-folder-session.vala) can fall back to a plain `EXPUNGE`. Without an archive folder, Thunderbird and Geary create one, and K-9 does not. Thunderbird has a report of [duplicates after an interrupted move](https://bugzilla.mozilla.org/show_bug.cgi?id=610131).
+
+**Not covered:** Gmail's `All Mail` as a target, a server without `MOVE`, a slow server, and any hosted provider.

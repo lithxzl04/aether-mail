@@ -37,3 +37,5 @@
 [ADR-0018](ADR-0018-reading-mail.md) stores sender, date and mailboxes, and adds a socket through which any program of the user can read mail while Aether is unlocked.
 
 [ADR-0019](ADR-0019-changing-flags.md) lets any program of the user mark mail as read and star it, and lets no such change hold up later ones for good.
+
+[ADR-0020](ADR-0020-moving-mail.md) lets the same programs archive mail or move it into the trash, never sends a move twice by itself, and creates a missing archive folder.
