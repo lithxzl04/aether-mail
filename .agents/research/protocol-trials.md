@@ -758,3 +758,42 @@ Both keep a NUL in a subject, so Aether has to remove it.
 **Security notices:** `mail-parser` has two on [its own page](https://github.com/stalwartlabs/mail-parser/security/advisories), both from December 2026. Neither was found in GitHub's global database, and the RustSec database of 2026-12-22 has no entry for the package (it has 7 for `rustls`), so `cargo audit` does not report them.
 
 Not covered: real mail, other parsers, the time and memory of larger messages, and whether servers send a cut message as asked.
+
+## D46 • Fetching one attachment over IMAP
+
+2026-12-24 • Research for saving attachments, nothing is approved or built. imap-next 0.3.4, imap-codec 2.0.0-alpha.10 and mail-parser 1.0.6 in a program of their own, against Dovecot 2.4.5 on loopback without TLS. 15 invented messages with 20 attachments. The program is not kept. High confidence for the library and Dovecot, none for other servers.
+
+**Four ways,** each compared with the original file, in pieces of at most 1000 KiB:
+
+|Way|Result|
+|---|---|
+|Ask for `BODYSTRUCTURE`, then `BODY.PEEK[n]`|20 of 20 the same|
+|Work out the number from the first 256 KiB, which Aether reads anyway, then `BODY.PEEK[n]`|18 of 20 the same. The other two were behind a longer attachment, so nothing was known about them yet|
+|Cut the attachment out of the whole message by position|19 of 20 the same. One 8bit file got an extra CR, a mistake of the trial. A file behind a long one costs everything before it|
+|`BINARY.PEEK[n]`, decoded by the server|never worked. Dovecot answers a piece with `BINARY[3]<0>`, and the library does not know the `<0>`|
+
+- The numbers were also right with a boundary used twice, no closing boundary, bare LF, six multiparts in each other and a forwarded message.
+- `BODY.PEEK[n.MIME]` gives the part's own header, so a wrong number can be noticed before anything is saved. For a number that does not exist, Dovecot sends an empty one. So parts behind a long attachment can be found by asking for the next number.
+- A file of 25 MiB took 37 requests and 35.9 MB, because base64 is a third longer.
+
+**`BODYSTRUCTURE` in the parser.** 24 of 45 answers written for this purpose were rejected. The next answer was always read correctly.
+
+- **Rejected:** a file name with UTF-8 in quotes, with a bare quote or backslash or with a line break, a forwarded message whose ENVELOPE has one of the faults in [D37](#d37--answers-the-parser-rejects), a multipart without parts, a disposition without its `NIL`, a size of `NIL`, and more than 6 multiparts in each other.
+- **Read:** UTF-8 with a length, name `NIL`, encoding `NIL`, size -1, and five messages forwarded in each other.
+- One rejected answer hides every attachment of its message, and Aether already shows them from its own reading.
+- Reports: [Zoho leaves out the quotes](https://help.zoho.com/portal/es/community/topic/bug-in-imap-server-protocol) of a Content-ID (undated, by a user). Seen in search results only and not opened: Exchange 2010, Yahoo, and [Stalwart](https://support.stalw.art/t/imap-bodystructure-returns-rfc-2047-decoded-mime-parameter-values-corrupting-attachment-filenames/1246), which decodes names.
+
+**Proposal:** use the number from our own reading, check it with `[n.MIME]`, and ask for the next number for parts behind a long attachment. No `BODYSTRUCTURE`. Reading the first 256 KiB again when a file is saved costs a little traffic and avoids a new schema version.
+
+**JMAP** needs `blobId`, which [the adapter](../../crates/daemon/src/mailbox/jmap.rs) does not ask for yet. Fastmail's download address is on `www.fastmailusercontent.com`, and an [example request](https://gist.github.com/timd/d34be1cfee9efb17723cfdd3786291e1) sends the login there. The [rule for where the secret may go](../design/connections.md) forbids that today. Changing it is a security decision for the user.
+
+Not covered: servers other than Dovecot, a connection that breaks in the middle, a server that sends another text the second time, JMAP downloads, and speed over a real network.
+
+**Checked again** on the same day by another session, with a new program and 15 other messages. Same parser, same Dovecot, loopback without TLS. The program is not kept.
+
+- **29 of 29 attachments were the same as the original,** with the number from the first 256 KiB and the header of the next number for what lies behind a long attachment. 7 of the 29 were found only by the second step. Among the messages: two photos of 3 MiB, a long picture inside the text part with two files behind it, a group of files behind a long file, a forwarded message, a signed one and a mail that is nothing but a file.
+- **How to look behind a long attachment:** ask for the next number beside the last part that was seen, and beside each group around it. An empty answer ends that level. If the answer is a group, look into it.
+- **Decoding in pieces** gave the same bytes with pieces of 1000 KiB and of 997 bytes. What the next piece completes has to be kept: up to 3 signs of base64, or the last line of quoted-printable.
+- **Traffic:** a file of 24 MiB and a small one behind it took 38 requests and 34.7 MB.
+
+High confidence for Dovecot, none for other servers.

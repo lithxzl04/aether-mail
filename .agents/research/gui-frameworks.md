@@ -110,3 +110,29 @@ webkit6 0.6.1 with WebKitGTK 2.54.3 on the development laptop, in an invisible s
 - 224 MB with the mail open and 282 MB after five of them. The pictures reached 1.8 to 2.0 GB in three runs, the grid 1.1 GB, and the nested tables 210 MB.
 
 Not covered: the mouse, a real newsletter, a faulty WebKit that breaks out of its sandbox, and other graphics drivers.
+
+# G5 • Opening links and saving files from the locked-down window • 2026-12-24
+
+A small program took the same steps as [main.rs](../../crates/window/src/main.rs) and called xdg-desktop-portal 1.22.1 on the development laptop under dwl. Only calls that show nothing were made. GTK 4.24.1 was read as source code, not run.
+
+|Process|Portal calls|A program it starts|
+|---|---|---|
+|Ordinary|work|has the network|
+|Own network, user and mount namespace|work|**has no network**|
+|Not dumpable|**refused**|has the network|
+|Both, as Aether's window|**refused**|**has no network**|
+|A helper started by such a window|work|has no network|
+
+- **Why:** the portal finds out who calls by opening `/proc/PID/root`. The kernel forbids that for a process that is not dumpable, which Aether sets against core dumps ([ADR-0006](../decisions/ADR-0006-lock-follow-ups.md)). Starting another program resets it, so the helper gets through. The error is `Portal operation not allowed: Unable to open /proc/…/root`.
+- **The version of the portal can still be read,** so GTK believes that it can use it. From its source: a [save dialog](https://gitlab.gnome.org/GNOME/gtk/-/blob/4.24.1/gtk/gtkfilechoosernativeportal.c) would then neither appear nor report an error, and `GtkUriLauncher` would fail.
+- **Saving:** `GDK_DEBUG=no-portals`, set before GTK starts, should bring GTK's own dialog. Not tried.
+- **Links:** a small helper that is given only the address and calls the portal. The portal then starts the browser, outside our namespace. The question whether it may was answered with yes (`SchemeSupported`). No browser was opened.
+- **Light or dark:** the portal's settings are refused too, so the window cannot follow the desktop that way. [PROJECT](../../PROJECT.md) asks for it.
+- **An external editor** started by the window has no network either. For most editors that is good, but some plugins need it.
+- `systemd-run --user` works from the locked-down window and starts programs with the network. So the namespace stops a mistake, but not a window that is taken over: whoever controls it can ask systemd to start anything. Whether WebKit's processes can reach the session bus too was not tested.
+
+High confidence for the table, medium for what follows from GTK's source.
+
+**Checked again** on the same day by another session, for the first four rows, with the same result.
+
+- **The order of the steps matters.** If the program is started again after it has its namespaces, the portal works although the process is not dumpable. **Do not do this:** any program of the user can then read the window's memory (`process_vm_readv` gave the text). In the order of [main.rs](../../crates/window/src/main.rs) that is refused. The kernel lets the owner of a namespace look into programs that were started inside it.
