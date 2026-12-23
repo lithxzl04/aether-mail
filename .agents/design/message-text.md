@@ -29,7 +29,7 @@ Changes of the user go before both, so a long download never holds back an archi
 
 If the text itself was cut, the window says so, and opening the message fetches more. The other way is to ask the server for the structure first and then for the right piece. That downloads less, but it needs two requests for each message, and the structure carries file names in the same form as `ENVELOPE`, whose answers our IMAP library rejects when a server gets them wrong ([D37](../research/protocol-trials.md#d37--answers-the-parser-rejects)). Structure answers themselves were not tried.
 
-Attachments are listed with name, type and size. Saving them comes later.
+Attachments are listed with name, type and size. Since [T57](../logs/index.md) they can be [saved](saving-attachments.md), and pictures that stand between the texts are listed too. Before, a mail with photos in its text did not name them, because the parser and JMAP count them as text.
 
 #### Fetching in detail
 
@@ -113,7 +113,7 @@ Schema v9 keeps the text apart from what the list needs, so a full scan does not
 
 ### 6. Not part of this
 
-Showing HTML, saving attachments, and conversations. HTML is next and needs WebKitGTK, which is approved ([ADR-0017](../decisions/ADR-0017-user-interface.md)). Until then such mail shows its text.
+Showing HTML, saving attachments, and conversations. The first two were built later ([HTML](user-interface.md#html-mail), [attachments](saving-attachments.md)).
 
 ## The questions, all answered with yes
 

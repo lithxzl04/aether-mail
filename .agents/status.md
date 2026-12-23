@@ -62,7 +62,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 
 The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). What it needs from the daemon is built ([ADR-0018](decisions/ADR-0018-reading-mail.md), [T43](logs/index.md)): the profile keeps sender, subject, time and mailboxes (schema v8), JMAP fills them in, and `mail.sock` answers questions from a second, read-only connection. While Aether is unlocked, any program of the user can read mail there. IMAP messages have a sender and a time too since [T50](logs/index.md).
 
-The text of real mail is fetched in the background after the list, and read with `mail-parser` ([ADR-0022](decisions/ADR-0022-message-text.md), [T51 and T52](logs/index.md)). The window says if it is cut off or still missing, fetches an opened message first, and lists the attachments ([T53](logs/index.md)). They cannot be saved yet, and HTML mail is shown as plain text. Damaged mail and broken connections were tried with local servers ([T54](logs/index.md)).
+The text of real mail is fetched in the background after the list, and read with `mail-parser` ([ADR-0022](decisions/ADR-0022-message-text.md), [T51 and T52](logs/index.md)). The window says if it is cut off or still missing, fetches an opened message first, and lists the attachments ([T53](logs/index.md)). Saving them and HTML mail came later, see below. Damaged mail and broken connections were tried with local servers ([T54](logs/index.md)).
 
 ## The first window • 2026-12-23
 
@@ -83,5 +83,9 @@ The window can show every mailbox of every account, move a message from the tras
 ## HTML mail • 2026-12-24
 
 The window shows HTML mail with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail), [measurements](research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)). A mail cannot run, load or open anything, and no name is looked up for it. `v` changes between HTML and text. WebKitGTK is 2.54.5, without the known faults of 2.54.3 ([T56](logs/index.md)). The trials with it also found that WebKit could live up to 5 seconds longer than the lock, which is corrected.
+
+## Saving attachments • 2026-12-24
+
+The window lists the attachments of an open message with `a` and saves them into the download folder ([ADR-0023](decisions/ADR-0023-saving-attachments.md), [T57](logs/index.md), [design](design/saving-attachments.md#built)). A download takes turns with changes, goes on after a broken connection, and leaves nothing behind when it is stopped or Aether is locked. A saved file is not encrypted. It worked against a local Dovecot and a local Stalwart ([D48](research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart)). Fastmail's own way was only imitated.
 
 Nothing is left to build before a first test account at a hosted provider. Connecting one needs the user's approval.

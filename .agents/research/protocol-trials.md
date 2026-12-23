@@ -823,3 +823,24 @@ High confidence for Dovecot, none for other servers.
 The agent sent Fastmail a few requests without a login and with invented IDs. No account was used.
 
 High confidence for Stalwart, medium for Fastmail, because it rests on one report and no account was tried.
+
+## D48 • Saving attachments at Dovecot and Stalwart
+
+2026-12-24 • Step 4 of [saving attachments](../design/saving-attachments.md#order-of-work). The program `aetherd` with an invented account, asked over `mail.sock` as the window asks. Dovecot 2.4.5 and Stalwart 0.15.5 with synthetic mail, in a network namespace with nothing but loopback. A small program in between speaks TLS and can hang up in the middle of an answer. For Stalwart it can also hide that the server has `Blob/get`, so that Aether uses the download address as it would at Fastmail. The scripts are in the local folder `.cargo/webkit-update/trials/files`.
+
+18 messages with 33 files: those of [D46](#d46--fetching-one-attachment-over-imap), a forwarded message that is longer than 256 KiB with a file behind it, photos between the texts, and one without files.
+
+||Dovecot, IMAP|Stalwart, `Blob/get`|Stalwart, download address|
+|---|---|---|---|
+|Files that equal the original|33 of 33|32 of 33|32 of 33|
+|Three breaks inside a file of 24 MiB|same file|same file|same file|
+|The server away for 3 s as well|same file|not tried|not tried|
+|A star that was set meanwhile reached the server|after 1.0 s|after 1.4 s|after 1.3 to 1.5 s|
+|The message was deleted meanwhile|`gone`|`gone`|`gone`|
+|From the lock command to the closed connection|4 ms|4 ms|4 ms|
+
+- **The one wrong file** is the last one of a message without its closing line. Stalwart hands it out as undecoded base64, 68,426 instead of 50,001 bytes, and says so in the list too.
+- **A number that does not exist** gets an empty answer from Dovecot, not an error. The window therefore calls an empty file of unknown length damaged.
+- **One file at the download address is one download,** 33 for 33 files, and four after three breaks.
+
+High confidence for these two servers, none for others. Not covered: a real network, Fastmail, a server that sends another text the second time, and files beyond 24 MiB.

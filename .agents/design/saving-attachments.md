@@ -1,6 +1,6 @@
-# Saving attachments • proposal • 2026-12-24
+# Saving attachments • 2026-12-24
 
-Not approved and not built. It follows [the text of a message](message-text.md), which lists attachments and never downloads them ([ADR-0022](../decisions/ADR-0022-message-text.md)). It adds to the [adapter contract](provider-interface.md) and to [mail.sock](ipc.md#mailsock). No new package and no new profile version are expected.
+Approved as recommended ([ADR-0023](../decisions/ADR-0023-saving-attachments.md)). All four steps are [built](#built). It follows [the text of a message](message-text.md), which lists attachments and never downloads them ([ADR-0022](../decisions/ADR-0022-message-text.md)). It adds to the [adapter contract](provider-interface.md) and to [mail.sock](ipc.md#mailsock). No new package and no new profile version are expected.
 
 ## Problem
 
@@ -81,3 +81,27 @@ Such a download is one long answer and not made of pieces. Aether reads it bit b
 2. The daemon and `mail.sock`: pieces between the other work, stopping, a lock in the middle.
 3. The window: the list, the file, its name and the messages. Tests for names and for files that already exist.
 4. A check against Dovecot and Stalwart, with broken connections and long files.
+
+## Built
+
+2026-12-24 • [T57](../logs/index.md), tried with Dovecot and Stalwart in [D48](../research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart). The code is in [text.rs](../../crates/daemon/src/mailbox/text.rs), both adapters, [reading.rs](../../crates/daemon/src/reading.rs) and [saving.rs](../../crates/window/src/saving.rs).
+
+What the proposal did not say:
+
+- **No state in the daemon.** A piece of base64 ends after a whole group of four signs, and quoted-printable after a whole line. So the place in the encoded text is all that the next piece needs, and the window keeps it. A download goes on after a broken connection, also if the daemon connected anew.
+- **The content is not inside the JSON,** but follows it as it is. As base64 it would be a third longer and need one more package.
+- **A request for a file takes turns.** Order in the account's task: changes, then an opened message, then one request for a file, then eight texts.
+- **The window tries again,** four times for a broken connection. The daemon answers after 70 seconds at the latest, also if the server does not.
+- **More than one file:** they wait in line, also from different messages. Closing the window or a lock stops all of them and deletes the unfinished one.
+- **Pictures between the texts are attachments too.** The parser and JMAP leave them out, and the first list of a phone's mail was therefore empty. Now everything counts that is not shown as text. The list above an open message has them as well, for mail that is fetched from now on.
+- **A damaged file** is one with gaps or wrong signs, with another length than the list said, or with nothing in it although its length was unknown. The last one is how Dovecot answers for a part that does not exist.
+- **At Fastmail's kind of server** the window's pieces are cut out of one long answer that the daemon keeps open between them. After a break it starts again and skips what is there already. A download that nobody asks for any more is dropped.
+
+Limits:
+
+- **After a crash** or a killed window, a hidden `.aether-….part` stays in the download folder. Nothing cleans it up.
+- **A file system without `RENAME_NOREPLACE`,** such as NFS, refuses the last step. The window then says that the file cannot be saved.
+- **One request for each part behind a long one,** because the next number has to be asked for.
+- **A mail without its last line at Stalwart:** its last attachment comes as undecoded base64. The server says so about its length too, so Aether cannot see it. Over IMAP it is right.
+- **Fastmail was never tried,** only a server that offers no `Blob/get`. The rule for its domain has a test of its own.
+- **Mail that was fetched before** keeps its old list above the text. The page with the attachments asks the server and is complete.

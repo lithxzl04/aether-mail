@@ -512,3 +512,20 @@ T56 • 2026-12-24 • WebKitGTK 2.54.5 and WebKit's end at a lock, at base 5dc3
 **Mistakes of the trial:** the first correction covered only the first mail after an unlock, which the crash trial showed. In one run most scripts did not start and the old logs were read. It was repeated with new logs that name the program they tested.
 
 Not covered: the mouse, and 2.54.6. That one appeared on the server on 2026-12-23. Its notes name several crashes, and no advisory.
+
+T57 • 2026-12-24 • [Saving attachments](../design/saving-attachments.md#built) (ADR-0023), at base 17e74ab.
+
+- `nix flake check` passed with 201 tests, one ignored as before. The derivation it built is the one of the committed code. In `nix develop`, fmt, clippy and the same 201 tests passed. `cargo audit` found no vulnerability, and only the known warning about chrono. No package was added.
+- **Real servers:** [D48](../research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart), Dovecot and Stalwart on loopback, with broken connections.
+- **The real window** on an invisible screen with the invented accounts and an invented home folder: one file, all files, a second file with the same name, a file called `../../.profile`, 20 MB while reading went on in other pages, `x`, a lock and closing the window in the middle. The contents were right, all files had mode 0600, and no unfinished file was left. A screen reader gets the list, "Saving" and the result.
+
+**Found on the way and corrected:**
+
+- **Pictures between the texts were missing in the list,** in both adapters and since T52. A phone's mail with photos named none of them.
+- **Closing the window while it saved** went on until the file was complete, because the window's end was noticed too late. Now it ends within about 0.1 s.
+- **The progress was hidden** for some seconds behind an older sentence.
+- **An empty answer for a part of unknown length** looked like a complete file. Now it is called damaged.
+
+**Mistakes of the trial:** zsh did not overwrite an old log and an old script, which looked like a new result twice. The first letter that was opened had no attachments.
+
+Not covered: Fastmail, any hosted provider, a real network, a full disk, a download folder on NFS, Orca itself and the mouse.

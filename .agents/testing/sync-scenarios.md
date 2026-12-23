@@ -8,7 +8,7 @@
 |Disconnect during page, kill before and after commit|data and cursor both advance or neither|
 |Concurrent flag, label, move and offline delete, partial copy|preserve independent changes, expose conflicts, no broad purge|
 |Partial recipient reject, lost final SMTP reply, kill before receipt commit|accepted and unknown recipients excluded from automatic retries|
-|Interrupted attachment, malformed nested MIME|no partial publication, bounded failure, no script or remote fetch|
+|Interrupted attachment, malformed nested MIME|no partial publication, bounded failure, no script or remote fetch ([D48](../research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart))|
 |Editor error and simultaneous draft update|both revisions recoverable|
 |DST gap, fold, moved exception, stale invitation|correct occurrence identity, no duplicate RSVP|
 |Simultaneous buffered bookings and duplicate request|one overlapping hold succeeds, stable receipt on replay, external conflict visible|
