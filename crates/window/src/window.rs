@@ -7,8 +7,8 @@ use crate::{
     show,
 };
 use aether_ipc::{
-    ARCHIVE, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, UNLOCK,
-    control, endpoint,
+    ARCHIVE, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, State,
+    Text, UNLOCK, control, endpoint,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
@@ -53,6 +53,9 @@ pub struct Window {
     sender: gtk::Label,
     subject: gtk::Label,
     date: gtk::Label,
+    attached: gtk::Label,
+    /// Says what is missing of the text.
+    about: gtk::Label,
     text: gtk::TextView,
     scrolled: gtk::ScrolledWindow,
     hints: gtk::Label,
@@ -75,6 +78,8 @@ pub struct Window {
     loading: Cell<bool>,
     /// The open message.
     open: Cell<Option<i64>>,
+    /// Whether more of its text may arrive.
+    partial: Cell<bool>,
     /// What was archived or deleted, the last one at the end.
     moved: RefCell<Vec<Row>>,
 }
@@ -96,6 +101,11 @@ async fn ask<T: Send + 'static>(
 ) -> io::Result<T> {
     let mail = mail.clone();
     elsewhere(move || question(&mut mail.lock().unwrap_or_else(PoisonError::into_inner))).await
+}
+
+/// Whether there may be more of it on the server.
+fn partial(text: &Text) -> bool {
+    matches!(text.state, State::Waiting | State::Cut)
 }
 
 fn label(class: &str) -> gtk::Label {
@@ -218,6 +228,8 @@ impl Window {
             sender: label("sender"),
             subject: label("subject"),
             date: label("quiet"),
+            attached: label("quiet"),
+            about: label("about"),
             text: gtk::TextView::builder()
                 .editable(false)
                 .cursor_visible(false)
@@ -237,6 +249,7 @@ impl Window {
             wanted: RefCell::default(),
             loading: Cell::new(false),
             open: Cell::new(None),
+            partial: Cell::new(false),
             moved: RefCell::default(),
         });
         this.arrange();
@@ -268,10 +281,14 @@ impl Window {
         let message = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
         header.add_css_class("header");
-        for label in [&self.subject, &self.sender, &self.date] {
+        for label in [&self.subject, &self.sender, &self.date, &self.attached] {
             header.append(label);
         }
+        self.attached.set_wrap(true);
+        self.attached.set_lines(3);
+        self.about.set_wrap(true);
         message.append(&header);
+        message.append(&self.about);
         self.scrolled.set_child(Some(&self.text));
         message.append(&self.scrolled);
 
@@ -298,6 +315,9 @@ impl Window {
         name(self.pass.upcast_ref(), "Passphrase");
         name(self.mailboxes.upcast_ref(), "Mailboxes");
         name(self.text.upcast_ref(), "Message");
+        // The text has the focus, and may be empty.
+        let about = gtk::accessible::Relation::DescribedBy(&[self.about.upcast_ref()]);
+        self.text.update_relation(&[about]);
     }
 
     fn connect(self: &Rc<Self>) {
@@ -592,6 +612,9 @@ impl Window {
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
             let shown = bound.into_iter().chain(self.open.get());
             shown.for_each(|id| self.want(id));
+            if self.partial.get() {
+                self.look_again(mail).await;
+            }
         }
     }
 
@@ -721,8 +744,13 @@ impl Window {
 
     fn close(&self) {
         self.open.set(None);
+        self.partial.set(false);
         for label in [&self.sender, &self.subject, &self.date] {
             label.set_text("");
+        }
+        for label in [&self.attached, &self.about] {
+            label.set_text("");
+            label.set_visible(false);
         }
         // A new buffer, because the old one could still undo. Not `None`, which crashes GTK 4.24
         // if a screen reader looked at the text.
@@ -988,7 +1016,15 @@ impl Window {
         self.open.set(Some(id));
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let question = move |mail: &mut Mail| Ok((mail.rows(&[id])?.pop(), mail.text(id)?));
+            let question = move |mail: &mut Mail| {
+                let (row, text) = (mail.rows(&[id])?.pop(), mail.text(id)?);
+                if let (Some(row), Some(text)) = (&row, &text)
+                    && partial(text)
+                {
+                    mail.fetch(row)?;
+                }
+                Ok((row, text))
+            };
             let answer = ask(&mail, question).await;
             // Meanwhile it may have been locked, or another message opened.
             if !this.is_current(&mail) || this.open.get() != Some(id) {
@@ -1016,17 +1052,70 @@ impl Window {
         });
     }
 
-    fn show_message(&self, row: &Row, text: &str) {
+    /// Shows more of the open message if it arrived.
+    async fn look_again(&self, mail: &Shared) {
+        let id = self.open.get();
+        let shown = id.and_then(|id| self.shown.borrow().get(&id).cloned());
+        let Some(shown) = shown else {
+            return;
+        };
+        let id = shown.id;
+        let question = move |mail: &mut Mail| Ok(mail.rows(&[id])?.pop().zip(mail.text(id)?));
+        let answer = ask(mail, question).await;
+        // The number of a message that is gone can be another one's.
+        if let Ok(Some((row, text))) = answer
+            && row.is(&shown)
+            && self.is_current(mail)
+            && self.open.get() == Some(id)
+        {
+            let before = self.about.text();
+            self.show_text(&row, &text);
+            match self.about.text() {
+                now if now == before => {}
+                now if now.is_empty() => self.announce("The text is here"),
+                now => self.announce(&now),
+            }
+        }
+    }
+
+    fn show_message(&self, row: &Row, text: &Text) {
         self.sender.set_text(&row.sender);
         self.subject.set_text(match row.subject.trim() {
             "" => "(no subject)",
             subject => subject,
         });
+        self.show_text(row, text);
+    }
+
+    fn show_text(&self, row: &Row, text: &Text) {
+        self.partial.set(partial(text));
+        // Before the text is there, IMAP gives nothing but the subject, which is above already.
+        let known = text.state == State::Waiting || text.state == State::Unreadable;
+        let body = match &*text.text {
+            subject if known && subject == row.subject => "",
+            body => body,
+        };
+        let above = [
+            (&self.attached, show::attachments(&text.attachments)),
+            (&self.about, show::about(text.state, body).to_owned()),
+        ];
+        for (label, line) in above {
+            label.set_visible(!line.is_empty());
+            label.set_text(&line);
+        }
         let buffer = self.text.buffer();
-        buffer.set_text(text);
-        // A screen reader starts reading here.
-        buffer.place_cursor(&buffer.start_iter());
-        self.scrolled.vadjustment().set_value(0.0);
+        let (start, mut end) = buffer.bounds();
+        let old = buffer.text(&start, &end, true);
+        match body.strip_prefix(&*old) {
+            // Whoever reads already stays where they are.
+            Some(more) if !old.is_empty() => buffer.insert(&mut end, more),
+            _ => {
+                buffer.set_text(body);
+                // A screen reader starts reading here.
+                buffer.place_cursor(&buffer.start_iter());
+                self.scrolled.vadjustment().set_value(0.0);
+            }
+        }
     }
 
     /// The line with the date, which also says whether the message is starred or unread.

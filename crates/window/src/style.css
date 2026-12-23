@@ -20,6 +20,7 @@ row:selected .quiet, row:selected .star { color: @on-accent; }
 .hints.said { color: @text; }
 .heading { padding: 6px 12px; font-weight: bold; background: @raised; }
 .header { padding: 12px; background: @raised; }
+.about { padding: 12px 12px 0 12px; color: @accent; }
 .subject { font-size: 1.2em; font-weight: bold; }
 .title { font-size: 1.4em; font-weight: bold; }
 .error { color: @error; }

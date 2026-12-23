@@ -184,8 +184,8 @@ impl Tasks {
         let events = self.outbox.events.clone();
         // Fails only if the storage thread is gone, which the first status reports.
         let _ = events.blocking_send(Event::State(account, "starting".into()));
-        let queued = self.desk.queued(account);
-        let task = mailbox::sync(account, mailbox, events, queued, submission);
+        let wishes = self.desk.wishes(account);
+        let task = mailbox::sync(account, mailbox, events, wishes, submission);
         self.tasks.push(Box::pin(task));
     }
 }

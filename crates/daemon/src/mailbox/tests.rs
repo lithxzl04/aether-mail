@@ -5,7 +5,7 @@ use crate::smtp::Smtp;
 use aether_storage::Operation;
 use std::{
     collections::BTreeSet,
-    sync::{Mutex, PoisonError},
+    sync::{PoisonError, atomic::AtomicUsize},
     thread::{self, JoinHandle},
 };
 
@@ -17,6 +17,8 @@ struct Bench {
     events: Option<mpsc::Sender<Event>>,
     requests: std::sync::mpsc::Sender<outbox::Request>,
     states: Arc<Mutex<Vec<String>>>,
+    /// How many steps were not told to the window.
+    quiet: Arc<AtomicUsize>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -29,6 +31,8 @@ impl Bench {
         let (events, mut rx) = mpsc::channel(8);
         let states = Arc::new(Mutex::new(Vec::new()));
         let shown = states.clone();
+        let quiet = Arc::new(AtomicUsize::new(0));
+        let silent = quiet.clone();
         let (requests, inbox) = std::sync::mpsc::channel();
         let mut queue = outbox::Queue::new(inbox, Arc::new(Mutex::new(())));
         let writer = thread::spawn(move || {
@@ -36,7 +40,11 @@ impl Bench {
                 while queue.step(&mut store) {}
                 match event {
                     Event::Wake => {}
-                    Event::Store(job) | Event::Quiet(job) => job(&mut store),
+                    Event::Store(job) => job(&mut store),
+                    Event::Quiet(job) => {
+                        silent.fetch_add(1, Ordering::SeqCst);
+                        job(&mut store);
+                    }
                     Event::State(_, state) => shown.lock().unwrap().push(state),
                     _ => unreachable!(),
                 }
@@ -47,6 +55,7 @@ impl Bench {
             events: Some(events),
             requests,
             states,
+            quiet,
             writer: Some(writer),
         }
     }
@@ -781,7 +790,7 @@ fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
         ..Script::default()
     };
     let calls = script.calls.clone();
-    let queued = Arc::new(Notify::new());
+    let queued = Arc::<Wishes>::default();
     let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
     let user = async {
         while bench.states().is_empty() {
@@ -800,7 +809,7 @@ fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
             })
             .await
             .unwrap();
-            queued.notify_one();
+            queued.change();
         }
         loop {
             let marks = db.ask(|store| {
@@ -862,9 +871,13 @@ impl<F: FnMut(&[String]) -> Bodies + Send + 'static> Mailbox for Shelf<F> {
         unreachable!()
     }
 
-    async fn bodies(&mut self, _: &str, ids: &[String], _: u32) -> Bodies {
+    async fn bodies(&mut self, _: &str, ids: &[String], limit: u32) -> Bodies {
         sleep(Duration::from_millis(20)).await;
-        self.calls.lock().unwrap().push(ids.join(" "));
+        let open = if limit == TEXT_BYTES { "" } else { "open " };
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{open}{}", ids.join(" ")));
         (self.give)(ids)
     }
 
@@ -925,7 +938,7 @@ async fn fetch_all(
     while !texts.folders.is_empty() {
         match fetch(db, mailbox, texts).await {
             Ok(()) => {}
-            Err(Stop::Server(Failure::Interrupted)) => failures += 1,
+            Err(Stop::Server(_)) => failures += 1,
             Err(stop) => panic!("{stop:?}"),
         }
     }
@@ -953,7 +966,7 @@ fn texts_come_newest_first_and_one_bad_message_stops_nothing() {
         let mut texts = Texts::default();
         run(async {
             let (failures, left) = fetch_all(&db, 20, &mut shelf, &mut texts).await;
-            assert_eq!(failures, if interrupts { TRIES } else { 0 });
+            assert_eq!(failures, TRIES);
             assert_eq!(left, ["m13"]);
             let span = |a: u32, b: u32| {
                 let ids = (b..=a).rev().map(|n| format!("m{n:02}"));
@@ -1015,7 +1028,7 @@ fn a_change_goes_before_the_remaining_texts() {
         give: |ids: &[String]| Ok(ids.iter().map(body).collect()),
         calls: calls.clone(),
     };
-    let queued = Arc::new(Notify::new());
+    let queued = Arc::<Wishes>::default();
     run(async {
         let scope = list(&db, 90).await;
         let task = sync(1, shelf, events, queued.clone(), None::<(Smtp, Outbox)>);
@@ -1031,7 +1044,7 @@ fn a_change_goes_before_the_remaining_texts() {
         db.ask(move |store| store.set_flag(scope, &star))
             .await
             .unwrap();
-        queued.notify_one();
+        queued.change();
         let done = async {
             while !db
                 .ask(move |store| store.textless(scope, 1))
@@ -1048,6 +1061,81 @@ fn a_change_goes_before_the_remaining_texts() {
     let calls = calls.lock().unwrap();
     let place = calls.iter().position(|call| call == "write m01").unwrap();
     assert!(place <= 3 && calls.len() == 13, "{calls:?}");
+}
+
+#[test]
+fn an_opened_message_goes_first_and_the_window_is_told() {
+    let bench = Bench::new();
+    let (db, events) = (bench.db(1), bench.events());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failures = 0;
+    let shelf = Shelf {
+        give: move |ids: &[String]| {
+            // The server fails at one of them, first by hanging up.
+            if ids.iter().any(|id| id == "m03") {
+                failures += 1;
+                return Err(match failures {
+                    1 => Failure::Interrupted,
+                    _ => Failure::Protocol,
+                });
+            }
+            let body = |id: &String| (id.clone(), Body::Raw(format!("\r\n{id}").into(), true));
+            Ok(ids.iter().map(body).collect())
+        },
+        calls: calls.clone(),
+    };
+    let wishes = Arc::<Wishes>::default();
+    run(async {
+        let scope = list(&db, 90).await;
+        let task = sync(1, shelf, events, wishes.clone(), None::<(Smtp, Outbox)>);
+        let task = tokio::spawn(task);
+        let made = |least: usize| {
+            let calls = calls.clone();
+            async move {
+                while calls.lock().unwrap().len() < least {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        made(1).await;
+        for id in ["m01", "m02", "m02", "zz"] {
+            wishes.open(scope, id.into());
+        }
+        made(4).await;
+        // As much as possible of it was fetched already.
+        wishes.open(scope, "m01".into());
+        wishes.open(scope, "m03".into());
+        let done = async {
+            let failed = |calls: &[String]| calls.iter().filter(|c| *c == "open m03").count();
+            while failed(&calls.lock().unwrap()) < TRIES as usize {
+                sleep(Duration::from_millis(5)).await;
+            }
+            while !db
+                .ask(move |store| store.textless(scope, 2))
+                .await
+                .is_ok_and(|left| left == ["m03"])
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(POLL / 2, done).await.expect("no progress");
+        task.abort();
+    });
+    let calls = calls.lock().unwrap();
+    let opened: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("open"))
+        .collect();
+    let place = |call: &str| calls.iter().position(|other| other == call).unwrap();
+    // The last one that was opened comes first.
+    assert_eq!(place("open m02") + 1, place("open m01"), "{calls:?}");
+    assert!(place("open m01") <= 3, "{calls:?}");
+    assert_eq!(opened.len(), 2 + TRIES as usize, "{calls:?}");
+    // Nobody sees the others.
+    assert_eq!(
+        bench.quiet.load(Ordering::SeqCst),
+        calls.len() - opened.len()
+    );
 }
 
 #[test]
@@ -1073,7 +1161,7 @@ fn a_move_waits_until_it_may_be_sent() {
         let calls = calls.lock().unwrap();
         calls.iter().filter(|c| *c != "page").cloned().collect()
     };
-    let queued = Arc::new(Notify::new());
+    let queued = Arc::<Wishes>::default();
     let took = run(async {
         round(&db, &mut script).await.unwrap();
         assert_eq!(
@@ -1113,7 +1201,7 @@ fn a_move_waits_until_it_may_be_sent() {
         }
         let start = Instant::now();
         move_to_archive("b", SETTLE * 2).await.unwrap();
-        queued.notify_one();
+        queued.change();
         while sent().len() < 2 {
             sleep(Duration::from_millis(5)).await;
         }

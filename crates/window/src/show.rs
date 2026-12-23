@@ -1,5 +1,6 @@
 //! How senders and times look.
-use gtk4::glib::DateTime;
+use aether_ipc::{Attachment, State};
+use gtk4::glib::{DateTime, format_size};
 
 /// The name in `Name <address>`, or the address if there is none. A sender can choose any name,
 /// so the open message shows both.
@@ -46,9 +47,52 @@ fn local<E>(
     text.map(String::from).unwrap_or_default()
 }
 
+/// What the user has to know about the text below, or nothing.
+pub fn about(state: State, text: &str) -> &'static str {
+    match state {
+        State::Waiting => "The text of this message is not here yet.",
+        State::Unreadable => "The text of this message cannot be read.",
+        State::Cut => "This message is cut off. Only its beginning is here.",
+        State::Whole if text.trim().is_empty() => "This message has no text.",
+        State::Whole => "",
+    }
+}
+
+/// The attachments in one line, or nothing.
+pub fn attachments(all: &[Attachment]) -> String {
+    let each = all.iter().map(|Attachment { name, kind, size }| {
+        let name = if name.is_empty() { kind } else { name };
+        match size {
+            Some(size) => format!("{name} ({})", format_size(*size)),
+            None => format!("{name}, and maybe more"),
+        }
+    });
+    match each.collect::<Vec<_>>().join(", ") {
+        all if all.is_empty() => all,
+        all => format!("Attached: {all}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_fit_in_a_line() {
+        let one = |name: &str, size| Attachment {
+            name: name.into(),
+            kind: "image/png".into(),
+            size,
+        };
+        assert_eq!(attachments(&[]), "");
+        let line = attachments(&[one("a.png", Some(2_100_000)), one("", None)]);
+        assert_eq!(
+            line,
+            "Attached: a.png (2.1\u{a0}MB), image/png, and maybe more"
+        );
+        assert_eq!(about(State::Whole, "a"), "");
+        assert_ne!(about(State::Whole, " \n"), "");
+    }
     use gtk4::glib::TimeZone;
 
     #[test]

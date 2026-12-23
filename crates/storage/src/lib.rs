@@ -24,7 +24,7 @@ pub use outbox::{
     Resolution, Submission,
 };
 pub use profile::RecoveryKey;
-pub use read::{Listed, Reader, Row, Spot};
+pub use read::{Listed, Reader, Row, Shown, Spot, State};
 pub use sync::{Change, Envelope, Marks, Operation, OperationState, Page, Place, Refusal};
 
 pub struct Store {

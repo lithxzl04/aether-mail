@@ -1,7 +1,7 @@
 //! A second, read-only connection to an unlocked profile, so that a list never waits for the
 //! storage thread (ADR-0018). It sees what is committed, and only what the scopes have published.
 use crate::{
-    Envelope, Error, Interrupter, Result,
+    Attachment, Envelope, Error, Interrupter, Result,
     flag::{overlay, waiting},
     moving::hidden,
     sync::split,
@@ -31,6 +31,25 @@ pub struct Listed {
 /// Where a message stands in an order: when it was received, and its number. A number can be used
 /// again for another message, so it is only good for showing one.
 pub type Spot = (i64, i64);
+
+/// How much of a message's text is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// It was not fetched yet.
+    Waiting,
+    Whole,
+    /// Only its beginning.
+    Cut,
+    Unreadable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// If it is `Waiting` or `Unreadable`, what came with the list.
+    pub text: String,
+    pub state: State,
+    pub attachments: Vec<Attachment>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Row {
@@ -183,17 +202,45 @@ impl Reader {
         )?)
     }
 
-    /// The text of a message, or `None` if it is gone. Until that is fetched, it is what came with
-    /// the list.
-    pub fn text(&self, message: i64) -> Result<Option<String>> {
-        let mut stmt = self.db.prepare(
-            "SELECT coalesce(c.body,t.body) FROM message_text t JOIN message m ON local_id=t.message
+    /// What there is to read of a message, or `None` if it is gone.
+    pub fn text(&self, message: i64) -> Result<Option<Shown>> {
+        // Both questions have to see the same state.
+        let tx = self.db.unchecked_transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT coalesce(c.body,t.body),c.id,c.body IS NULL,c.cut
+            FROM message_text t JOIN message m ON local_id=t.message
             LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
             AND c.remote_id=m.remote_id
             JOIN scope s ON s.account=m.account AND s.id=m.scope
             WHERE local_id=? AND born<=visible AND seen>=visible",
         )?;
-        Ok(stmt.query_row([message], |r| r.get(0)).optional()?)
+        let found = stmt.query_row([message], |r| {
+            let content: Option<i64> = r.get(1)?;
+            let state = match content {
+                None => State::Waiting,
+                Some(_) if r.get(2)? => State::Unreadable,
+                Some(_) if r.get(3)? => State::Cut,
+                Some(_) => State::Whole,
+            };
+            Ok((r.get(0)?, state, content))
+        });
+        let Some((text, state, content)) = found.optional()? else {
+            return Ok(None);
+        };
+        let mut stmt =
+            tx.prepare("SELECT name,kind,size FROM attachment WHERE content=? ORDER BY ordinal")?;
+        let attachments = stmt.query_map([content], |r| {
+            Ok(Attachment {
+                name: r.get(0)?,
+                kind: r.get(1)?,
+                size: u64::try_from(r.get::<_, i64>(2)?).ok(),
+            })
+        })?;
+        Ok(Some(Shown {
+            text,
+            state,
+            attachments: attachments.collect::<rusqlite::Result<_>>()?,
+        }))
     }
 }
 
@@ -324,24 +371,43 @@ mod tests {
             [(ids[1], 2, "s0", "t0", 40), (ids[0], 1, "s0", "t0", 50)]
         );
         assert!(rows[0].flags.contains("$seen"));
-        assert_eq!(reader.text(ids[6]).unwrap().as_deref(), Some("t1"));
+        let shown = |text: &str, state, attachments: &[Attachment]| {
+            let (text, attachments) = (text.to_owned(), attachments.to_vec());
+            Ok(Some(Shown {
+                text,
+                state,
+                attachments,
+            }))
+        };
+        assert_eq!(reader.text(ids[6]), shown("t1", State::Waiting, &[]));
         assert_eq!(reader.text(999).unwrap(), None);
         let row = reader.rows(&[ids[6]]).unwrap().remove(0);
         let scope = Scope {
             account: row.account,
             id: row.folder,
         };
-        let text = Text {
-            body: "whole".into(),
+        let files = [("a.png", Some(9)), ("b.pdf", None)].map(|(name, size)| Attachment {
+            name: name.into(),
+            kind: "x/y".into(),
+            size,
+        });
+        let text = |body: &str, cut| Text {
+            body: body.into(),
+            cut,
+            attachments: files.to_vec(),
             ..Text::default()
         };
-        for text in [None, Some(&text)] {
-            // One that cannot be read shows what came with the list.
-            let shown = text.map_or("t1", |text| &text.body);
-            store
-                .keep_text(scope, &row.remote, text, Duration::ZERO, false)
-                .unwrap();
-            assert_eq!(reader.text(ids[6]).unwrap().as_deref(), Some(shown));
+        // One that cannot be read shows what came with the list, and can be read later.
+        for (new, text, state) in [
+            (None, "t1", State::Unreadable),
+            (Some(text("half", true)), "half", State::Cut),
+            (None, "half", State::Cut),
+            (Some(text("whole", false)), "whole", State::Whole),
+        ] {
+            let kept = store.keep_text(scope, &row.remote, new.as_ref(), Duration::ZERO, false);
+            assert_eq!(kept, Ok(true));
+            let files = if text == "t1" { &[][..] } else { &files };
+            assert_eq!(reader.text(ids[6]), shown(text, state, files));
         }
     }
 

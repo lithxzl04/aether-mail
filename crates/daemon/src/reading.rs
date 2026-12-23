@@ -7,14 +7,15 @@
 //! has one question and one answer at a time.
 use crate::{
     hold,
-    mailbox::{HOLD, Job},
+    mailbox::{HOLD, Job, Wishes},
     outbox::since_1970,
     session::Event,
 };
 use aether_core::Scope;
 use aether_ipc::{SEEN, STARRED, invalid, receive, send};
 use aether_storage::{
-    Asked, Error, Goal, Interrupter, Listed, Move, Mutation, Reader, Row, Spot, Store,
+    Asked, Attachment, Error, Goal, Interrupter, Listed, Move, Mutation, Reader, Row, Shown, Spot,
+    State, Store,
 };
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -34,7 +35,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 const CLIENTS: usize = 4;
 const QUESTION: usize = 64 * 1024;
@@ -56,7 +57,7 @@ pub struct Desk {
     /// To the storage thread, the only one that writes.
     events: mpsc::Sender<Event>,
     /// Wakes the task of an account.
-    queued: Mutex<BTreeMap<u64, Arc<Notify>>>,
+    wishes: Mutex<BTreeMap<u64, Arc<Wishes>>>,
 }
 
 struct Client {
@@ -125,6 +126,24 @@ fn row(row: Row) -> Value {
         "subject":envelope.subject,"received":envelope.received,"flags":flags})
 }
 
+fn shown(shown: Shown) -> Value {
+    let Shown {
+        text,
+        state,
+        attachments,
+    } = shown;
+    let state = match state {
+        State::Waiting => "waiting",
+        State::Whole => "whole",
+        State::Cut => "cut",
+        State::Unreadable => "unreadable",
+    };
+    let attachments = attachments
+        .into_iter()
+        .map(|Attachment { name, kind, size }| json!({"name":name,"kind":kind,"size":size}));
+    json!({"text":text,"state":state,"attachments":attachments.collect::<Vec<_>>()})
+}
+
 impl Desk {
     pub fn new(reader: Reader, events: mpsc::Sender<Event>) -> Self {
         Self {
@@ -133,13 +152,13 @@ impl Desk {
             clients: Mutex::new(Some(BTreeMap::new())),
             revision: AtomicU64::new(0),
             events,
-            queued: Mutex::default(),
+            wishes: Mutex::default(),
         }
     }
 
-    /// Wakes whoever sends the account's changes once one is queued.
-    pub fn queued(&self, account: u64) -> Arc<Notify> {
-        hold(&self.queued).entry(account).or_default().clone()
+    /// Tells the account's task what the user wants.
+    pub fn wishes(&self, account: u64) -> Arc<Wishes> {
+        hold(&self.wishes).entry(account).or_default().clone()
     }
 
     /// Serves a client whose user was checked, on a thread of its own.
@@ -213,6 +232,7 @@ impl Desk {
                     Some(since) => Ok(self.change(since, socket, woken, &mut told)?),
                     None => Err(Fault::Invalid),
                 },
+                Some("fetch") => self.fetch(&question),
                 Some("flag") => self.flag(&question),
                 Some("move") => self.relocate(&question),
                 Some("destroy") => self.destroy(&question),
@@ -273,9 +293,18 @@ impl Desk {
     }
 
     fn wake(&self, account: u64) {
-        if let Some(queued) = hold(&self.queued).get(&account) {
-            queued.notify_one();
+        if let Some(wishes) = hold(&self.wishes).get(&account) {
+            wishes.change();
         }
+    }
+
+    /// The user looks at a message whose text is not all there.
+    fn fetch(&self, question: &Value) -> Answer {
+        let (scope, id) = message(question)?;
+        if let Some(wishes) = hold(&self.wishes).get(&scope.account) {
+            wishes.open(scope, id);
+        }
+        Ok(json!({}))
     }
 
     fn flag(&self, question: &Value) -> Answer {
@@ -369,7 +398,7 @@ impl Desk {
             }
             Some("text") => {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
-                json!({"text":reader.text(message)?})
+                reader.text(message)?.map_or(json!({"text":null}), shown)
             }
             _ => return Err(Fault::Invalid),
         })
@@ -474,7 +503,17 @@ mod tests {
             "flags":["$seen"]});
         assert_eq!(rows, json!({"rows":[row]}));
         let text = peer.get(json!({"ask":"text","message":new}));
-        assert_eq!(text, json!({"text":"line\nline"}));
+        let expected = json!({"text":"line\nline","state":"waiting","attachments":[]});
+        assert_eq!(text, expected);
+        // Without a task for the account nobody fetches it.
+        let fetch = json!({"ask":"fetch","account":7,"folder":1,"remote":"2"});
+        assert_eq!(peer.get(fetch.clone()), json!({}));
+        let wishes = desk.wishes(7);
+        assert_eq!(wishes.take_opened(), None);
+        assert_eq!(peer.get(fetch), json!({}));
+        let scope = Scope { account: 7, id: 1 };
+        assert_eq!(wishes.take_opened(), Some((scope, "2".into())));
+        assert!(!wishes.take_change());
         let gone = peer.get(json!({"ask":"text","message":999}));
         assert_eq!(gone, json!({"text":null}));
 
@@ -489,6 +528,7 @@ mod tests {
             json!({"ask":"rows","messages":vec![1; ROWS + 1]}),
             json!({"ask":"rows","messages":[1.5]}),
             json!({"ask":"text"}),
+            json!({"ask":"fetch","account":7}),
             json!({"ask":"change","since":-1}),
             json!({"ask":"flag"}),
             wish("$deleted", json!(true)),
@@ -519,7 +559,7 @@ mod tests {
     fn a_change_is_stored_shown_and_wakes_its_account() {
         let (_tmp, _writer, desk) = desk();
         let mut peer = Peer::new(&desk);
-        let woken = |account| std::pin::pin!(desk.queued(account).notified()).enable();
+        let woken = |account| desk.wishes(account).take_change();
         let mailbox = peer.get(json!({"ask":"mailboxes"}))["mailboxes"][0]["id"].clone();
         let order = peer.get(json!({"ask":"order","mailboxes":[mailbox]}));
         let old = order["messages"][1].clone();
@@ -562,7 +602,7 @@ mod tests {
     fn a_move_hides_the_message_and_can_be_taken_back() {
         let (_tmp, _writer, desk) = desk();
         let mut peer = Peer::new(&desk);
-        let woken = || std::pin::pin!(desk.queued(7).notified()).enable();
+        let woken = || desk.wishes(7).take_change();
         let mailbox = peer.get(json!({"ask":"mailboxes"}))["mailboxes"][0]["id"].clone();
         let order = json!({"ask":"order","mailboxes":[mailbox]});
         let all = peer.get(order.clone())["messages"].clone();

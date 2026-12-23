@@ -50,7 +50,8 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"mailboxes"}`|`revision`, `accounts` with `id` and `address`, `mailboxes` with `id`, `account`, `name` and `role`, `refused` with `count` and `last` for the changes that were given up|
 |`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null|
 |`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `folder`, `remote`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
-|`{"ask":"text","message":5}`|`text`, or null if it is gone. Until the text was fetched, it is the subject, or a short preview over JMAP|
+|`{"ask":"text","message":5}`|`text`, or null if it is gone. `state` is `waiting` (not fetched yet), `whole`, `cut` or `unreadable`. If it is `waiting` or `unreadable`, `text` is the subject, or a short preview over JMAP. `attachments` have `name`, `kind` and `size`, which is null for one that was cut off. Then more may follow|
+|`{"ask":"fetch","account":1,"folder":2,"remote":"…"}`|`{}`. Fetches more of a message that is `waiting` or `cut`, before the others. `change` tells when it is there, unless it cannot be fetched|
 |`{"ask":"change","since":7}`|`revision`, as soon as it is not 7, at most twice a second|
 |`{"ask":"flag","account":1,"folder":2,"remote":"…","flag":"$seen","on":true}`|`stored`, once the change cannot get lost any more. False if the message is gone. Only `$seen` and `$flagged`|
 |`{"ask":"move","account":1,"folder":2,"remote":"…","to":"trash"}`|`stored`, once the move cannot get lost any more. It is sent 10 seconds later. False if the message is gone. Also false, with the number of `folders`, if the account has no trash or more than one folder for it. `to` is `archive`, `trash` or, only for a message in one of those two, `inbox`|

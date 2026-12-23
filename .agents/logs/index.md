@@ -450,3 +450,16 @@ T52 • 2026-12-23 • [Fetching and reading texts](../design/message-text.md#fe
 **What did not become readable:** a text behind an attachment of more than 256 KiB, and the message with the broken structure. Both show an empty text.
 
 Not covered: a slow or metered connection, a mailbox with many large attachments ([limit](../design/message-text.md#fetching-in-detail)), and any hosted provider.
+
+T53 • 2026-12-23 • [An opened message](../design/message-text.md#an-opened-message), step 4 of ADR-0022 at base f6e13b7.
+
+- `nix flake check` passed on the same source, with 188 tests.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 188 tests passed. No new package.
+- 19 of 19 planted faults were noticed. One of them, a `fetch` that does nothing, only after a test for it was added.
+- **The real window** on an invisible screen, with local Dovecot 2.4.5 and a program in between that held back the requests for texts: "not here yet" until the text arrived, a text of 0.7 MB that was cut off and then whole while the window stayed at line 33, one of 2 MB that stays cut off, a damaged and an empty message, a large attachment without a size, and a file name with a hidden sign that turns the direction, which showed its real ending. A screen reader was told that the text arrived.
+
+**Corrected from step 3:** every IMAP message above 256 KiB counted as cut off, also if only an attachment was. The window would have said that above most texts with a large attachment. Now it depends on the part in which the end is missing.
+
+**A mistake of the trial:** the program in between closed every connection that was silent for 5 seconds. That looked as if a request for many messages failed. Answers of 2 MiB arrive in one piece.
+
+Not covered: the window with JMAP, a slow connection, and any hosted provider.

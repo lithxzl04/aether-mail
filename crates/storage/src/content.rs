@@ -13,7 +13,7 @@ const KEEP_HTML: i64 = 90 * 24 * 60 * 60;
 pub struct Text {
     pub body: String,
     pub html: Option<String>,
-    /// The message was longer than what was fetched, so anything here may be incomplete.
+    /// The text is longer than what was fetched.
     pub cut: bool,
     pub attachments: Vec<Attachment>,
 }
@@ -24,7 +24,8 @@ pub struct Attachment {
     pub name: String,
     /// Its media type, such as `image/png`.
     pub kind: String,
-    pub size: u64,
+    /// `None` if the message was cut off inside it. Then more of them may follow.
+    pub size: Option<u64>,
 }
 
 pub(crate) const TEXTLESS: &str = "SELECT m.remote_id FROM scope s JOIN message m
@@ -43,6 +44,21 @@ impl Store {
         let key = params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), limit];
         let ids = stmt.query_map(key, |r| r.get(0))?;
         Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The folder of a message whose text was not fetched yet or is cut off. `None` if there is
+    /// nothing more to fetch.
+    pub fn lacking(&self, scope: Scope, id: &str) -> Result<Option<String>> {
+        let folder = self.db.query_row(
+            "SELECT s.remote FROM scope s JOIN message m ON m.account=s.account AND m.scope=s.id
+            LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
+            AND c.remote_id=m.remote_id
+            WHERE s.account=? AND s.id=? AND m.remote_id=? AND (m.fetched=0 OR c.cut=1)
+            AND m.born<=s.visible AND +m.seen>=s.visible",
+            params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
+            |r| r.get(0),
+        );
+        Ok(folder.optional()?.flatten())
     }
 
     /// Keeps the text of a message in place of an earlier one. `None` says that it cannot be
@@ -108,7 +124,8 @@ impl Store {
         }
         let attachments = text.map_or(&[][..], |text| &text.attachments);
         for (ordinal, Attachment { name, kind, size }) in attachments.iter().enumerate() {
-            let size = i64::try_from(*size).map_err(|_| Error::InvalidInput)?;
+            let size = size.map_or(Ok(-1), i64::try_from);
+            let size = size.map_err(|_| Error::InvalidInput)?;
             tx.execute(
                 "INSERT INTO attachment VALUES(?,?,?,?,?)",
                 params![row, ordinal as i64, name, kind, size],
@@ -141,7 +158,7 @@ mod tests {
             attachments: vec![Attachment {
                 name: "a.png".into(),
                 kind: "image/png".into(),
-                size: 9,
+                size: Some(9),
             }],
         }
     }
@@ -212,6 +229,16 @@ mod tests {
         }
         // One that cannot be read is not tried again.
         assert_eq!(store.keep_text(scope, "c", None, now, false), Ok(true));
+        // More of a message can only be fetched if it is new or was cut off.
+        let cut = Text {
+            cut: true,
+            ..text("walrus")
+        };
+        for (id, folder) in [("a", Some("INBOX")), ("b", None), ("c", None), ("zz", None)] {
+            assert_eq!(store.lacking(scope, id).unwrap().as_deref(), folder, "{id}");
+        }
+        assert_eq!(store.keep_text(scope, "b", Some(&cut), now, true), Ok(true));
+        assert_eq!(store.lacking(scope, "b").unwrap().unwrap(), "INBOX");
         assert_eq!(store.textless(scope, 9).unwrap(), ["a"]);
         assert_eq!(store.textless(other, 9).unwrap(), ["b"]);
         assert_eq!(
@@ -287,7 +314,7 @@ mod tests {
 
         // Nothing stays of a text that cannot be stored.
         let mut huge = text("third");
-        huge.attachments[0].size = u64::MAX;
+        huge.attachments[0].size = Some(u64::MAX);
         let refused = store.keep_text(scope, "a", Some(&huge), now, false);
         assert_eq!(refused, Err(Error::InvalidInput));
         assert_eq!(store.search(scope, "second").unwrap(), ["a"]);

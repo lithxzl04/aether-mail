@@ -97,6 +97,35 @@ pub struct Row {
     pub flags: Vec<String>,
 }
 
+/// How much of a message's text is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    /// It was not fetched yet.
+    Waiting,
+    Whole,
+    /// Only its beginning.
+    Cut,
+    /// The server has no text of it, or not one that Aether can read.
+    Unreadable,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    /// Its media type, such as `image/png`.
+    pub kind: String,
+    /// `None` if only its beginning was fetched. Then more of them may follow.
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Text {
+    /// If it is `Waiting` or `Unreadable`, what came with the list: the subject or a preview.
+    pub text: String,
+    pub state: State,
+    pub attachments: Vec<Attachment>,
+}
+
 /// What became of a request to move a message.
 #[derive(Debug, PartialEq)]
 pub enum Moved {
@@ -225,10 +254,36 @@ impl Mail {
     }
 
     /// `None` if the message is gone.
-    pub fn text(&mut self, message: i64) -> io::Result<Option<String>> {
+    pub fn text(&mut self, message: i64) -> io::Result<Option<Text>> {
         let answer = self.get(&json!({"ask":"text","message":message}))?;
-        let body = &answer["text"];
-        (!body.is_null()).then(|| text(body)).transpose()
+        if answer["text"].is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Text {
+            text: text(&answer["text"])?,
+            state: match answer["state"].as_str() {
+                Some("waiting") => State::Waiting,
+                Some("whole") => State::Whole,
+                Some("cut") => State::Cut,
+                Some("unreadable") => State::Unreadable,
+                _ => return Err(invalid()),
+            },
+            attachments: list(&answer["attachments"], |one| {
+                Ok(Attachment {
+                    name: text(&one["name"])?,
+                    kind: text(&one["kind"])?,
+                    size: one["size"].as_u64(),
+                })
+            })?,
+        }))
+    }
+
+    /// Asks for more of a message that the user opened while its text is [`State::Waiting`] or
+    /// [`State::Cut`]. [`change`](Self::change) returns once more is there.
+    pub fn fetch(&mut self, row: &Row) -> io::Result<()> {
+        let question = json!({"ask":"fetch","account":row.account,"folder":row.folder,
+            "remote":row.remote});
+        self.get(&question).map(drop)
     }
 
     /// Sets or clears [`SEEN`] or [`STARRED`]. The daemon keeps the change until the server has
@@ -333,7 +388,9 @@ mod tests {
             json!({"rows":[row]}),
             json!({"rows":[wrong]}),
             json!({"text":null}),
-            json!({"text":"\0"}),
+            json!({"text":"\0","state":"cut","attachments":[
+                {"name":"a\0","kind":"b/c","size":7},{"name":"","kind":"","size":null}]}),
+            json!({"text":"","state":"else","attachments":[]}),
             json!({"error":"busy"}),
             json!({"something":"else"}),
             json!({"stored":true}),
@@ -342,6 +399,7 @@ mod tests {
             json!({"stored":false,"folders":0}),
             json!({"undone":false}),
             json!({"stored":true}),
+            json!({}),
         ]);
         let rows = mail.rows(&[1]).unwrap();
         assert_eq!(
@@ -350,7 +408,18 @@ mod tests {
         );
         assert!(mail.rows(&[1]).is_err());
         assert_eq!(mail.text(1).unwrap(), None);
-        assert_eq!(mail.text(1).unwrap(), Some("\u{fffd}".into()));
+        let one = |name: &str, kind: &str, size| Attachment {
+            name: name.into(),
+            kind: kind.into(),
+            size,
+        };
+        let text = Text {
+            text: "\u{fffd}".into(),
+            state: State::Cut,
+            attachments: vec![one("a\u{fffd}", "b/c", Some(7)), one("", "", None)],
+        };
+        assert_eq!(mail.text(1).unwrap(), Some(text));
+        assert!(mail.text(1).is_err());
         assert_eq!(mail.change(1).unwrap_err().to_string(), "busy");
         assert!(mail.mailboxes().is_err());
         assert!(mail.flag(&rows[0], STARRED, true).unwrap());
@@ -364,11 +433,14 @@ mod tests {
         }
         assert!(!mail.take_back(&rows[0]).unwrap());
         assert_eq!(mail.destroy(&rows[0]).unwrap(), Moved::Stored);
-        let asked = server.join().unwrap().split_off(6);
+        mail.fetch(&rows[0]).unwrap();
+        let asked = server.join().unwrap().split_off(7);
         let mut named = json!({"ask":"undo","account":2,"folder":3,"remote":"r"});
         assert_eq!(asked[4], named);
         named["ask"] = json!("destroy");
         assert_eq!(asked[5], named);
+        named["ask"] = json!("fetch");
+        assert_eq!(asked[6], named);
         (named["ask"], named["to"]) = (json!("move"), json!("trash"));
         assert_eq!(asked[1], named);
         let expected = json!({"ask":"flag","account":2,"folder":3,"remote":"r",

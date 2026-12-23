@@ -391,7 +391,7 @@ fn the_text_of_messages_is_fetched_in_parts() {
         let file = |name: &str, kind: &str, size| Attachment {
             name: name.into(),
             kind: kind.into(),
-            size,
+            size: Some(size),
         };
         let expected = [
             (

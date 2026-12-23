@@ -1,5 +1,5 @@
 use aether_core::Scope;
-use aether_ipc::{ARCHIVE, INBOX, Mail, Mailbox, Moved, Row, SEEN, STARRED, TRASH};
+use aether_ipc::{ARCHIVE, INBOX, Mail, Mailbox, Moved, Row, SEEN, STARRED, State, TRASH};
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
@@ -236,8 +236,13 @@ fn mail_is_read_until_the_next_lock() {
     let mut newest: Vec<_> = rows[..2].iter().map(|r| (r.account, &*r.subject)).collect();
     newest.sort();
     assert_eq!(newest, [(1, "synthetic alpha"), (2, "synthetic beta")]);
-    let text = mail.text(rows[0].id).unwrap();
-    assert_eq!(text.as_ref(), Some(&rows[0].subject));
+    // The rest of an opened message arrives soon.
+    mail.fetch(&rows[0]).unwrap();
+    eventually("the text does not arrive", || {
+        let text = mail.text(rows[0].id).unwrap().unwrap();
+        assert_eq!(text.text, rows[0].subject);
+        (text.state == State::Whole).then_some(())
+    });
 
     // One change arrives. The newest message of the second account refuses every change.
     for row in &rows[..2] {

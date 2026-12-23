@@ -393,7 +393,7 @@ mod tests {
                 attachments: vec![Attachment {
                     name: "a".into(),
                     kind: "b/c".into(),
-                    size: 1,
+                    size: Some(1),
                 }],
             };
             let now = Duration::from_secs(1);

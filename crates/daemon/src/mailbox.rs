@@ -3,6 +3,7 @@
 //! to call it, what to commit and what an unknown outcome means.
 //! See ADR-0009, ADR-0010 and .agents/design/provider-interface.md.
 use crate::{
+    hold,
     outbox::{self, Outbox, Step, Transport, since_1970},
     session::Event,
 };
@@ -13,9 +14,12 @@ use aether_storage::{
 };
 pub use aether_storage::{Move, Mutation};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -42,6 +46,11 @@ const PAGE_BYTES: usize = 1 << 20;
 /// Messages whose text is fetched at once, and how much of each.
 const TEXTS: usize = 8;
 const TEXT_BYTES: u32 = 256 << 10;
+/// The same for a message that the user opened. A little less than the longest answer of the IMAP
+/// adapter.
+const OPENED_BYTES: u32 = 1000 << 10;
+/// How many opened messages can wait for their text.
+const OPENED: usize = 8;
 /// How often the server may fail at a message before it has to wait for the next unlock. More than
 /// a bad connection does by chance. After this many such messages the whole folder waits.
 const TRIES: u32 = 4;
@@ -331,13 +340,52 @@ fn random() -> u64 {
     getrandom::u64().unwrap_or(0)
 }
 
-/// Runs until the session locks or the server refuses the login. `queued` tells it that a change
-/// waits to be sent.
+/// What the user's programs want from an account's task.
+#[derive(Default)]
+pub struct Wishes {
+    wake: Notify,
+    /// A change waits to be sent.
+    changed: AtomicBool,
+    /// Messages that were opened before all of their text was there, the last one at the end.
+    opened: Mutex<Vec<(Scope, String)>>,
+}
+
+impl Wishes {
+    pub fn change(&self) {
+        self.changed.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Whether a change was queued since the last call.
+    pub fn take_change(&self) -> bool {
+        self.changed.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn open(&self, scope: Scope, id: String) {
+        let mut opened = hold(&self.opened);
+        let new = (scope, id);
+        opened.retain(|other| *other != new);
+        // Nobody waits for the ones before that any more.
+        if opened.len() >= OPENED {
+            opened.remove(0);
+        }
+        opened.push(new);
+        drop(opened);
+        self.wake.notify_one();
+    }
+
+    /// The message that was opened last.
+    pub fn take_opened(&self) -> Option<(Scope, String)> {
+        hold(&self.opened).pop()
+    }
+}
+
+/// Runs until the session locks or the server refuses the login.
 pub async fn sync<M: Mailbox, T: Transport>(
     account: u64,
     mut mailbox: M,
     events: mpsc::Sender<Event>,
-    queued: Arc<Notify>,
+    wishes: Arc<Wishes>,
     mut submission: Option<(T, Outbox)>,
 ) {
     let db = Db { account, events };
@@ -345,7 +393,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
         .ask(move |store| store.pause(account, since_1970()))
         .await
     {
-        Ok(Some(pause)) => hold(&db, pause).await,
+        Ok(Some(pause)) => wait_out(&db, pause).await,
         Ok(None) => {}
         Err(Stop::Locked) => return,
         // Without knowing whether the server asked for quiet, do not call it.
@@ -394,7 +442,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 if !matches!(step, Step::Idle) {
                     continue;
                 }
-                match rest(&db, &mut mailbox, &mut texts, &queued, next).await {
+                match rest(&db, &mut mailbox, &mut texts, &wishes, next).await {
                     Ok(()) => continue,
                     Err(stop) => stop,
                 }
@@ -413,7 +461,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 let _ = db
                     .ask(move |store| store.set_pause(account, Some(pause), since_1970()))
                     .await;
-                hold(&db, pause).await;
+                wait_out(&db, pause).await;
                 continue;
             }
             Stop::Server(Failure::LoginRefused) => return db.show("login-refused").await,
@@ -435,6 +483,8 @@ struct Texts {
     folders: VecDeque<(String, Scope)>,
     /// How often the server failed at a message, by the scope's number and its ID.
     failed: BTreeMap<(u64, String), u32>,
+    /// The messages of which as much as possible was fetched, because the user opened them.
+    opened: BTreeSet<(u64, String)>,
 }
 
 /// Fetches texts until the next round, which a change of the user starts early.
@@ -442,23 +492,59 @@ async fn rest<M: Mailbox>(
     db: &Db,
     mailbox: &mut M,
     texts: &mut Texts,
-    queued: &Notify,
+    wishes: &Wishes,
     next: Instant,
 ) -> Result<(), Stop> {
     loop {
-        let until = match texts.folders.is_empty() {
-            true => next,
-            false => Instant::now(),
-        };
-        if timeout_at(until, queued.notified()).await.is_ok() {
+        let idle = texts.folders.is_empty() && hold(&wishes.opened).is_empty();
+        let until = if idle { next } else { Instant::now() };
+        let woken = timeout_at(until, wishes.wake.notified()).await.is_ok();
+        if wishes.take_change() {
             sleep(SETTLE).await;
             return Ok(());
         }
         if Instant::now() >= next {
             return Ok(());
         }
-        fetch(db, mailbox, texts).await?;
+        let done = match wishes.take_opened() {
+            Some((scope, id)) => open(db, mailbox, texts, wishes, scope, id).await,
+            None if woken => Ok(()),
+            None => fetch(db, mailbox, texts).await,
+        };
+        match done {
+            // Those that failed together are tried alone. The next round finds out what became of
+            // a folder.
+            Err(Stop::Server(Failure::Protocol | Failure::Expired | Failure::AccessLost)) => {}
+            done => done?,
+        }
     }
+}
+
+/// Fetches more of a message that the user opened, and tells the window. The user can ask again
+/// for one that the server failed at.
+async fn open<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    texts: &mut Texts,
+    wishes: &Wishes,
+    scope: Scope,
+    id: String,
+) -> Result<(), Stop> {
+    let key = (scope.id, id.clone());
+    let name = id.clone();
+    // This also tells about a text that arrived since the window asked.
+    let folder = db.ask(move |store| store.lacking(scope, &name)).await?;
+    let Some(folder) = folder.filter(|_| !texts.opened.contains(&key)) else {
+        return Ok(());
+    };
+    let done = get(db, mailbox, texts, &folder, scope, vec![id.clone()], true).await;
+    match &done {
+        Ok(()) => drop(texts.opened.insert(key)),
+        Err(Stop::Server(Failure::Expired | Failure::AccessLost)) => {}
+        Err(_) if texts.failed.get(&key) >= Some(&TRIES) => {}
+        Err(_) => wishes.open(scope, id),
+    }
+    done
 }
 
 /// Fetches the newest texts of the first folder. The folder is done once it lacks none.
@@ -482,7 +568,21 @@ async fn fetch<M: Mailbox>(db: &Db, mailbox: &mut M, texts: &mut Texts) -> Resul
         texts.folders.pop_front();
         return Ok(());
     }
-    let mut found: BTreeMap<_, _> = match call(mailbox.bodies(&folder, &ids, TEXT_BYTES)).await {
+    get(db, mailbox, texts, &folder, scope, ids, false).await
+}
+
+/// Fetches and keeps the texts of these messages.
+async fn get<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    texts: &mut Texts,
+    folder: &str,
+    scope: Scope,
+    ids: Vec<String>,
+    opened: bool,
+) -> Result<(), Stop> {
+    let limit = if opened { OPENED_BYTES } else { TEXT_BYTES };
+    let mut found: BTreeMap<_, _> = match call(mailbox.bodies(folder, &ids, limit)).await {
         Ok(found) => found.into_iter().collect(),
         Err(failure) => {
             mailbox.disconnect();
@@ -492,14 +592,12 @@ async fn fetch<M: Mailbox>(db: &Db, mailbox: &mut M, texts: &mut Texts) -> Resul
                         *texts.failed.entry((scope.id, id)).or_default() += 1;
                     }
                 }
-                // The next round finds out what became of the folder.
-                Failure::Expired | Failure::AccessLost => drop(texts.folders.pop_front()),
+                Failure::Expired | Failure::AccessLost => {
+                    texts.folders.retain(|(_, other)| *other != scope);
+                }
                 _ => {}
             }
-            return match failure {
-                Failure::Protocol | Failure::Expired | Failure::AccessLost => Ok(()),
-                failure => Err(failure.into()),
-            };
+            return Err(failure.into());
         }
     };
     // On a thread of its own, because it can take a while.
@@ -513,15 +611,17 @@ async fn fetch<M: Mailbox>(db: &Db, mailbox: &mut M, texts: &mut Texts) -> Resul
     let read = read.await.map_err(|_| Stop::Locked)?;
     let keep = move |store: &mut Store| {
         for (id, text) in &read {
-            store.keep_text(scope, id, text.as_ref(), since_1970(), false)?;
+            store.keep_text(scope, id, text.as_ref(), since_1970(), opened)?;
         }
         Ok(())
     };
-    db.send(Event::Quiet, keep).await
+    // Only the opened message is on the screen.
+    let event = if opened { Event::Store } else { Event::Quiet };
+    db.send(event, keep).await
 }
 
 /// Nothing is sent to the server until the pause is over.
-async fn hold(db: &Db, pause: Duration) {
+async fn wait_out(db: &Db, pause: Duration) {
     db.show("paused").await;
     sleep(pause).await;
     // If this fails, the next unlock finds a pause that is over.

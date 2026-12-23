@@ -783,7 +783,7 @@ fn parts(email: &Value) -> Parts {
     let attachments = list("attachments").map(|part| Attachment {
         name: part["name"].as_str().unwrap_or("").to_owned(),
         kind: kind(part),
-        size: part["size"].as_u64().unwrap_or(0),
+        size: Some(part["size"].as_u64().unwrap_or(0)),
     });
     Parts {
         text,

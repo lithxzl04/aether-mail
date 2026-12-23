@@ -45,6 +45,7 @@ CREATE TABLE content_html (
     expires INTEGER NOT NULL, body TEXT NOT NULL
 ) STRICT;
 CREATE INDEX expiring ON content_html(expires);
+-- `size` is -1 if the message was cut off inside it.
 CREATE TABLE attachment (
     content INTEGER NOT NULL REFERENCES content(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL,
     name TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,

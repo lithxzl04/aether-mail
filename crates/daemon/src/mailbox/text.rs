@@ -49,20 +49,23 @@ pub fn message(body: Body) -> Option<Text> {
         let odd = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
         let body = text.replace(odd, " ");
         let html = parts.html.join("\n").replace('\0', "\u{fffd}");
-        let cut = parts.cut
-            || body.len().max(html.len()) > LONGEST
-            || parts.attachments.len() > ATTACHMENTS;
-        let attachments = parts.attachments.into_iter().take(ATTACHMENTS);
-        let attachments = attachments.map(|one| Attachment {
-            name: line(&label(&one.name)),
-            kind: line(&label(&one.kind)),
-            ..one
-        });
+        let cut = parts.cut || body.len().max(html.len()) > LONGEST;
+        let mut attachments = parts.attachments;
+        if attachments.len() > ATTACHMENTS {
+            attachments.truncate(ATTACHMENTS);
+            attachments[ATTACHMENTS - 1].size = None;
+        }
+        for one in &mut attachments {
+            // Such a sign can show `gpj.exe` as `exe.jpg`.
+            let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            one.name = line(&label(&one.name.replace(turns, "")));
+            one.kind = line(&label(&one.kind));
+        }
         Some(Text {
             body: shorten(body),
             html: (!html.is_empty()).then(|| shorten(html)),
             cut,
-            attachments: attachments.collect(),
+            attachments,
         })
     })
     .ok()
@@ -71,6 +74,14 @@ pub fn message(body: Body) -> Option<Text> {
 
 fn take_apart(bytes: &[u8], cut: bool) -> Option<Parts> {
     let mail = MessageParser::default().parse(bytes)?;
+    // The part that the end is missing of.
+    let last = mail
+        .parts()
+        .next_back()
+        .filter(|_| cut)
+        .map(|part| part.id());
+    let mut shown = mail.text_body().chain(mail.html_body());
+    let cut_text = shown.any(|part| part.text().is_some() && Some(part.id()) == last);
     let text = mail.text_body().filter_map(|part| {
         let html = matches!(part.kind(), PartKind::Html);
         Some((part.text()?.into_owned(), html))
@@ -84,16 +95,23 @@ fn take_apart(bytes: &[u8], cut: bool) -> Option<Parts> {
             || "text/plain".to_owned(),
             |kind| format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or("")),
         ),
-        size: part.decoded_len() as u64,
+        size: Some(part.decoded_len() as u64),
     });
+    // One more than are kept, to tell that there are more.
+    let mut attachments: Vec<_> = attachments.take(ATTACHMENTS + 1).collect();
+    let text: Vec<_> = text.collect();
+    // A text that is missing altogether may still follow.
+    let cut_text = cut_text || cut && text.is_empty();
+    if let (true, false, Some(last)) = (cut, cut_text, attachments.last_mut()) {
+        last.size = None;
+    }
     Some(Parts {
-        text: text.collect(),
+        text,
         html: html
             .filter_map(|part| Some(part.text()?.into_owned()))
             .collect(),
-        // One more than are kept, to tell that there are more.
-        attachments: attachments.take(ATTACHMENTS + 1).collect(),
-        cut,
+        attachments,
+        cut: cut_text,
     })
 }
 
@@ -211,7 +229,7 @@ Content-Type: text/html; charset=utf-8
 --a--
 --m
 Content-Type: application/pdf
-Content-Disposition: attachment; filename*=utf-8''R%C3%BCck%0Ablick.pdf
+Content-Disposition: attachment; filename*=utf-8''R%C3%BCck%0Ablick%E2%80%AE.pdf
 Content-Transfer-Encoding: base64
 
 QUJDREVG
@@ -227,14 +245,23 @@ The end.
         let pdf = Attachment {
             name: "Rück blick.pdf".into(),
             kind: "application/pdf".into(),
-            size: 6,
+            size: Some(6),
         };
-        assert_eq!((found.attachments, found.cut), (vec![pdf], false));
+        assert_eq!((&found.attachments, found.cut), (&vec![pdf.clone()], false));
 
         // Cut off inside the first part, as when it is long.
         let half = mail.find("=DF").unwrap();
         let cut = message(Body::Raw(mail[..half].into(), true)).unwrap();
         assert_eq!((&*cut.body, cut.html, cut.cut), ("Grü", None, true));
+        // Inside the attachment. The text before it is whole, and nothing is known behind it.
+        let half = mail.find("REVG").unwrap();
+        let cut = message(Body::Raw(mail[..half].into(), true)).unwrap();
+        assert_eq!((&*cut.body, cut.cut), ("Grüße \n  two", false));
+        assert_eq!(cut.attachments, [Attachment { size: None, ..pdf }]);
+        // The same without a text before it, which may still come.
+        let file = "Content-Type: application/pdf\n\nabc";
+        let cut = message(Body::Raw(file.into(), true)).unwrap();
+        assert_eq!((&*cut.body, cut.cut), ("", true));
 
         // Only HTML. Its text is shown, without scripts.
         let found = raw("Content-Type: text/html\n\n<script>x()</script><b>one</b><p>two").unwrap();
@@ -272,7 +299,7 @@ The end.
         let one = Attachment {
             name: long.clone(),
             kind: "a/b".into(),
-            size: 1,
+            size: Some(1),
         };
         for (parts, body, files) in [
             (
@@ -294,7 +321,10 @@ The end.
         ] {
             let found = message(Body::Parts(parts)).unwrap();
             assert_eq!((found.body.len(), found.attachments.len()), (body, files));
-            assert!(found.cut && found.attachments.iter().all(|a| a.name.len() == 1024));
+            assert_eq!(found.cut, files == 0);
+            assert!(found.attachments.iter().all(|a| a.name.len() == 1024));
+            let sizes = found.attachments.iter().map(|a| a.size.is_some());
+            assert!(sizes.eq((1..=files).map(|n| n < ATTACHMENTS)));
         }
         // Nested as deep as fits, on the small stack of a thread.
         let mut deep = String::new();

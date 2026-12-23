@@ -1,6 +1,6 @@
 # The text of a message • approved • 2026-12-23
 
-Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Steps 1 to 3 of the [order of work](#order-of-work) are built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
+Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Steps 1 to 4 of the [order of work](#order-of-work) are built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
 
 ## Problem
 
@@ -38,13 +38,25 @@ Built in step 3 ([mailbox.rs](../../crates/daemon/src/mailbox.rs), [text.rs](../
 - **When:** after a round has brought all lists up to date, until the next round is due. Eight messages at a time, newest first, one folder after the other. Before each eight, a change of the user goes first.
 - **A message that the server fails at** must not block the others. If a request for eight fails, each of them is asked for alone. After four failures a message waits for the next unlock, and after 20 such messages the whole folder does. Only this session remembers that, because a bad connection can look the same.
 - **A message that the parser fails at,** or of which the server has nothing, is marked in the profile and not fetched again by itself.
-- **What is stored:** at most 1 MiB of text, 1 MiB of HTML and 100 attachments of a message. If there was more, it counts as cut off. Signs that have no place in a text, such as NUL, become spaces.
+- **What is stored:** at most 1 MiB of text, 1 MiB of HTML and 100 attachments of a message. Signs that have no place in a text, such as NUL, become spaces.
+- **"Cut off" means the text,** not the message. If the 256 KiB end inside an attachment, the text is complete. That attachment then has no size, and the window says that more may follow.
 - **The window is not told** about each text, because no list shows them.
+
+#### An opened message
+
+Built in step 4 ([mail.sock](ipc.md#mailsock), [window.rs](../../crates/window/src/window.rs)).
+
+- **The window shows what is there,** with a line above the text if it is not here yet, cut off or not readable. If it is not here yet or cut off, the window asks for more with `fetch`.
+- **The daemon fetches it next,** up to 1000 KiB, which is just below the longest answer the IMAP adapter takes. The last opened message comes first, and at most eight wait. Then the window is told and adds the rest below, so whoever reads already stays at the same line.
+- **At most once per session** for a message that stays cut off, so that opening it again does not download 1 MiB each time. After a failure it is tried like any other, and opening it again gives it one more try.
 
 **Limits:**
 
 - **Traffic over IMAP.** A message with a large attachment costs 256 KiB, even if its text is one line. A mailbox with 10,000 of them would download 2.5 GB once. Asking for less first, or for the structure, would save most of it. To be decided with numbers from the first test account.
-- **An attachment before the text** hides the text if it is longer than 256 KiB.
+- **An attachment before the text** hides the text if it is longer than 256 KiB, or 1000 KiB in an opened message.
+- **What is longer than 1000 KiB** can only be read up to there.
+- **"Next" means after the request that is under way,** which can be up to 2 MiB, and after the lists. A message that is opened during a long first scan waits for the end of it.
+- **The HTML of an older message** is not fetched again yet when it is opened. That comes with showing HTML.
 - **Nothing says how much is left to fetch,** and no setting turns it off, for example on a phone's connection.
 
 ### 3. How much is kept
@@ -113,5 +125,5 @@ Showing HTML, saving attachments, and conversations. HTML is next and needs WebK
 1. IMAP: sender, decoded subject and time in the list. Done ([T50](../logs/index.md)).
 2. Schema v9 with the migration, and the queue for texts. Done ([T51](../logs/index.md)).
 3. Fetching and parsing with both adapters, and search over the text. Done ([T52](../logs/index.md)).
-4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments.
+4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments. Done ([T53](../logs/index.md)).
 5. A check against Dovecot and Stalwart, with damaged mail and broken connections.
