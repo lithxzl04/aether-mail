@@ -740,8 +740,8 @@ impl Mailbox for Jmap {
         let Some(key) = email_id(folder, &change.id).filter(|_| keyword(&change.flag)) else {
             return Written::Refused(Refusal::Invalid);
         };
-        // A change lost in a dead connection may have happened, and the user might have to
-        // settle it. So it never goes first on an old one.
+        // A change lost in a dead connection may have happened, and finding out costs checks. So
+        // it never goes first on an old one.
         if self.session.as_ref().is_some_and(|s| s.idle) {
             self.session = None;
         }

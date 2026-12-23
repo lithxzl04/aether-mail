@@ -4,14 +4,14 @@
 
 All steps of the [connection design](design/connections.md#order-of-work), the [IMAP comparison](design/uid-comparison.md#order-of-work) and [rejected IMAP answers](design/rejected-answers.md) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) and [D38](research/protocol-trials.md#d38--the-subject-header-against-dovecot) checked them on local Dovecot. Nothing is claimed.
 
-**Pushed:** everything up to 82bd6f6. Later commits are local. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to fdb8c68. Later commits are local. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). **Next is a decision** between HTML mail with message bodies and a MIME parser, which is a new dependency, and organizing mail from the window. That needs a protocol for changes between window and daemon. Marking as read could follow at once, because the adapters can change flags. Archiving and deleting also need a way to move mail, which the adapters do not have yet.
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). **Next is a decision** between HTML mail with message bodies and a MIME parser, which is a new dependency, and archiving and deleting. Those need a way to move mail, which the adapters do not have yet, and their own rule for changes that get stuck, because moving twice is not harmless.
 2. The user's decision about a first test account at a hosted provider (backlog I). Nothing is left to build [before that](design/connections.md#still-open-before-a-real-account).
 
 Do not lock the user's screen or suspend the laptop without asking.

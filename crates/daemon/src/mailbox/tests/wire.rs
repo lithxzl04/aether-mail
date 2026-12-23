@@ -1,11 +1,10 @@
 //! Scripted HTTPS peers for the JMAP adapter. The first two tests also run the daemon's
 //! sync driver and storage thread, so a wrong cursor or a repeated write is observable.
-use super::{Bench, run};
+use super::{Bench, round, run};
 use crate::{
     mailbox::{
         Failure, Item, LABEL, Mailbox, Mutation, Position, Refusal, Stop, Written,
         jmap::{Jmap, endpoint, unix},
-        round,
     },
     tls::{
         CONNECT_LIMIT,

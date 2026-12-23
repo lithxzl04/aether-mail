@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod flag;
 mod outbox;
 mod profile;
 mod read;
@@ -13,6 +14,7 @@ use std::fs::File;
 use std::path::PathBuf;
 
 pub use account::{Account, Server, Servers};
+pub use flag::Mutation;
 pub use outbox::{
     Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
     Resolution, Submission,

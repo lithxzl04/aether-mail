@@ -320,3 +320,35 @@ T44 • 2026-12-23 • [The first window](../design/user-interface.md#what-is-bu
 Another run showed 0.3 s of processor time in the 5 s without input. It does not count, because a mistake in the script made it begin while the window was still starting.
 
 **Saving with the tables of schema v8:** `page_and_publish_commit_time` at 82bd6f6 and at 66c5c62, in alternating order. In the runs that can be compared, half of the pages with 125 messages of 8 KiB took up to 430 to 443 ms instead of 408 ms, and with 50 messages 129 to 130 instead of 113 ms. Other activity on the laptop changed the numbers by up to a factor of two.
+
+T45 • 2026-12-23 • [Marking mail as read and starring it](../design/changing-mail.md#built), ADR-0019 at base 9c312d5.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 153 tests, because the configured builder did not answer. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 153 tests passed (8 core, 37 storage, 2 ipc, 4 window, 102 daemon, one storage measurement ignored).
+- `cargo audit --no-fetch` found no vulnerabilities in 217 packages, only the known chrono warning. No new package, only the feature `v4_14` of gtk4. The schema is still v8.
+- Changes arrived at a local Dovecot and a local Stalwart and were compared with a second client ([D40](../research/protocol-trials.md#d40--changed-flags-at-dovecot-and-stalwart-through-mailsock)).
+
+**The real window** ran in sway without a screen, as in T44. Starring, taking the star back, read and unread, opening, the refused change and hiding its notice showed what they should, in the list and in an open message. Everything was still there after a lock. A listener on the accessibility bus heard every key's effect and the refusal. At first the star was cut off to "…", because its column was too narrow. The pictures showed that, no test did.
+
+**Two mistakes found by reading, both fixed.** Three checks were over within seconds when the network was gone, so a change would have been given up for that. And the window changed whatever message had the number of the selected row at that moment, which can be another one if the first is gone.
+
+**Measured** on the development laptop with 5,000 invented messages per account, on `mail.sock`:
+
+|What|Time|
+|---|---|
+|One change now and then, until it is stored|half within 4.8 ms, slowest of 15 7 ms|
+|985 changes in a row|3.8 s, half within 3.7 ms each, slowest 22 ms|
+|50 rows, nothing waits|half within 0.7 ms|
+|50 rows during those 985 changes|half within 2.0 ms, slowest of 50 3 ms|
+
+**Deliberate faults** in a scratch copy each failed a test, 23 in all:
+
+- Queue: replaced wishes that stay, a sent change that is deleted, a change without effect that is queued, what was sent left out of the comparison, and a refused change that counts as confirmed.
+- New scan: a change that can be sent during it, one that stays held after it, one that keeps its old generation, and one that is sent for a message that is gone.
+- Showing: held or sent changes left out, the wrong order, a confirmed flag that is not stored, and a dismissal that forgets newer refusals.
+- Sending: an unconfirmed change that blocks for good, checks that go on without an answer, nothing or the wrong account woken, no wait for more changes, and a visit to every folder.
+- `mail.sock`: any flag accepted, a lost message reported as stored, and an invented server that refuses nothing.
+
+A change that can be sent during a new scan was not noticed at first, because an older one was always in front of it. The test now covers a scan that starts with an empty queue.
+
+Not covered by a test: the window's keys and its check that the message is still the same one.

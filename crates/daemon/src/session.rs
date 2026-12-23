@@ -140,6 +140,7 @@ impl StatusHandle {
 /// The network tasks of a session. None runs before all are made.
 pub struct Tasks {
     outbox: Outbox,
+    desk: Arc<Desk>,
     tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
@@ -177,7 +178,8 @@ impl Tasks {
         let events = self.outbox.events.clone();
         // Fails only if the storage thread is gone, which the first status reports.
         let _ = events.blocking_send(Event::State(account, "starting".into()));
-        let task = mailbox::sync(account, mailbox, events, submission);
+        let queued = self.desk.queued(account);
+        let task = mailbox::sync(account, mailbox, events, queued, submission);
         self.tasks.push(Box::pin(task));
     }
 }
@@ -241,6 +243,7 @@ impl Session {
         let (ready, opened) = std_mpsc::sync_channel(0);
         let lock_requested = Arc::new(AtomicBool::new(false));
         let flag = lock_requested.clone();
+        let changes = events.clone();
         let writer = thread::Builder::new()
             .name("storage".into())
             .spawn(move || {
@@ -248,7 +251,7 @@ impl Session {
                 drop(pass);
                 match result.and_then(|(store, reader)| Ok((store.accounts()?, store, reader))) {
                     Ok((accounts, store, reader)) => {
-                        let desk = Arc::new(Desk::new(reader));
+                        let desk = Arc::new(Desk::new(reader, changes));
                         let opened = (store.interrupter(), accounts, desk.clone());
                         if ready.send(Ok(opened)).is_ok() {
                             write_events(store, rx, queue, &flag, &desk);
@@ -273,10 +276,11 @@ impl Session {
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
-        session.desk = Some(desk);
+        session.desk = Some(desk.clone());
         let events = session.events.clone();
         let mut tasks = Tasks {
             outbox: Outbox { requests, events },
+            desk,
             tasks: Vec::new(),
         };
         connect(accounts, &mut tasks)?;
@@ -568,7 +572,7 @@ pub(crate) mod tests {
                 rx,
                 queue,
                 &AtomicBool::new(false),
-                &Desk::new(reader),
+                &Desk::new(reader, mpsc::channel(1).0),
             );
         });
         let attempt = claimed.blocking_recv().unwrap().unwrap();

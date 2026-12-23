@@ -83,4 +83,5 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 - IMAP messages have no sender and no time yet, so they sort last.
 - A JMAP mailbox inside another shows only its own name. New names appear within 10 minutes.
 - Conversations are not part of this. They need more headers.
+- Changes are described [separately](changing-mail.md).
 - Search is not part of this either. The profile can already do it, for one folder at a time.

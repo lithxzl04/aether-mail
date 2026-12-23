@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod mail;
 
-pub use mail::{Mail, Mailbox, Mailboxes, Order, Row, receive, send};
+pub use mail::{Mail, Mailbox, Mailboxes, Order, Refused, Row, SEEN, STARRED, receive, send};
 
 use rustix::{net::sockopt::socket_peercred, process::geteuid};
 use std::{

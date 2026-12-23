@@ -1,11 +1,13 @@
-//! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018).
-//! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
+//! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
+//! and queues changes of two flags (ADR-0019). Any program of the user may ask while Aether is
+//! unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
 //! has one question and one answer at a time.
-use crate::hold;
-use aether_ipc::{invalid, receive, send};
-use aether_storage::{Error, Interrupter, Listed, Reader, Row, Spot};
+use crate::{hold, mailbox::Job, session::Event};
+use aether_core::Scope;
+use aether_ipc::{SEEN, STARRED, invalid, receive, send};
+use aether_storage::{Error, Interrupter, Listed, Mutation, Reader, Row, Spot, Store};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     io::Errno,
@@ -19,10 +21,12 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+use tokio::sync::{Notify, mpsc};
 
 const CLIENTS: usize = 4;
 const QUESTION: usize = 64 * 1024;
@@ -33,7 +37,7 @@ const ROWS: usize = 200;
 /// a second.
 const PACE: Duration = Duration::from_millis(500);
 
-/// What one unlocked profile lets others read.
+/// What one unlocked profile lets others read, and the way for their changes.
 pub struct Desk {
     reader: Mutex<Option<Reader>>,
     interrupter: Interrupter,
@@ -41,6 +45,10 @@ pub struct Desk {
     clients: Mutex<Option<BTreeMap<u64, Client>>>,
     /// Differs after every change to the mail. Starts again with every unlock.
     revision: AtomicU64,
+    /// To the storage thread, the only one that writes.
+    events: mpsc::Sender<Event>,
+    /// Wakes the task of an account.
+    queued: Mutex<BTreeMap<u64, Arc<Notify>>>,
 }
 
 struct Client {
@@ -89,21 +97,30 @@ fn row(row: Row) -> Value {
     let Row {
         id,
         account,
+        folder,
+        remote,
         envelope,
         flags,
     } = row;
-    json!({"id":id,"account":account,"sender":envelope.sender,"subject":envelope.subject,
-        "received":envelope.received,"flags":flags})
+    json!({"id":id,"account":account,"folder":folder,"remote":remote,"sender":envelope.sender,
+        "subject":envelope.subject,"received":envelope.received,"flags":flags})
 }
 
 impl Desk {
-    pub fn new(reader: Reader) -> Self {
+    pub fn new(reader: Reader, events: mpsc::Sender<Event>) -> Self {
         Self {
             interrupter: reader.interrupter(),
             reader: Mutex::new(Some(reader)),
             clients: Mutex::new(Some(BTreeMap::new())),
             revision: AtomicU64::new(0),
+            events,
+            queued: Mutex::default(),
         }
+    }
+
+    /// Wakes whoever sends the account's changes once one is queued.
+    pub fn queued(&self, account: u64) -> Arc<Notify> {
+        hold(&self.queued).entry(account).or_default().clone()
     }
 
     /// Serves a client whose user was checked, on a thread of its own.
@@ -177,6 +194,8 @@ impl Desk {
                     Some(since) => Ok(self.change(since, socket, woken, &mut told)?),
                     None => Err(Fault::Invalid),
                 },
+                Some("flag") => self.flag(&question),
+                Some("dismiss") => self.dismiss(&question),
                 _ => self.answer(&question),
             };
             match answer {
@@ -217,6 +236,47 @@ impl Desk {
         Ok(json!({"revision":self.revision.load(Ordering::SeqCst)}))
     }
 
+    /// Runs a step on the storage thread. Once this returns, the step is durable.
+    fn store<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
+    ) -> Result<T, Fault> {
+        let (answer, answered) = std_mpsc::sync_channel(1);
+        let job: Job = Box::new(move |store| {
+            let _ = answer.send(step(store));
+        });
+        // A lock drops the job unanswered.
+        let _ = self.events.blocking_send(Event::Store(job));
+        Ok(answered.recv().map_err(|_| Fault::Storage)??)
+    }
+
+    /// Names the message as the server does, because a number can later be another message's.
+    fn flag(&self, question: &Value) -> Answer {
+        let number = |name: &str| question[name].as_u64().ok_or(Fault::Invalid);
+        let text = |name: &str| question[name].as_str().ok_or(Fault::Invalid);
+        let (account, id) = (number("account")?, number("folder")?);
+        let change = Mutation {
+            id: text("remote")?.to_owned(),
+            flag: text("flag")?.to_owned(),
+            on: question["on"].as_bool().ok_or(Fault::Invalid)?,
+        };
+        if ![SEEN, STARRED].contains(&&*change.flag) {
+            return Err(Fault::Invalid);
+        }
+        let stored = self.store(move |store| store.set_flag(Scope { account, id }, &change))?;
+        if stored && let Some(queued) = hold(&self.queued).get(&account) {
+            queued.notify_one();
+        }
+        Ok(json!({"stored":stored}))
+    }
+
+    /// The user has seen that these changes were given up.
+    fn dismiss(&self, question: &Value) -> Answer {
+        let last = question["last"].as_i64().ok_or(Fault::Invalid)?;
+        self.store(move |store| store.dismiss(last))?;
+        Ok(json!({}))
+    }
+
     fn answer(&self, question: &Value) -> Answer {
         let mut reader = hold(&self.reader);
         let reader = reader.as_mut().ok_or(Fault::Storage)?;
@@ -227,8 +287,10 @@ impl Desk {
                 let accounts = reader.accounts()?.into_iter();
                 let accounts = accounts.map(|(id, address)| json!({"id":id,"address":address}));
                 let mailboxes = reader.mailboxes()?.into_iter().map(mailbox);
+                let (count, last) = reader.refused()?;
                 json!({"revision":revision,"accounts":accounts.collect::<Vec<_>>(),
-                    "mailboxes":mailboxes.collect::<Vec<_>>()})
+                    "mailboxes":mailboxes.collect::<Vec<_>>(),
+                    "refused":{"count":count,"last":last}})
             }
             Some("order") => {
                 let mailboxes = numbers(&question["mailboxes"], ROWS)?;
@@ -295,7 +357,7 @@ mod tests {
         }
     }
 
-    fn desk() -> (tempfile::TempDir, Store, Arc<Desk>) {
+    fn desk() -> (tempfile::TempDir, thread::JoinHandle<()>, Arc<Desk>) {
         let (tmp, dir, _) = profile();
         let (mut store, reader) = Store::unlock_for_reading(&dir, PASS).unwrap();
         let scope = store.bind(7, "INBOX").unwrap();
@@ -320,7 +382,15 @@ mod tests {
         store
             .apply(&base, Page::Complete("s".into()), &puts)
             .unwrap();
-        (tmp, store, Arc::new(Desk::new(reader)))
+        let (events, mut rx) = mpsc::channel(8);
+        let desk = Arc::new(Desk::new(reader, events));
+        // Stands in for the storage thread.
+        let writer = thread::spawn(move || {
+            while let Some(Event::Store(job)) = rx.blocking_recv() {
+                job(&mut store);
+            }
+        });
+        (tmp, writer, desk)
     }
 
     #[test]
@@ -330,7 +400,8 @@ mod tests {
         let shown = peer.get(json!({"ask":"mailboxes"}));
         let mailbox = shown["mailboxes"][0]["id"].clone();
         let expected = json!({"revision":0,"accounts":[],
-            "mailboxes":[{"id":mailbox,"account":7,"name":"","role":null}]});
+            "mailboxes":[{"id":mailbox,"account":7,"name":"","role":null}],
+            "refused":{"count":0,"last":0}});
         assert_eq!(shown, expected);
         let order = peer.get(json!({"ask":"order","mailboxes":[mailbox]}));
         assert_eq!(order["next"], json!(null));
@@ -340,8 +411,9 @@ mod tests {
         let rest = json!({"ask":"order","mailboxes":[mailbox],"after":[200,new]});
         assert_eq!(peer.get(rest)["messages"], json!([old]));
         let rows = peer.get(json!({"ask":"rows","messages":[old, 999]}));
-        let row = json!({"id":old,"account":7,"sender":"Jürgen <j@example.test>",
-            "subject":"Größe \"1\"","received":100,"flags":["$seen"]});
+        let row = json!({"id":old,"account":7,"folder":1,"remote":"1",
+            "sender":"Jürgen <j@example.test>","subject":"Größe \"1\"","received":100,
+            "flags":["$seen"]});
         assert_eq!(rows, json!({"rows":[row]}));
         let text = peer.get(json!({"ask":"text","message":new}));
         assert_eq!(text, json!({"text":"line\nline"}));
@@ -360,6 +432,11 @@ mod tests {
             json!({"ask":"rows","messages":[1.5]}),
             json!({"ask":"text"}),
             json!({"ask":"change","since":-1}),
+            json!({"ask":"flag"}),
+            wish("$deleted", json!(true)),
+            wish("$seen $flagged", json!(true)),
+            wish("$seen", json!(1)),
+            json!({"ask":"dismiss"}),
         ] {
             assert_eq!(peer.get(nonsense), json!({"error":"invalid"}));
         }
@@ -368,6 +445,49 @@ mod tests {
         // Too long to read, so nothing after it can be trusted.
         peer.0.write_all(&[0, 1, 0, 1]).unwrap();
         assert_eq!(peer.hear(), None);
+    }
+
+    /// Asks for a flag of the older message.
+    fn wish(flag: &str, on: Value) -> Value {
+        json!({"ask":"flag","account":7,"folder":1,"remote":"1","flag":flag,"on":on})
+    }
+
+    #[test]
+    fn a_change_is_stored_shown_and_wakes_its_account() {
+        let (_tmp, _writer, desk) = desk();
+        let mut peer = Peer::new(&desk);
+        let woken = |account| std::pin::pin!(desk.queued(account).notified()).enable();
+        let mailbox = peer.get(json!({"ask":"mailboxes"}))["mailboxes"][0]["id"].clone();
+        let order = peer.get(json!({"ask":"order","mailboxes":[mailbox]}));
+        let old = order["messages"][1].clone();
+        assert!(!woken(7) && !woken(8));
+        for (flag, on, shown) in [
+            (STARRED, true, json!([STARRED, SEEN])),
+            (SEEN, false, json!([STARRED])),
+            (STARRED, false, json!([])),
+        ] {
+            assert_eq!(peer.get(wish(flag, json!(on))), json!({"stored":true}));
+            let rows = peer.get(json!({"ask":"rows","messages":[old]}));
+            assert_eq!(rows["rows"][0]["flags"], shown);
+            assert!(woken(7) && !woken(8));
+        }
+        let mut gone = wish(SEEN, json!(true));
+        gone["remote"] = json!("3");
+        assert_eq!(peer.get(gone), json!({"stored":false}));
+        assert!(!woken(7));
+
+        let give_up = |store: &mut Store| {
+            let scope = store.bind(7, "INBOX")?;
+            let id = store.claim(scope)?.unwrap().id;
+            store.refuse(scope, id, aether_storage::Refusal::Forbidden)
+        };
+        desk.store(give_up).ok().unwrap();
+        let refused = peer.get(json!({"ask":"mailboxes"}))["refused"].clone();
+        assert_eq!(refused["count"], 1);
+        let last = &refused["last"];
+        assert_eq!(peer.get(json!({"ask":"dismiss","last":last})), json!({}));
+        let refused = peer.get(json!({"ask":"mailboxes"}))["refused"].clone();
+        assert_eq!(refused["count"], 0);
     }
 
     #[test]
@@ -418,12 +538,13 @@ mod tests {
 
     #[test]
     fn closing_ends_every_connection_and_the_reader() {
-        let (_tmp, store, desk) = desk();
+        let (_tmp, writer, desk) = desk();
         let [mut idle, mut waiting, mut asking] = [0; 3].map(|_| Peer::new(&desk));
         waiting.ask(&json!({"ask":"change","since":0}));
         let busy = thread::spawn(move || {
-            let question = json!({"ask":"mailboxes"});
-            while send(&asking.0, &question).is_ok() && asking.hear().is_some() {}
+            let questions = [json!({"ask":"mailboxes"}), wish(STARRED, json!(true))];
+            let mut questions = questions.iter().cycle();
+            while send(&asking.0, questions.next().unwrap()).is_ok() && asking.hear().is_some() {}
         });
         thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
@@ -435,6 +556,7 @@ mod tests {
         busy.join().unwrap();
         assert_eq!(Peer::new(&desk).hear(), Some(json!({"error":"locked"})));
         // Nothing holds the profile any more.
-        drop(store);
+        drop(desk);
+        writer.join().unwrap();
     }
 }

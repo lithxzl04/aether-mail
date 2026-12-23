@@ -41,21 +41,24 @@ A killed process can leave a socket, handled at next startup.
 
 ## mail.sock
 
-Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
+Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
 
 Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 64 KiB, begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
 
 |Question|Answer|
 |---|---|
-|`{"ask":"mailboxes"}`|`revision`, `accounts` with `id` and `address`, `mailboxes` with `id`, `account`, `name` and `role`|
+|`{"ask":"mailboxes"}`|`revision`, `accounts` with `id` and `address`, `mailboxes` with `id`, `account`, `name` and `role`, `refused` with `count` and `last` for the changes that were given up|
 |`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null|
-|`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
+|`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `folder`, `remote`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
 |`{"ask":"text","message":5}`|`text`, or null if it is gone|
 |`{"ask":"change","since":7}`|`revision`, as soon as it is not 7, at most twice a second|
+|`{"ask":"flag","account":1,"folder":2,"remote":"…","flag":"$seen","on":true}`|`stored`, once the change cannot get lost any more. False if the message is gone. Only `$seen` and `$flagged`|
+|`{"ask":"dismiss","last":9}`|`{}`. Forgets the refused changes up to that `last`|
 
 - `received` is in seconds since 1970, by the server's clock. 0 means unknown.
 - `change` blocks its connection, so a window uses a second one for it. The revision starts again with every unlock.
-- A number can be used again for another message. Ask again after every change, and never use it to change something.
+- A number can be used again for another message. Ask again after every change. To change a message, name it with the `account`, `folder` and `remote` of its row.
+- `flags` contains changes that the server does not have yet.
 - Errors are `{"error":…}` with `locked` or `busy` (more than 4 connections) before the first question, and `invalid` or `storage` as an answer.
 
 A lock interrupts a running question, closes the second connection to the profile and ends every client's connection before it replies `locked`.

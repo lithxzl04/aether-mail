@@ -606,3 +606,19 @@ In each run the inventory matched the second client after every step. Local sear
 - **A message without sender, subject or date header** was stored with empty fields and synced like the others.
 
 Not covered: nested mailboxes, more than a handful of messages, renaming a mailbox while the daemon runs, and any hosted provider.
+
+## D40 • Changed flags at Dovecot and Stalwart through mail.sock
+
+2026-12-23 • The release build of `aetherd serve --sync` with one IMAP and one JMAP account, in a network namespace with nothing but loopback. Dovecot 2.4.5 as in D36 and Stalwart 0.15.5 as in D33, with invented messages. A Python script asked for changes on `mail.sock`, and a second client read the flags from the server. High confidence for this setup, none for other servers. The scripts are not kept.
+
+|Action|Dovecot, four runs|Stalwart, two runs|
+|---|---|---|
+|Star and mark as read|on the server after 1.1 to 1.2 s|1.1 s, together with an unread|
+|Take a star back|0.9 to 1.1 s|not tried|
+|Change a message that another client just deleted|refused after 0.9 to 1.0 s|refused after 1.0 s|
+|Three changes while the server is stopped for 6.5 s|shown at once, none given up, all there within 0.3 s of the restart|not tried|
+|Compare all flags at the end|same on both sides|same on both sides|
+
+One second of each time is the wait for more changes. Dovecot ran three times with CONDSTORE and QRESYNC and once with neither. The times are from the first three runs. The fourth was only checked for the same flags at the end.
+
+Not covered: a connection that breaks in the middle of a change (scripted in the daemon's tests), a server that is away for minutes, CONDSTORE without QRESYNC, and any hosted provider.

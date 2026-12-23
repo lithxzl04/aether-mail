@@ -74,8 +74,6 @@ pub struct Imap {
     /// Every new connection needs it.
     password: Zeroizing<String>,
     connection: Option<Connection>,
-    /// Folders in which this account changed a flag that has not been read back yet.
-    written: BTreeSet<String>,
     pub(super) compare_every: Duration,
 }
 
@@ -1250,7 +1248,6 @@ impl Imap {
             server,
             password,
             connection: None,
-            written: BTreeSet::new(),
             compare_every: COMPARE_EVERY,
         }
     }
@@ -1303,11 +1300,7 @@ impl Mailbox for Imap {
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
-        // Without a report from the server, only a comparison shows this account's own change.
-        let every = match self.written.contains(folder) {
-            true => Duration::ZERO,
-            false => self.compare_every,
-        };
+        let every = self.compare_every;
         let (token, way) = match from {
             Position::Start => (None, Way::Scan),
             Position::Resume(token) => (Some(token), Way::Scan),
@@ -1320,25 +1313,17 @@ impl Mailbox for Imap {
             return Err(Protocol);
         }
         let connection = self.connect().await?;
-        let batch = connection.page(folder, at, way, limit).await?;
-        if matches!(batch.coverage, Coverage::Delta { more: false, .. }) {
-            self.written.remove(folder);
-        }
-        Ok(batch)
+        connection.page(folder, at, way, limit).await
     }
 
     async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
         let Some(uid) = uid(&change.id) else {
             return Written::Refused(Refusal::Invalid);
         };
-        let written = match self.connect().await {
+        match self.connect().await {
             Ok(connection) => connection.store(folder, uid, change).await,
             Err(failure) => Written::NotSent(failure),
-        };
-        if matches!(written, Written::Done | Written::Unknown) {
-            self.written.insert(folder.to_owned());
         }
-        written
     }
 
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>> {

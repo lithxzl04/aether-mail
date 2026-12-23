@@ -1,5 +1,5 @@
 use aether_core::Scope;
-use aether_ipc::{Mail, Mailbox};
+use aether_ipc::{Mail, Mailbox, SEEN, STARRED};
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
@@ -238,14 +238,45 @@ fn mail_is_read_until_the_next_lock() {
     let text = mail.text(rows[0].id).unwrap();
     assert_eq!(text.as_ref(), Some(&rows[0].subject));
 
+    // One change arrives. The newest message of the second account refuses every change.
+    for row in &rows[..2] {
+        assert!(!row.has(SEEN) && !row.has(STARRED));
+        assert!(mail.flag(row, STARRED, true).unwrap());
+    }
+    let starred = |mail: &mut Mail| {
+        let rows = mail.rows(&order.messages[..2]).unwrap().into_iter();
+        rows.filter(|row| row.has(STARRED))
+            .map(|row| row.account)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starred(&mut mail).len(), 2);
+    let refused = |mail: &mut Mail| mail.mailboxes().unwrap().refused;
+    let told = eventually("the refusal is not told", || {
+        Some(refused(&mut mail)).filter(|refused| refused.count > 0)
+    });
+    assert_eq!(starred(&mut mail), [1]);
+
     // A lock ends both, also the one that waits.
-    let waiting = std::thread::spawn(move || changes.change(order.revision).is_err());
+    let mut revision = order.revision;
+    let waiting = std::thread::spawn(move || {
+        while let Ok(now) = changes.change(revision) {
+            revision = now;
+        }
+    });
     sleep(Duration::from_millis(100));
     let lock = command(root, "lock").output().unwrap();
     assert!(lock.status.success());
-    assert!(waiting.join().unwrap());
+    waiting.join().unwrap();
     assert!(mail.mailboxes().is_err());
     assert!(locked());
+    // Both outcomes are kept until the user says otherwise.
+    assert!(input(root, "unlock", PASS).status.success());
+    let mut mail = connect();
+    assert_eq!(starred(&mut mail), [1]);
+    assert_eq!(refused(&mut mail), told);
+    mail.dismiss(told).unwrap();
+    assert_eq!(refused(&mut mail).count, 0);
+    assert!(command(root, "lock").output().unwrap().status.success());
     // Nothing keeps the profile open.
     assert!(Store::unlock(&root.join("aether/profile"), PASS).is_ok());
     assert!(command(root, "stop").output().unwrap().status.success());

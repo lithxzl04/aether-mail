@@ -163,6 +163,11 @@ fn scoped_replay_rollback_and_reset() {
     assert_eq!(db.continuation(A).unwrap().as_deref(), Some("next"));
     assert_eq!(db.search(A, "aetherprivatecanary").unwrap(), ["7"]);
     assert!(db.search(A, "staged").unwrap().is_empty());
+    assert!(db.claim(A).unwrap().is_none());
+    assert_eq!(
+        db.outstanding(A).unwrap().unwrap().1,
+        OperationState::Blocked
+    );
     db.apply(
         &mid,
         Page::Complete("one".into()),
@@ -177,11 +182,8 @@ fn scoped_replay_rollback_and_reset() {
     assert!(db.search(A, "aetherprivatecanary").unwrap().is_empty());
     assert_eq!(db.search(A, "staged").unwrap(), ["9"]);
     assert!(db.continuation(A).unwrap().is_none());
-    assert!(db.claim(A).unwrap().is_none());
-    assert_eq!(
-        db.outstanding(A).unwrap().unwrap().1,
-        OperationState::Blocked
-    );
+    // The change waited for the scan.
+    assert_eq!(db.claim(A).unwrap().unwrap().id, op(1).id);
     assert_eq!(db.claim(B).unwrap().unwrap().id, op(1).id);
     assert_eq!(db.search(B, "unrelated").unwrap(), ["7"]);
 }
@@ -218,8 +220,8 @@ fn restart_never_reissues_uncertain_work() {
             wait: Duration::ZERO
         }
     );
-    db.resolve(A, op(1).id).unwrap();
     db.enqueue(&saved, &op(1)).unwrap();
+    db.resolve(A, op(1).id).unwrap();
     assert_eq!(db.claim(A).unwrap().unwrap().id, op(2).id);
     db.resolve(A, op(2).id).unwrap();
     assert!(db.outstanding(A).unwrap().is_none());
@@ -289,6 +291,7 @@ fn a_refused_change_leaves_the_queue_and_stays_listed() {
         Refusal::Gone,
         Refusal::Invalid,
         Refusal::Unsupported,
+        Refusal::Unconfirmed,
     ];
     for (n, why) in (1..).zip(all) {
         db.enqueue(&saved, &op(n)).unwrap();
@@ -305,16 +308,14 @@ fn a_refused_change_leaves_the_queue_and_stays_listed() {
     let listed: Vec<_> = db.refused(A).unwrap().iter().map(|r| r.1).collect();
     assert_eq!(listed, all);
     assert!(db.refused(B).unwrap().is_empty());
-    db.enqueue(&saved, &op(6)).unwrap();
     db.enqueue(&saved, &op(7)).unwrap();
-    db.claim(A).unwrap().unwrap();
-    assert_eq!(db.attention(A.account), Ok((5, 1)));
-    assert_eq!(db.attention(B.account), Ok((0, 0)));
-    db.resolve(A, op(1).id).unwrap();
-    assert_eq!(db.attention(A.account), Ok((4, 1)));
-    // Queueing a dismissed change again does not revive it.
-    db.enqueue(&saved, &op(1)).unwrap();
-    assert_eq!(db.refused(A).unwrap().len(), 4);
+    assert_eq!(db.given_up(A.account), Ok(6));
+    assert_eq!(db.given_up(B.account), Ok(0));
+    // A refused change was not confirmed.
+    assert_eq!(db.resolve(A, op(1).id), Err(Error::Conflict));
+    db.dismiss(1).unwrap();
+    assert_eq!(db.given_up(A.account), Ok(5));
+    assert_eq!(db.claim(A).unwrap().unwrap().id, op(7).id);
 }
 
 #[test]

@@ -65,3 +65,7 @@ The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). Wha
 ## The first window • 2026-12-23
 
 `aether` shows the combined inbox and one message as plain text ([T44](logs/index.md), [what is built](design/user-interface.md#what-is-built)). It unlocks and locks Aether, is used with the keyboard, can be read by a screen reader, and has no network. It only shows mail. Nothing can be changed or written with it, and it was used with invented accounts only.
+
+## Reading and starring • 2026-12-23
+
+The window can mark mail as read or unread and star it ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md), [design](design/changing-mail.md)). A change is stored before it is shown, sent after about a second, and never holds up later ones for good. Changes that the server did not accept are counted in the window. It worked against a local Dovecot and a local Stalwart ([D40](research/protocol-trials.md#d40--changed-flags-at-dovecot-and-stalwart-through-mailsock)). Mail still cannot be moved, deleted or written.

@@ -7,19 +7,21 @@ use crate::{
     session::Event,
 };
 use aether_core::Scope;
+pub use aether_storage::Mutation;
 use aether_storage::{Change, Envelope, Error, Marks, OperationState, Page, Place, Refusal, Store};
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, oneshot},
-    time::{sleep, timeout},
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 pub mod imap;
 pub mod jmap;
 
 /// Time between looks at an account that is up to date.
-// shortcut: no command queues changes yet. Wake the task from it once one does.
 const POLL: Duration = Duration::from_secs(30);
+/// After a change was queued, time for more of them and for taking it back.
+const SETTLE: Duration = Duration::from_secs(1);
 /// Bound on one adapter call, so a server that stops answering cannot hold an account forever.
 const CALL_LIMIT: Duration = Duration::from_secs(300);
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
@@ -34,7 +36,7 @@ const UNREADABLE_PAUSE: Duration = Duration::from_secs(15 * 60);
 const LONGEST_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Stored messages handed to an adapter at once for a comparison.
 const WINDOW: usize = if cfg!(test) { 4 } else { 1000 };
-/// Reads spent on a change with an unknown outcome before the user has to decide (D21).
+/// Reads spent on a change with an unknown outcome before it is given up (D21, ADR-0019).
 const CHECKS: u32 = 3;
 
 /// Where the committed state of a folder says to continue.
@@ -112,31 +114,6 @@ pub enum Written {
     Refused(Refusal),
     /// Anything else.
     Unknown,
-}
-
-/// A change the user asked for. Doing it twice has the same effect as doing it once.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Mutation {
-    pub id: String,
-    pub flag: String,
-    pub on: bool,
-}
-
-impl Mutation {
-    /// The stored form is `+flag id` or `-flag id`. `None` for anything else.
-    fn decode(payload: &[u8]) -> Option<Self> {
-        let (change, id) = std::str::from_utf8(payload).ok()?.split_once(' ')?;
-        let (on, flag) = match (change.strip_prefix('+'), change.strip_prefix('-')) {
-            (Some(flag), _) => (true, flag),
-            (_, Some(flag)) => (false, flag),
-            _ => return None,
-        };
-        (!flag.is_empty() && !id.is_empty()).then(|| Self {
-            id: id.to_owned(),
-            flag: flag.to_owned(),
-            on,
-        })
-    }
 }
 
 /// One login at one server. Futures are dropped at an await point when the session locks, and
@@ -235,11 +212,13 @@ fn random() -> u64 {
     getrandom::u64().unwrap_or(0)
 }
 
-/// Runs until the session locks or the server refuses the login.
+/// Runs until the session locks or the server refuses the login. `queued` tells it that a change
+/// waits to be sent.
 pub async fn sync<M: Mailbox, T: Transport>(
     account: u64,
     mut mailbox: M,
     events: mpsc::Sender<Event>,
+    queued: Arc<Notify>,
     mut submission: Option<(T, Outbox)>,
 ) {
     let db = Db { account, events };
@@ -254,6 +233,8 @@ pub async fn sync<M: Mailbox, T: Transport>(
         Err(_) => return db.show("storage-error").await,
     }
     let mut failures = 0u32;
+    // When to look at every folder. Until then, only at those where a change waits.
+    let mut due = Instant::now();
     loop {
         // Share the login serially. A pause on either path precedes the next claim.
         let step = match &mut submission {
@@ -266,19 +247,27 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 mailbox.disconnect();
                 Err(Stop::Server(error))
             }
-            Step::Idle | Step::Attempted => round(&db, &mut mailbox).await,
+            Step::Attempted => {
+                due = Instant::now();
+                round(&db, &mut mailbox, true).await
+            }
+            Step::Idle => round(&db, &mut mailbox, Instant::now() >= due).await,
         };
         let stop = match result {
             Ok(state) => {
                 failures = 0;
-                db.show(state).await;
-                if matches!(step, Step::Idle) {
-                    sleep(POLL).await;
+                if let Some(state) = state {
+                    due = Instant::now() + POLL;
+                    db.show(state).await;
+                }
+                if matches!(step, Step::Idle) && timeout_at(due, queued.notified()).await.is_ok() {
+                    sleep(SETTLE).await;
                 }
                 continue;
             }
             Err(stop) => stop,
         };
+        due = Instant::now();
         failures = failures.saturating_add(1);
         let retry = backoff(failures, random());
         let state = match stop {
@@ -316,10 +305,11 @@ async fn hold(db: &Db, pause: Duration) {
         .await;
 }
 
-/// Brings every folder up to date once. Returns the account's state for the user. After any
-/// error the next round connects again.
-async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
-    let result = visit(db, mailbox).await;
+/// Brings every folder up to date once, or only those where a change waits. Returns the
+/// account's state for the user if it looked at all of them. After any error the next round
+/// connects again.
+async fn round<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Option<String>, Stop> {
+    let result = visit(db, mailbox, all).await;
     if result.is_err() {
         mailbox.disconnect();
     }
@@ -328,13 +318,16 @@ async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
 
 // shortcut: folders take turns, so a long first scan holds back the others and their queued
 // changes. Interleave them before real mailboxes.
-async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
+async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Option<String>, Stop> {
     let account = db.account;
     let mut lost = 0;
     let mut broken = false;
     for folder in call(mailbox.folders()).await? {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
+        if !all && db.ask(move |s| s.outstanding(scope)).await?.is_none() {
+            continue;
+        }
         let places = call(mailbox.mailboxes(&folder)).await?;
         db.ask(move |store| store.describe(scope, &places)).await?;
         let queue = push(db, mailbox, &folder, scope).await;
@@ -361,25 +354,24 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
     if broken {
         return Err(Failure::Protocol.into());
     }
+    if !all {
+        return Ok(None);
+    }
     let summary = move |store: &mut Store| {
         let mut revision = 0;
         for (scope, _) in store.bound(account)? {
             revision += store.checkpoint(scope)?.revision();
         }
-        Ok((revision, store.attention(account)?))
+        Ok((revision, store.given_up(account)?))
     };
-    let (revision, (refused, review)) = db.ask(summary).await?;
+    let (revision, refused) = db.ask(summary).await?;
     let mut state = format!("synced@{revision}");
-    for (name, count) in [
-        ("refused", refused),
-        ("review", review),
-        ("no-access", lost),
-    ] {
+    for (name, count) in [("refused", refused), ("no-access", lost)] {
         if count > 0 {
             state += &format!(",{name}-{count}");
         }
     }
-    Ok(state)
+    Ok(Some(state))
 }
 
 /// Fetches and commits pages until the folder is current.
@@ -521,7 +513,8 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
 }
 
 /// Sends the folder's queued changes in order, and finds out what became of an uncertain one.
-/// Such a change is never sent again.
+/// Such a change is never sent again. If no check confirms it, it is given up, so that it cannot
+/// hold up the others for good (ADR-0019).
 async fn push<M: Mailbox>(
     db: &Db,
     mailbox: &mut M,
@@ -532,6 +525,7 @@ async fn push<M: Mailbox>(
         let id = operation.id;
         let change = Mutation::decode(&operation.payload);
         match state {
+            // A new scan has to end first.
             OperationState::Blocked => return Ok(()),
             OperationState::Pending => {
                 // Uncertain before the first byte leaves, so a lock or crash cannot repeat it.
@@ -547,8 +541,8 @@ async fn push<M: Mailbox>(
                     Written::Refused(why) => {
                         db.ask(move |store| store.refuse(scope, id, why)).await?;
                     }
-                    // Nothing in the queue can be sent from a void position. The reset blocks
-                    // it for the user, and the pull that follows scans again.
+                    // Nothing in the queue can be sent from a void position. The reset holds it
+                    // until the pull that follows has scanned again.
                     Written::NotSent(Failure::Expired) => {
                         mailbox.disconnect();
                         let reset = move |store: &mut Store| {
@@ -568,7 +562,10 @@ async fn push<M: Mailbox>(
             }
             OperationState::Uncertain { reads, wait } => {
                 let Some(change) = change.filter(|_| reads < CHECKS) else {
-                    return Ok(());
+                    let give_up =
+                        move |store: &mut Store| store.refuse(scope, id, Refusal::Unconfirmed);
+                    db.ask(give_up).await?;
+                    continue;
                 };
                 sleep(wait).await;
                 let (reads, wait) = (reads + 1, backoff(reads + 1, random()));
@@ -583,9 +580,9 @@ async fn push<M: Mailbox>(
                         db.ask(move |store| store.refuse(scope, id, Refusal::Gone))
                             .await?;
                     }
-                    Err(Failure::Interrupted | Failure::Expired | Failure::Protocol) => {
-                        mailbox.disconnect();
-                    }
+                    Err(Failure::Expired | Failure::Protocol) => mailbox.disconnect(),
+                    // Also without a connection. The next round spends a check only once the
+                    // server has answered something else.
                     Err(failure) => return Err(failure.into()),
                 }
             }
@@ -594,7 +591,7 @@ async fn push<M: Mailbox>(
     Ok(())
 }
 
-/// One folder with invented messages that never change.
+/// One folder with invented messages. Nothing but the user changes them.
 pub struct Synthetic {
     /// Subject and text of the newest one.
     body: &'static str,
@@ -603,6 +600,7 @@ pub struct Synthetic {
 }
 
 const SYNTHETIC_CURSOR: &str = "synthetic-v1";
+const SYNTHETIC_REFUSES: &str = "synthetic beta";
 
 impl Synthetic {
     /// Message `n`, counted from the newest. Each is 47 minutes older than the one before.
@@ -685,8 +683,12 @@ impl Mailbox for Synthetic {
         })
     }
 
-    async fn write(&mut self, _: &str, _: &Mutation) -> Written {
-        Written::Refused(Refusal::Unsupported)
+    /// The newest message of the second account refuses, so that one can see how that looks.
+    async fn write(&mut self, _: &str, change: &Mutation) -> Written {
+        match (self.body, &*change.id) {
+            (SYNTHETIC_REFUSES, "1") => Written::Refused(Refusal::Forbidden),
+            _ => Written::Done,
+        }
     }
 
     async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
@@ -705,7 +707,7 @@ pub fn synthetic(count: u32) -> Vec<(u64, Synthetic)> {
     };
     vec![
         (1, account("synthetic alpha", 0)),
-        (2, account("synthetic beta", 2)),
+        (2, account(SYNTHETIC_REFUSES, 2)),
     ]
 }
 

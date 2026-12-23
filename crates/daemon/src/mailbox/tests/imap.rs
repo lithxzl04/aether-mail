@@ -400,11 +400,8 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
             "UID STORE 8 +FLAGS (\\Flagged)",
             "* 2 FETCH (UID 8 FLAGS (\\Answered \\Flagged))\r\nTAG OK done\r\n".into(),
         ),
+        // The confirmed change is stored already, so nothing is listed for it.
         folder(12, 3),
-        (
-            "UID FETCH 1:11 (UID FLAGS)",
-            list(&[(4, ""), (8, "\\Answered \\Flagged"), (11, "")]),
-        ),
         folder(12, 3),
         (END, String::new()),
     ]);
@@ -430,7 +427,7 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
             .unwrap();
         pull(&db, &mut imap, "INBOX", scope).await.unwrap();
         assert_eq!(stored(&db, scope).await, ["42/4", "42/8 $answered"]);
-        // A new scan would have handed it to the user.
+        // A new scan would have held it.
         let head = db.ask(move |store| store.outstanding(scope)).await.unwrap();
         assert!(matches!(head, Some((_, OperationState::Pending))));
 
@@ -440,8 +437,9 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
             ["42/4", "42/8 $answered", "42/11"]
         );
         push(&db, &mut imap, "INBOX", scope).await.unwrap();
-        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
         let flagged = ["42/4", "42/8 $answered $flagged", "42/11"];
+        assert_eq!(stored(&db, scope).await, flagged);
+        pull(&db, &mut imap, "INBOX", scope).await.unwrap();
         assert_eq!(stored(&db, scope).await, flagged);
         pull(&db, &mut imap, "INBOX", scope).await.unwrap();
     });

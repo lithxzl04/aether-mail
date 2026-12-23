@@ -1,6 +1,10 @@
 //! A second, read-only connection to an unlocked profile, so that a list never waits for the
 //! storage thread (ADR-0018). It sees what is committed, and only what the scopes have published.
-use crate::{Envelope, Error, Interrupter, Result, sync::split};
+use crate::{
+    Envelope, Error, Interrupter, Result,
+    flag::{overlay, waiting},
+    sync::split,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 use std::{collections::BTreeSet, iter, path::Path};
 
@@ -31,7 +35,11 @@ pub type Spot = (i64, i64);
 pub struct Row {
     pub id: i64,
     pub account: u64,
+    /// The scope and the server's name for the message, which [`crate::Store::set_flag`] needs.
+    pub folder: u64,
+    pub remote: String,
     pub envelope: Envelope,
+    /// With the changes that wait to be sent.
     pub flags: BTreeSet<String>,
 }
 
@@ -127,29 +135,48 @@ impl Reader {
     }
 
     /// What a list shows. Leaves out messages that are gone.
-    pub fn rows(&self, messages: &[i64]) -> Result<Vec<Row>> {
-        let mut stmt = self.db.prepare(
-            "SELECT m.account,sender,subject,received,flags FROM message m
+    pub fn rows(&mut self, messages: &[i64]) -> Result<Vec<Row>> {
+        // Or a change could be confirmed between the two statements, and show in neither.
+        let tx = self.db.transaction()?;
+        let waiting = waiting(&tx)?;
+        let mut stmt = tx.prepare(
+            "SELECT m.account,sender,subject,received,flags,m.scope,remote_id FROM message m
             JOIN scope s ON s.account=m.account AND s.id=m.scope
             WHERE local_id=? AND born<=visible AND seen>=visible",
         )?;
         let mut rows = Vec::with_capacity(messages.len());
         for &id in messages {
             let row = stmt.query_row([id], |r| {
+                let key = (r.get(0)?, r.get(5)?, r.get(6)?);
+                let mut flags = split(r.get(4)?);
+                overlay(&mut flags, waiting.get(&key));
+                let (account, folder, remote) = key;
                 Ok(Row {
                     id,
-                    account: u64::from_be_bytes(r.get(0)?),
+                    account: u64::from_be_bytes(account),
+                    folder: u64::from_be_bytes(folder),
+                    remote,
                     envelope: Envelope {
                         sender: r.get(1)?,
                         subject: r.get(2)?,
                         received: r.get(3)?,
                     },
-                    flags: split(r.get(4)?),
+                    flags,
                 })
             });
             rows.extend(row.optional()?);
         }
         Ok(rows)
+    }
+
+    /// How many changes were given up, and what [`crate::Store::dismiss`] needs once the user
+    /// knows.
+    pub fn refused(&self) -> Result<(u32, i64)> {
+        Ok(self.db.query_row(
+            "SELECT count(*),coalesce(max(seq),0) FROM intent WHERE state='refused'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     /// The text of a message, or `None` if it is gone.

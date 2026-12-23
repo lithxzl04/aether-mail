@@ -101,13 +101,13 @@ One Aether account is one login and one remote account. Shared JMAP accounts wai
 
 Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 
-1. **`release`** puts a claimed intent back for `NotSent`. After a reset it becomes blocked instead of pending, because its base is gone. It is refused once the intent has been checked, since only a write that may have left is checked.
+1. **`release`** puts a claimed intent back for `NotSent`. After a reset it becomes blocked instead of pending until the new scan is published ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). It is refused once the intent has been checked, since only a write that may have left is checked.
 2. **`bind`** gives a remote folder its scope number, the same one every time. `bound` lists them.
 3. **`set_pause` and `pause`** hold the wait and when it ends on the wall clock (since schema v7). What is left is never more than the wait. The caller compares overlapping pauses, because only it knows how much time has passed.
 4. **`save_check`** keeps the spent reads and the wait on the intent itself. One change per call means one intent per check, so D24's list of IDs is not needed. Claiming starts the record at zero in the same write, as D23 requires. Reads cannot go down.
 5. **Marks** are columns of `message`, and the text is in `message_text`. A change of marks writes neither the text nor the search index. In a full scan, a message with changed marks still gets a new row with its text.
 
-6. **`refuse`** ends a claimed intent whose outcome is a certain no, with the reason (schema v6). It no longer holds up the queue and is listed by `refused` until it is resolved.
+6. **`refuse`** ends a claimed intent whose outcome is a certain no, with the reason (schema v6). It no longer holds up the queue and is listed by `refused` until the user dismisses it.
 
 Attachments and message bodies on demand need their own design before `content` is built.
 
@@ -138,7 +138,7 @@ Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter uses the
 
 A write counts as done only if the answer shows the flag on that UID, because OK alone also comes for a message that is gone. A NO without a specific code stays unknown. A UID from another epoch is never sent.
 
-The driver changed with it. `NotSent(Expired)` resets the folder, which blocks its queue for the user and scans again. `Protocol`, from a write or a page, no longer keeps the same folder's new mail or the other folders waiting. The round still ends with that error and backs off.
+The driver changed with it. `NotSent(Expired)` resets the folder, which holds its queue until it is scanned again. `Protocol`, from a write or a page, no longer keeps the same folder's new mail or the other folders waiting. The round still ends with that error and backs off.
 
 Known limits, to settle before live accounts:
 
@@ -165,6 +165,5 @@ Before live accounts: the rest of the [connection design](connections.md#order-o
 Known limits of the sync task:
 
 - Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
-- Nothing queues a change yet, so changes are looked for once per poll (30 s) instead of at once.
 - The only change is setting or clearing one flag.
 - Serializing JMAP sends and sync honors login-wide pauses but a long scan can delay the next send.

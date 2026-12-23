@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The flags that a program may change.
+pub const SEEN: &str = "$seen";
+pub const STARRED: &str = "$flagged";
+
 /// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
 const ANSWER: usize = 8 * 1024 * 1024;
 
@@ -58,6 +62,14 @@ pub struct Mailboxes {
     /// The address of each account.
     pub accounts: Vec<(u64, String)>,
     pub mailboxes: Vec<Mailbox>,
+    pub refused: Refused,
+}
+
+/// Changes that Aether gave up, because the server refused them or did not confirm them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Refused {
+    pub count: u64,
+    last: i64,
 }
 
 pub struct Order {
@@ -68,13 +80,29 @@ pub struct Order {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// Only for showing. After the message is gone, another one can get the same number.
     pub id: i64,
     pub account: u64,
+    folder: u64,
+    /// The server's name for it.
+    remote: String,
     pub sender: String,
     pub subject: String,
     /// Seconds since 1970 by the server's clock, or 0.
     pub received: i64,
     pub flags: Vec<String>,
+}
+
+impl Row {
+    pub fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|other| other == flag)
+    }
+
+    /// Whether both are the same message, which equal numbers do not tell.
+    pub fn is(&self, other: &Self) -> bool {
+        let name = |row: &Self| (row.account, row.folder, row.remote.clone());
+        name(self) == name(other)
+    }
 }
 
 /// No text contains a NUL, which C libraries take for its end.
@@ -133,6 +161,10 @@ impl Mail {
                     role: (!role.is_null()).then(|| text(role)).transpose()?,
                 })
             })?,
+            refused: Refused {
+                count: number(answer["refused"]["count"].as_u64())?,
+                last: number(answer["refused"]["last"].as_i64())?,
+            },
         })
     }
 
@@ -167,6 +199,8 @@ impl Mail {
             Ok(Row {
                 id: number(row["id"].as_i64())?,
                 account: number(row["account"].as_u64())?,
+                folder: number(row["folder"].as_u64())?,
+                remote: row["remote"].as_str().ok_or_else(invalid)?.to_owned(),
                 sender: text(&row["sender"])?,
                 subject: text(&row["subject"])?,
                 received: number(row["received"].as_i64())?,
@@ -180,6 +214,22 @@ impl Mail {
         let answer = self.get(&json!({"ask":"text","message":message}))?;
         let body = &answer["text"];
         (!body.is_null()).then(|| text(body)).transpose()
+    }
+
+    /// Sets or clears [`SEEN`] or [`STARRED`]. The daemon keeps the change until the server has
+    /// it. False if the message is gone.
+    pub fn flag(&mut self, row: &Row, flag: &str, on: bool) -> io::Result<bool> {
+        let answer = self.get(
+            &json!({"ask":"flag","account":row.account,"folder":row.folder,
+            "remote":row.remote,"flag":flag,"on":on}),
+        )?;
+        number(answer["stored"].as_bool())
+    }
+
+    /// Forgets the refused changes, once the user knows about them.
+    pub fn dismiss(&mut self, refused: Refused) -> io::Result<()> {
+        self.get(&json!({"ask":"dismiss","last":refused.last}))?;
+        Ok(())
     }
 
     /// Waits until the mail is not as it was at `revision`, however long that takes. Needs a
@@ -225,8 +275,8 @@ mod tests {
 
     #[test]
     fn answers_are_checked_and_carry_no_nul() {
-        let row = json!({"id":1,"account":2,"sender":"a\0b","subject":"c\nd","received":3,
-            "flags":["$seen"]});
+        let row = json!({"id":1,"account":2,"folder":3,"remote":"r","sender":"a\0b",
+            "subject":"c\nd","received":3,"flags":["$seen"]});
         let mut wrong = row.clone();
         wrong["received"] = json!("3");
         let (mut mail, server) = scripted(vec![
@@ -236,6 +286,7 @@ mod tests {
             json!({"text":"\0"}),
             json!({"error":"busy"}),
             json!({"something":"else"}),
+            json!({"stored":true}),
         ]);
         let rows = mail.rows(&[1]).unwrap();
         assert_eq!(
@@ -247,7 +298,16 @@ mod tests {
         assert_eq!(mail.text(1).unwrap(), Some("\u{fffd}".into()));
         assert_eq!(mail.change(1).unwrap_err().to_string(), "busy");
         assert!(mail.mailboxes().is_err());
-        server.join().unwrap();
+        assert!(mail.flag(&rows[0], STARRED, true).unwrap());
+        let mut other = rows[0].clone();
+        other.flags.clear();
+        assert!(rows[0].is(&other));
+        other.remote = "s".into();
+        assert!(!rows[0].is(&other));
+        let asked = server.join().unwrap().pop().unwrap();
+        let expected = json!({"ask":"flag","account":2,"folder":3,"remote":"r",
+            "flag":"$flagged","on":true});
+        assert_eq!(asked, expected);
         // The daemon is gone.
         assert!(mail.text(1).is_err());
     }

@@ -1,10 +1,11 @@
 //! The driver against two in-memory servers with random faults (first run as trial D27), and
 //! against scripted answers to a write.
 use super::*;
+use crate::smtp::Smtp;
 use aether_storage::Operation;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
     thread::{self, JoinHandle},
 };
 
@@ -533,6 +534,11 @@ impl Mailbox for Script {
     fn disconnect(&mut self) {}
 }
 
+/// Looks at every folder.
+async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
+    super::round(db, mailbox, true).await.map(Option::unwrap)
+}
+
 /// Queues one change per payload, with IDs from 1.
 async fn queue(db: &Db, payloads: &[&'static str]) -> Scope {
     let (account, payloads) = (db.account, payloads.to_vec());
@@ -611,15 +617,15 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             None,
             &[],
         ),
-        // The position is void, so the folder is scanned again. The queue waits for the user.
+        // The position is void, so the folder is scanned again. Both messages are gone.
         (
             &[SET, CLEAR],
             vec![Some(Written::NotSent(Expired))],
             vec![],
             &["write a"],
-            Ok("synced@3,review-2"),
-            Some((1, None)),
-            &[],
+            Ok("synced@3,refused-2"),
+            None,
+            &[(1, Refusal::Gone), (2, Refusal::Gone)],
         ),
         // Unknown, then found done.
         (
@@ -631,13 +637,23 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             None,
             &[],
         ),
-        // Unknown to the end. Neither it nor a later change is sent.
+        // Unknown to the end. It is not sent again, and the next change goes on.
+        (
+            &[SET, CLEAR],
+            vec![Some(Written::Unknown), Some(Written::Done)],
+            vec![Ok(Some(false)), Err(Expired), Ok(Some(false))],
+            &["write a", "read a", "read a", "read a", "write b"],
+            Ok("synced@1,refused-1"),
+            None,
+            &[(1, Refusal::Unconfirmed)],
+        ),
+        // A round spends one check at most on a server that does not answer.
         (
             &[SET, CLEAR],
             vec![Some(Written::Unknown)],
-            vec![Ok(Some(false)), Err(Interrupted), Ok(Some(false))],
+            vec![Err(Interrupted), Err(Expired), Err(Paused(None))],
             &["write a", "read a", "read a", "read a"],
-            Ok("synced@1,review-1"),
+            Err(Stop::Server(Interrupted)),
             uncertain(3),
             &[],
         ),
@@ -687,7 +703,7 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             let scope = queue(&db, payloads).await;
             let result = round(&db, &mut script).await;
             assert_eq!(result, first.map(str::to_owned), "{account}");
-            round(&db, &mut script).await.unwrap();
+            let _ = round(&db, &mut script).await;
             assert_eq!(*script.calls.lock().unwrap(), calls, "{account}");
             let left = db.ask(move |store| {
                 let head = store.outstanding(scope)?.map(|(op, state)| {
@@ -704,6 +720,123 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             assert_eq!(left.await.unwrap(), (head, refused.to_vec()), "{account}");
         });
     }
+}
+
+/// The message of the queued changes, unread.
+fn put(id: &str) -> (String, Item) {
+    let item = Item::Put("text".into(), Envelope::default(), Marks::default());
+    (id.to_owned(), item)
+}
+
+#[test]
+fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
+    let bench = Bench::new();
+    let (db, events) = (bench.db(1), bench.events());
+    let script = Script {
+        pages: [
+            page(Coverage::Full("s1".into()), vec![put("a")]),
+            // Nothing new.
+            page(
+                Coverage::Delta {
+                    cursor: "s1".into(),
+                    more: false,
+                },
+                vec![],
+            ),
+            // The first try finds the position void.
+            page(Coverage::Full("s2".into()), vec![put("a")]),
+        ]
+        .into(),
+        writes: [
+            Some(Written::NotSent(Failure::Expired)),
+            Some(Written::Done),
+        ]
+        .into(),
+        ..Script::default()
+    };
+    let calls = script.calls.clone();
+    let queued = Arc::new(Notify::new());
+    let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
+    let user = async {
+        while bench.states().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let start = Instant::now();
+        let wish = |on| Mutation {
+            id: "a".into(),
+            flag: "$seen".into(),
+            on,
+        };
+        for on in [true, false, true] {
+            db.ask(move |store| {
+                let scope = store.bind(1, "INBOX")?;
+                store.set_flag(scope, &wish(on))
+            })
+            .await
+            .unwrap();
+            queued.notify_one();
+        }
+        loop {
+            let marks = db.ask(|store| {
+                let scope = store.bind(1, "INBOX")?;
+                store.marks(scope, "a")
+            });
+            if marks.await.unwrap().unwrap().flags.contains("$seen") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        start.elapsed()
+    };
+    let took = run(async {
+        let task = tokio::spawn(task);
+        let took = user.await;
+        task.abort();
+        took
+    });
+    assert!((SETTLE..POLL / 2).contains(&took), "{took:?}");
+    let calls = calls.lock().unwrap();
+    let writes: Vec<_> = calls.iter().filter(|call| *call != "page").collect();
+    assert_eq!(writes, ["write a", "write a"]);
+}
+
+#[test]
+fn a_round_for_a_change_leaves_the_other_folders_alone() {
+    /// Two folders, and which of them were read.
+    struct Two(Vec<String>);
+    impl Mailbox for Two {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            Ok(vec!["INBOX".into(), "Other".into()])
+        }
+        async fn page(
+            &mut self,
+            folder: &str,
+            from: Position<'_>,
+            limit: usize,
+        ) -> Result<Batch, Failure> {
+            self.0.push(folder.into());
+            Script::default().page(folder, from, limit).await
+        }
+        async fn write(&mut self, _: &str, _: &Mutation) -> Written {
+            Written::Done
+        }
+        async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+            unreachable!()
+        }
+        fn disconnect(&mut self) {}
+    }
+    let bench = Bench::new();
+    let db = bench.db(1);
+    let mut two = Two(Vec::new());
+    run(async {
+        queue(&db, &["+$seen a"]).await;
+        assert_eq!(super::round(&db, &mut two, false).await, Ok(None));
+        assert_eq!(two.0, ["INBOX"]);
+        assert_eq!(super::round(&db, &mut two, false).await, Ok(None));
+        assert_eq!(two.0, ["INBOX"]);
+        assert!(super::round(&db, &mut two, true).await.unwrap().is_some());
+        assert!(two.0.contains(&"Other".to_owned()));
+    });
 }
 
 #[test]
@@ -879,7 +1012,7 @@ fn a_pause_holds_the_account_across_sessions_and_ends() {
     let db = bench.db(1);
     let saved = || db.ask(|store| store.pause(1, since_1970()));
     let set = |pause, now| db.ask(move |store| store.set_pause(1, pause, now));
-    let poll = |script| sync::<_, crate::smtp::Smtp>(1, script, bench.events(), None);
+    let poll = |script| sync::<_, Smtp>(1, script, bench.events(), Arc::default(), None);
     let script = |answer| Script {
         pages: [Err(answer)].into(),
         ..Script::default()
@@ -940,7 +1073,7 @@ fn an_untrusted_certificate_is_shown_and_tried_again() {
         ..Script::default()
     };
     run(async {
-        let poll = sync::<_, crate::smtp::Smtp>(1, script, bench.events(), None);
+        let poll = sync::<_, Smtp>(1, script, bench.events(), Arc::default(), None);
         let mut poll = std::pin::pin!(poll);
         for _ in 0..100 {
             assert!(

@@ -5,7 +5,9 @@ use crate::{
     list::{Entry, Order},
     show,
 };
-use aether_ipc::{LOCK, MAIL_SOCKET, Mail, Row, STATUS, UNLOCK, control, endpoint};
+use aether_ipc::{
+    LOCK, MAIL_SOCKET, Mail, Refused, Row, SEEN, STARRED, STATUS, UNLOCK, control, endpoint,
+};
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -42,12 +44,19 @@ pub struct Window {
     text: gtk::TextView,
     scrolled: gtk::ScrolledWindow,
     hints: gtk::Label,
+    /// Says how many changes were refused, and has a button to hide it.
+    notice: gtk::Box,
+    notice_text: gtk::Label,
+    hide: gtk::Button,
+    refused: Cell<Refused>,
     /// The connection for questions, while Aether is unlocked.
     mail: RefCell<Option<Shared>>,
     /// Whether something finds out or changes if Aether is unlocked.
     busy: Cell<bool>,
     /// The rows GTK keeps ready, by message.
     bound: RefCell<HashMap<i64, gtk::ListItem>>,
+    /// What those rows and the open message show. A key changes only that.
+    shown: RefCell<HashMap<i64, Row>>,
     wanted: RefCell<Vec<i64>>,
     loading: Cell<bool>,
     /// The open message.
@@ -86,9 +95,11 @@ fn now() -> Option<glib::DateTime> {
 
 /// One line of the list. Without a row it stays empty until the row arrives.
 fn fill(item: &gtk::ListItem, row: Option<&Row>) {
-    let unread = row.is_some_and(|row| !row.flags.iter().any(|flag| flag == "$seen"));
+    let unread = row.is_some_and(|row| !row.has(SEEN));
+    let starred = row.is_some_and(|row| row.has(STARRED));
     let texts = match (row, now()) {
         (Some(row), Some(now)) => [
+            if starred { "★" } else { "" }.to_owned(),
             show::name(&row.sender).to_owned(),
             row.subject.clone(),
             show::date(row.received, &now),
@@ -107,16 +118,19 @@ fn fill(item: &gtk::ListItem, row: Option<&Row>) {
         }
         next = label.next_sibling();
     }
-    let spoken = texts.join(", ");
-    item.set_accessible_label(&match unread {
-        true => format!("unread, {spoken}"),
-        false => spoken,
-    });
+    let mut spoken = texts[1..].join(", ");
+    for (set, word) in [(starred, "starred"), (unread, "unread")] {
+        if set {
+            spoken = format!("{word}, {spoken}");
+        }
+    }
+    item.set_accessible_label(&spoken);
 }
 
 fn line() -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     for (class, width, grow) in [
+        ("star", 22, false),
         ("sender", 200, false),
         ("title-line", 0, true),
         ("quiet", 90, false),
@@ -191,9 +205,14 @@ impl Window {
                 .build(),
             scrolled: gtk::ScrolledWindow::builder().vexpand(true).build(),
             hints: label("hints"),
+            notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
+            notice_text: label("notice-text"),
+            hide: gtk::Button::with_label("Hide (x)"),
+            refused: Cell::default(),
             mail: RefCell::default(),
             busy: Cell::new(false),
             bound: RefCell::default(),
+            shown: RefCell::default(),
             wanted: RefCell::default(),
             loading: Cell::new(false),
             open: Cell::new(None),
@@ -236,6 +255,13 @@ impl Window {
         let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
         self.pages.set_vexpand(true);
         all.append(&self.pages);
+        self.notice.add_css_class("notice");
+        self.notice.set_visible(false);
+        self.notice_text.set_hexpand(true);
+        self.notice_text.set_wrap(true);
+        self.notice.append(&self.notice_text);
+        self.notice.append(&self.hide);
+        all.append(&self.notice);
         all.append(&self.hints);
         self.window.set_child(Some(&all));
 
@@ -297,6 +323,12 @@ impl Window {
                 this.look();
             }
         });
+        let weak = this.clone();
+        self.hide.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.dismiss();
+            }
+        });
         // Aether can be unlocked somewhere else. Looking only now needs no timer.
         let weak = this.clone();
         self.window.connect_is_active_notify(move |window| {
@@ -344,7 +376,8 @@ impl Window {
             let key = gtk::ShortcutTrigger::parse_string(key)?.to_label(&display);
             Some(format!("{key} {}", command.label))
         };
-        let commands = COMMANDS.iter().filter(|c| Some(c.place) == place);
+        let commands = COMMANDS.iter();
+        let commands = commands.filter(|c| Some(c.place) == place && !c.label.is_empty());
         let hints: Vec<_> = commands.filter_map(hint).collect();
         self.hints.set_text(&hints.join("   "));
         self.hints.set_visible(place.is_some());
@@ -447,11 +480,12 @@ impl Window {
             Ok::<_, io::Error>((Self::inbox(&mail).await?, mail, changes))
         };
         match first.await {
-            Ok((order, mail, changes)) => {
+            Ok(((order, refused), mail, changes)) => {
                 // Someone may have been typing while Aether was unlocked elsewhere.
                 self.pass.set_text("");
                 self.mail.replace(Some(mail.clone()));
                 self.show_order(order.messages);
+                self.show_refused(refused);
                 self.turn_to("list");
                 self.list.grab_focus();
                 let this = self.clone();
@@ -468,13 +502,17 @@ impl Window {
         }
     }
 
-    async fn inbox(mail: &Shared) -> io::Result<aether_ipc::Order> {
+    async fn inbox(mail: &Shared) -> io::Result<(aether_ipc::Order, Refused)> {
         ask(mail, |mail| {
-            let mailboxes = mail.mailboxes()?.mailboxes.into_iter();
+            let all = mail.mailboxes()?;
+            let mailboxes = all.mailboxes.into_iter();
             let inboxes = mailboxes.filter(|mailbox| mailbox.role.as_deref() == Some("inbox"));
             // shortcut: only the first 100 accounts, ask more than once when someone has more.
             let ids: Vec<_> = inboxes.map(|mailbox| mailbox.id).take(MAILBOXES).collect();
-            mail.order(&ids)
+            // The first revision counts, so a change in between is not missed.
+            let messages = mail.order(&ids)?.messages;
+            let revision = all.revision;
+            Ok((aether_ipc::Order { revision, messages }, all.refused))
         })
         .await
     }
@@ -489,12 +527,14 @@ impl Window {
             let waited = elsewhere(move || (changes.change(revision), changes)).await;
             waited.0?;
             changes = waited.1;
-            let order = Self::inbox(mail).await?;
+            let (order, refused) = Self::inbox(mail).await?;
             revision = order.revision;
             self.show_order(order.messages);
+            self.show_refused(refused);
             // Flags may have changed without a new order.
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
-            bound.into_iter().for_each(|id| self.want(id));
+            let shown = bound.into_iter().chain(self.open.get());
+            shown.for_each(|id| self.want(id));
         }
     }
 
@@ -512,8 +552,10 @@ impl Window {
     fn forget(&self) {
         self.mail.take();
         self.wanted.take();
+        self.shown.take();
         self.close();
         self.order.set(Vec::new());
+        self.show_refused(Refused::default());
         self.start("Aether is locked", "", true);
     }
 
@@ -549,7 +591,8 @@ impl Window {
         loop {
             let mut ids = self.wanted.take();
             // Whatever was scrolled past meanwhile is not worth asking for.
-            ids.retain(|id| self.bound.borrow().contains_key(id));
+            let open = self.open.get();
+            ids.retain(|id| self.bound.borrow().contains_key(id) || open == Some(*id));
             ids.sort_unstable();
             ids.dedup();
             let rest = ids.split_off(ids.len().min(ROWS));
@@ -563,12 +606,111 @@ impl Window {
             let (Ok(rows), true) = (rows, self.is_current(&mail)) else {
                 return;
             };
-            for row in rows {
-                if let Some(item) = self.bound.borrow().get(&row.id) {
-                    fill(item, Some(&row));
+            let bound = |id: &i64| self.bound.borrow().contains_key(id);
+            let open = self.open.get();
+            self.shown
+                .borrow_mut()
+                .retain(|id, _| bound(id) || open == Some(*id));
+            rows.into_iter().for_each(|row| self.refresh(row));
+        }
+    }
+
+    /// Shows a message as it is now, wherever it is on the screen.
+    fn refresh(&self, row: Row) {
+        if let Some(item) = self.bound.borrow().get(&row.id) {
+            fill(item, Some(&row));
+        }
+        if self.open.get() == Some(row.id) {
+            self.show_state(&row);
+        }
+        self.shown.borrow_mut().insert(row.id, row);
+    }
+
+    /// Sets or clears a flag of the open or the selected message. Without `on` it becomes the
+    /// opposite of what it is.
+    pub fn mark(self: &Rc<Self>, flag: &'static str, on: Option<bool>) {
+        let mail = self.mail.borrow().clone();
+        let selected = || self.order.id(self.selection.selected());
+        let id = self.open.get().or_else(selected);
+        let shown = id.and_then(|id| self.shown.borrow().get(&id).cloned());
+        let (Some(shown), Some(mail)) = (shown, mail) else {
+            return;
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let question = move |mail: &mut Mail| {
+                // The flags on the screen may be older than the last change. If the message is
+                // gone, its number can be another one's.
+                let look = |mail: &mut Mail| {
+                    let row = mail.rows(&[shown.id])?.pop();
+                    Ok::<_, io::Error>(row.filter(|row| row.is(&shown)))
+                };
+                let Some(row) = look(mail)? else {
+                    return Ok(None);
+                };
+                let on = on.unwrap_or(!row.has(flag));
+                mail.flag(&row, flag, on)?;
+                Ok(look(mail)?.map(|row| (row, on)))
+            };
+            let answer = ask(&mail, question).await;
+            if !this.is_current(&mail) {
+                return;
+            }
+            match answer {
+                Ok(Some((row, now))) => {
+                    this.refresh(row);
+                    if on.is_none() {
+                        this.announce(match (flag, now) {
+                            (STARRED, true) => "starred",
+                            (STARRED, false) => "star removed",
+                            (_, true) => "read",
+                            (_, false) => "unread",
+                        });
+                    }
+                }
+                // It is gone, and the list will show that.
+                Ok(None) => {}
+                Err(error) => {
+                    let problem = format!("The change is not stored: {error}");
+                    this.hints.set_text(&problem);
+                    this.announce(&problem);
                 }
             }
+        });
+    }
+
+    /// For a screen reader. What changes on the screen is not always where the focus is.
+    fn announce(&self, text: &str) {
+        let priority = gtk::AccessibleAnnouncementPriority::Medium;
+        self.window.announce(text, priority);
+    }
+
+    fn show_refused(&self, refused: Refused) {
+        let text = match refused.count {
+            0 => String::new(),
+            1 => "The server did not accept 1 change.".into(),
+            n => format!("The server did not accept {n} changes."),
+        };
+        self.notice_text.set_text(&text);
+        self.notice.set_visible(refused.count > 0);
+        if refused.count > self.refused.replace(refused).count {
+            self.announce(&text);
         }
+    }
+
+    pub fn dismiss(self: &Rc<Self>) {
+        let (refused, mail) = (self.refused.get(), self.mail.borrow().clone());
+        let (true, Some(mail)) = (refused.count > 0, mail) else {
+            return;
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            // If this fails, the notice stays. Without a connection `follow` notices that.
+            if ask(&mail, move |mail| mail.dismiss(refused)).await.is_ok() && this.is_current(&mail)
+            {
+                this.show_refused(Refused::default());
+            }
+        });
     }
 
     /// Moves the selection by some messages, at most to either end.
@@ -600,7 +742,14 @@ impl Window {
             this.close();
             this.open.set(Some(id));
             match answer {
-                Ok((Some(row), Some(text))) => this.show_message(&row, &text),
+                Ok((Some(row), Some(text))) => {
+                    this.show_message(&row, &text);
+                    let unread = !row.has(SEEN);
+                    this.refresh(row);
+                    if unread {
+                        this.mark(SEEN, Some(true));
+                    }
+                }
                 Ok(_) => this.subject.set_text("This message is gone"),
                 Err(error) => {
                     let problem = format!("This message cannot be shown: {error}");
@@ -618,13 +767,22 @@ impl Window {
             "" => "(no subject)",
             subject => subject,
         });
-        let date = now().map(|now| show::moment(row.received, &now));
-        self.date.set_text(&date.unwrap_or_default());
         let buffer = self.text.buffer();
         buffer.set_text(text);
         // A screen reader starts reading here.
         buffer.place_cursor(&buffer.start_iter());
         self.scrolled.vadjustment().set_value(0.0);
+    }
+
+    /// The line with the date, which also says whether the message is starred or unread.
+    fn show_state(&self, row: &Row) {
+        let mut line = now().map_or(String::new(), |now| show::moment(row.received, &now));
+        for (set, word) in [(row.has(STARRED), "★ starred"), (!row.has(SEEN), "unread")] {
+            if set {
+                line = format!("{line}   {word}");
+            }
+        }
+        self.date.set_text(line.trim_start());
     }
 
     pub fn back(&self) {

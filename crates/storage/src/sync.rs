@@ -72,7 +72,7 @@ pub enum OperationState {
     Blocked,
 }
 
-/// Why a change certainly did not and will not happen.
+/// Why a change is not tried any more. It certainly did not happen, except for `Unconfirmed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The server's state had moved on.
@@ -83,14 +83,17 @@ pub enum Refusal {
     Invalid,
     /// The server, or this version of Aether, cannot do it.
     Unsupported,
+    /// It was sent, and the server did not show it in any check.
+    Unconfirmed,
 }
 
-const REFUSALS: [(Refusal, &str); 5] = [
+const REFUSALS: [(Refusal, &str); 6] = [
     (Refusal::Conflict, "conflict"),
     (Refusal::Forbidden, "forbidden"),
     (Refusal::Gone, "gone"),
     (Refusal::Invalid, "invalid"),
     (Refusal::Unsupported, "unsupported"),
+    (Refusal::Unconfirmed, "unconfirmed"),
 ];
 
 pub struct Operation {
@@ -457,6 +460,9 @@ impl Store {
                 insert(&tx, key, visible, id, content)?;
             }
         }
+        if publish {
+            crate::flag::resume(&tx, scope)?;
+        }
         tx.commit()?;
         Ok(next)
     }
@@ -535,7 +541,7 @@ impl Store {
         Ok(())
     }
 
-    /// Idempotency IDs are unique per account, including completed work.
+    /// Idempotency IDs are unique per account, among the changes that are not over.
     pub fn enqueue(&mut self, base: &Checkpoint, op: &Operation) -> Result<()> {
         let scope = base.scope();
         if op.payload.is_empty() {
@@ -662,8 +668,8 @@ impl Store {
         Ok(())
     }
 
-    /// Record that a claimed intent certainly did not happen. It no longer holds up the queue,
-    /// and stays listed until it is resolved.
+    /// Give up a claimed intent. It no longer holds up the queue, and stays listed until it is
+    /// dismissed.
     pub fn refuse(&mut self, scope: Scope, id: [u8; 16], refusal: Refusal) -> Result<()> {
         let why = REFUSALS.iter().find(|(known, _)| *known == refusal);
         let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
@@ -678,7 +684,7 @@ impl Store {
         Ok(())
     }
 
-    /// Refused intents the user has not resolved yet, oldest first.
+    /// Refused intents the user has not dismissed yet, oldest first.
     pub fn refused(&self, scope: Scope) -> Result<Vec<(Operation, Refusal)>> {
         let mut stmt = self.db.prepare(
             "SELECT id,payload,refusal FROM intent
@@ -697,28 +703,13 @@ impl Store {
         Ok(refused.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// How many of an account's intents were refused, and how many are uncertain or blocked.
-    pub fn attention(&self, account: u64) -> Result<(u32, u32)> {
+    /// How many of an account's intents were refused.
+    pub fn given_up(&self, account: u64) -> Result<u32> {
         Ok(self.db.query_row(
-            "SELECT count(*) FILTER (WHERE state='refused'),
-                count(*) FILTER (WHERE state IN ('uncertain','blocked'))
-            FROM intent WHERE account=?",
+            "SELECT count(*) FROM intent WHERE account=? AND state='refused'",
             [account.to_be_bytes()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?)
-    }
-
-    /// Resolve only after confirming the remote effect or explicit user resolution.
-    pub fn resolve(&mut self, scope: Scope, id: [u8; 16]) -> Result<()> {
-        let updated = self.db.execute(
-            "UPDATE intent SET state='done' WHERE account=? AND scope=? AND id=?
-             AND state IN ('uncertain','blocked','refused','done')",
-            params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
-        )?;
-        if updated == 0 {
-            return Err(Error::Conflict);
-        }
-        Ok(())
     }
 }
 
