@@ -726,3 +726,35 @@ Not covered: Gmail's labels and any hosted provider.
 |both, one after the other|mark, mark, remove|gone after 12.4 and 12.5 s|
 
 Not covered: a connection that breaks after the marking and stays broken, a server that marks but refuses to remove (scripted in the daemon's tests), a cut connection at Stalwart (scripted too), Gmail's labels, and any hosted provider.
+
+## D45 • Parsers for message text
+
+2026-12-23 • For the [proposal](../design/message-text.md). `mail-parser` 1.0.6 with `full_encoding` and `mailparse` 0.19.0 in a program of their own, rustc 1.99.1, release build, on the development laptop while other work was running. So times are processor time of the whole process, one run each, and small ones are noise. All mail was invented. The program is not kept.
+
+**Damaged and unusual mail**, 20 cases. Both read the same in 11 of them: a whole message, one cut in the attachment or in the text, line ends without CR, a leading mbox line, unencoded names, encoded words in quotes, a name that is somebody else's address, ISO-2022-JP, GB18030 and an unknown charset. In two cases neither found text: a multipart message without its boundary, and one that names none. The rest:
+
+|Case|`mail-parser`|`mailparse`|
+|---|---|---|
+|Only HTML|text made from it, without style and script|HTML only|
+|UTF-8 without a charset|correct|garbled|
+|Latin-1 without a charset|replacement characters|correct|
+|Damaged base64|`Hello World`|error|
+|A forwarded message|an attachment without a name|the same|
+|No input, or no header|no message|an empty message|
+
+Both keep a NUL in a subject, so Aether has to remove it.
+
+**Hostile mail.** 30 kinds and one ordinary text in three sizes, 64 KiB, 256 KiB and 1 MiB: nested parts and messages, 100,000 and more tiny parts or headers, long lists of addresses, comments, encoded words, parameters, open tags, comments and entities in HTML, and others. Memory is the peak above the input, as a multiple of its size.
+
+||`mail-parser`|`mailparse`|
+|---|---|---|
+|Slowest at 1 MiB|36 ms, nested parts|278 ms, UTF-7, about 11 times its time for 256 KiB|
+|Most memory|30 times, a list of addresses at 256 KiB. At 1 MiB its own limit leaves that header out|80 times, a folded header|
+
+**Random damage**, 50 seconds each: 1,806,850 messages with `mail-parser` and 1,601,886 with `mailparse`, and 96,768 with `mail-parser` in a debug build, which checks its own assumptions. No panic. This finds simple mistakes only. No sanitizer and no Miri were used, so it says little about the `unsafe` code.
+
+**From the sources of the packages:** `mail-parser` has 57 `unsafe` blocks in its scanners and one module for UTF-8, and its helper `encodify` has 198, tests included. `mailparse` forbids them. Both use `encoding_rs`, which has 172. `mail-parser` adds 7 packages to `Cargo.lock`, `mailparse` 9. All are MIT, Apache-2.0, 0BSD or BSD-3-Clause.
+
+**Security notices:** `mail-parser` has two on [its own page](https://github.com/stalwartlabs/mail-parser/security/advisories), both from December 2026. Neither was found in GitHub's global database, and the RustSec database of 2026-12-22 has no entry for the package (it has 7 for `rustls`), so `cargo audit` does not report them.
+
+Not covered: real mail, other parsers, the time and memory of larger messages, and whether servers send a cut message as asked.

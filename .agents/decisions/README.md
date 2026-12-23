@@ -41,3 +41,5 @@
 [ADR-0020](ADR-0020-moving-mail.md) lets the same programs archive mail or move it into the trash, never sends a move twice by itself, and creates a missing archive folder.
 
 [ADR-0021](ADR-0021-deleting-for-good.md) lets the same programs delete mail for good, only from the trash, and move it back from there to the inbox.
+
+[ADR-0022](ADR-0022-message-text.md) has `mail-parser` read the text of messages, keeps the text of all mail and the HTML of the last 90 days, and changes the profile to v9.

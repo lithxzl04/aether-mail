@@ -1,0 +1,92 @@
+# The text of a message • approved • 2026-12-23
+
+Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Nothing is built yet. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
+
+## Problem
+
+Only the invented accounts have mail that can be read. From a real server Aether fetches too little:
+
+|Server|Fetched now|Missing|
+|---|---|---|
+|IMAP|subject, still encoded (`=?utf-8?q?…?=`)|sender, time, text|
+|JMAP|sender, subject, time and a short preview|text|
+
+So an IMAP message would open empty, and all of them sort last because they have no time.
+
+## Proposal
+
+### 1. In two steps
+
+1. **The list first.** With each new IMAP message come the sender, the subject and the time the server received it. That is small and fills the inbox quickly.
+2. **Then the text,** in the background, newest first. A message that is opened before its text is there goes to the front.
+
+Changes of the user go before both, so a long download never holds back an archive or a star.
+
+### 2. Without downloading attachments
+
+- **JMAP** servers take the mail apart themselves. Aether asks for the text parts and the list of attachments.
+- **IMAP** gives any piece of a message. Aether asks for the first 256 KiB. The text nearly always comes before the attachments, and the parser can read a message that was cut off ([D45](../research/protocol-trials.md#d45--parsers-for-message-text)).
+
+If the text itself was cut, the window says so, and opening the message fetches more. The other way is to ask the server for the structure first and then for the right piece. That downloads less, but it needs two requests for each message, and the structure carries file names in the same form as `ENVELOPE`, whose answers our IMAP library rejects when a server gets them wrong ([D37](../research/protocol-trials.md#d37--answers-the-parser-rejects)). Structure answers themselves were not tried.
+
+Attachments are listed with name, type and size. Saving them comes later.
+
+### 3. How much is kept
+
+[PROJECT.md](../../PROJECT.md) asks for offline reading and full-text search. The plain text of a message is small. The HTML version can be many times larger, and SQLCipher does not compress.
+
+- **The text of all mail, and the HTML of the last 90 days** (recommended). Search covers everything, and every message can be read offline. An older one shows its plain text until its HTML is fetched again, which happens when it is opened.
+- **Text and HTML of everything.** Everything looks complete offline. The profile grows by the most.
+- **Only what was opened.** Smallest, but search misses most mail, and without a network most mail stays closed.
+
+How many bytes this means for a real mailbox is not measured. The first test account will show it. The number of days is one constant in the code.
+
+### 4. The parser
+
+**`mail-parser` 1.0.6**, with `full_encoding` for Japanese and Chinese mail. Compared with `mailparse` 0.19.0, the other maintained library with a permissive license:
+
+||`mail-parser`|`mailparse`|
+|---|---|---|
+|New packages for Aether|7|9|
+|Chooses the text, HTML and attachments|yes|no, Aether would|
+|Turns HTML into text|yes|no|
+|Damaged base64|keeps what is readable|error|
+|UTF-8 without a label|read correctly|garbled|
+|Old Latin-1 without a label|two signs lost|read correctly|
+|About 1.6 to 1.8 million randomly damaged messages|no crash|no crash|
+|Slowest of 30 hostile 1 MiB messages|36 ms|278 ms|
+|Own `unsafe` code|yes, in the fast scanners|none|
+
+`eml-codec` is under the GPL and does not decode bodies. `gmime` was last released in 2021.
+
+**What speaks against it:**
+
+- **It is young.** Version 1.0 is a rewrite from October 2026, with six more releases since, and one owner on crates.io.
+- **It had two security notices in December,** both fixed: [memory without a limit](https://github.com/stalwartlabs/mail-parser/security/advisories/GHSA-72fm-9jm7-q5w8) in 1.0.6 and [wrong sender addresses](https://github.com/stalwartlabs/mail-parser/security/advisories/GHSA-45x7-vp69-723h) in 1.0.5. Neither is in the RustSec database, so **`cargo audit` does not report them.** Its notices have to be read at every update.
+- **A mistake in `unsafe` code would happen in the daemon,** which holds the key to the profile.
+
+I still recommend it, because with the other one Aether would have to write the choice of the parts, the attachments and the conversion of HTML itself, also for hostile input.
+
+**Limits around it:** at most 1 MiB of input, on a thread of its own, so it holds up neither the network nor the storage. If it panics, that message is marked as unreadable and is not tried again. A parser in a process of its own without the key would be safer. It would be a third program to start, watch and lock, so I would only build it if the parser causes trouble.
+
+### 5. The profile
+
+Schema v9 keeps the text apart from what the list needs, so a full scan does not throw it away. As with v8, accounts, waiting changes and outgoing mail stay, and **synced mail is deleted and fetched again,** because IMAP mail has no sender and no time in v8.
+
+### 6. Not part of this
+
+Showing HTML, saving attachments, and conversations. HTML is next and needs WebKitGTK, which is approved ([ADR-0017](../decisions/ADR-0017-user-interface.md)). Until then such mail shows its text.
+
+## The questions, all answered with yes
+
+1. Use `mail-parser` 1.0.6?
+2. Keep the text of all mail and the HTML of the last 90 days?
+3. Change the profile to v9 and fetch synced mail again?
+
+## Order of work
+
+1. IMAP: sender, decoded subject and time in the list.
+2. Schema v9 with the migration, and the queue for texts.
+3. Fetching and parsing with both adapters, and search over the text.
+4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments.
+5. A check against Dovecot and Stalwart, with damaged mail and broken connections.

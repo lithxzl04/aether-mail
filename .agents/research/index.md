@@ -82,3 +82,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D43 Back from the trash](protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart) moves messages out of the trash again and looks how soon Aether shows them in their new folder.
 
 [D44 Deleting for good](protocol-trials.md#d44--deleting-for-good-at-dovecot-and-stalwart) deletes messages at both servers while another program rescues some, and with connections cut between the commands.
+
+[D45 Parsers for message text](protocol-trials.md#d45--parsers-for-message-text) compares `mail-parser` and `mailparse` on damaged, hostile and randomly broken mail.
