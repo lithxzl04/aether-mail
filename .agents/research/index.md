@@ -87,6 +87,8 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 
 [D46 Fetching one attachment over IMAP](protocol-trials.md#d46--fetching-one-attachment-over-imap) compares four ways against Dovecot and shows which structure answers the parser rejects.
 
+[D47 Attachments over JMAP](protocol-trials.md#d47--attachments-over-jmap) reads files in pieces from Stalwart, and finds that Fastmail reportedly refuses this to an API token.
+
 [G5 The locked-down window and the desktop](gui-frameworks.md#g5--opening-links-and-saving-files-from-the-locked-down-window--2026-12-24) finds that the portal refuses Aether's window, and what that means for links, saving and light or dark.
 
 [V5 First account and OAuth](providers.md#v5--first-account-and-oauth--2026-12-24) compares providers for the first test account and who should own the registrations.

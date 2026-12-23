@@ -114,7 +114,7 @@ Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 
 6. **`refuse`** ends a claimed intent whose outcome is a certain no, with the reason (schema v6). It no longer holds up the queue and is listed by `refused` until the user dismisses it.
 
-Attachments and message bodies on demand need their own design before `content` is built.
+Attachments have a [proposal](saving-attachments.md) of their own, not approved yet.
 
 ## JMAP over loopback
 

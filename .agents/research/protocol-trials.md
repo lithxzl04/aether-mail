@@ -797,3 +797,29 @@ Not covered: servers other than Dovecot, a connection that breaks in the middle,
 - **Traffic:** a file of 24 MiB and a small one behind it took 38 requests and 34.7 MB.
 
 High confidence for Dovecot, none for other servers.
+
+## D47 • Attachments over JMAP
+
+2026-12-24 • Research for [saving attachments](../design/saving-attachments.md), nothing is approved or built. A trial with Stalwart 0.15.5 on loopback without TLS, and a research agent for the rest. Quotes marked ✓ were read again at the source.
+
+**`Blob/get`** ([RFC 9404](https://www.rfc-editor.org/rfc/rfc9404.html#section-4.2) ✓) reads a part of a file through the normal API address. In the trial files of 9 kB, 50 kB and 6 MiB were the same as the original, with pieces of 1000 KiB and of 750,000 bytes.
+
+- `size` is always that of the whole file ✓. `isTruncated` is true if a piece reaches past the end ✓, which is normal for the last one.
+- Stalwart ignored `Range` at its download address and sent the whole file.
+- The RFC sets no limit for the size of an answer, so the client has to ask for pieces.
+
+|Server|`Blob/get`|Source|
+|---|---|---|
+|Stalwart|yes|trial|
+|Cyrus|development branch|[source](https://raw.githubusercontent.com/cyrusimap/cyrus-imapd/master/imap/jmap_blob.c)|
+|Fastmail, API token|**refused:** `403 unknownCapability`, "Disallowed capabilities for this type/client" ✓|[measured by another client](https://github.com/allodia-eu/email-calendar-sync-engine/pull/238), 2026-09|
+|Fastmail, OAuth|granted ✓|the same|
+|Apache James|not found|its list of methods|
+
+**Fastmail's download address** is on `www.fastmailusercontent.com` or, by region, `phl-www.fastmailusercontent.com`. It wants the login: a request without one got 401. The same path at `api.fastmail.com` does not give the file. No other way was found.
+
+**What other programs do:** jmap-client, go-jmap (used by aerc), Ltt.rs and mujmap send the login to the address that the server names. One tried a rule like ours and [dropped it](https://github.com/justrach/nanoui/pull/12) ✓, because it breaks Fastmail and "a server that already has the password doesn't need the trick".
+
+The agent sent Fastmail a few requests without a login and with invented IDs. No account was used.
+
+High confidence for Stalwart, medium for Fastmail, because it rests on one report and no account was tried.
