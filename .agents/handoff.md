@@ -4,7 +4,7 @@
 
 All steps of the [connection design](design/connections.md#order-of-work), the [IMAP comparison](design/uid-comparison.md#order-of-work) and [rejected IMAP answers](design/rejected-answers.md) are done. [D36](research/protocol-trials.md#d36--dovecot-without-qresync) and [D38](research/protocol-trials.md#d38--the-subject-header-against-dovecot) checked them on local Dovecot. Nothing is claimed.
 
-**Pushed:** everything up to fdb8c68. Later commits are local. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to the commit that wrote this line. Later commits are local. Ask before pushing. A normal push is enough.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
