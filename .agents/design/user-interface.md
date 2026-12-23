@@ -1,6 +1,6 @@
 # The window and its toolkit • approved • 2026-12-23
 
-Approved in [ADR-0017](../decisions/ADR-0017-user-interface.md). It adds a second program to the workspace, the GTK packages and later WebKitGTK. Steps 1 and 2 of the [order of work](#order-of-work) are [built](#what-is-built).
+Approved in [ADR-0017](../decisions/ADR-0017-user-interface.md). It adds a second program to the workspace, the GTK packages and later WebKitGTK. Steps 1 to 3 of the [order of work](#order-of-work) are [built](#what-is-built).
 
 ## Problem
 
@@ -55,14 +55,14 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 
 1. How the window reads mail from the daemon. This is a [design of its own](reading-mail.md). Done.
 2. A window with the list and plain text, for the invented accounts. Done.
-3. HTML mail as described above. WebKitGTK is added only here.
+3. HTML mail as described above. WebKitGTK is added only here. Done.
 4. Writing mail.
 
 ## What is built
 
-The program `aether` ([source](../../crates/window/src/window.rs)). It has four pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the messages of one of them or of all inboxes together, and one message as plain text.
+The program `aether` ([source](../../crates/window/src/window.rs)). It has four pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the messages of one of them or of all inboxes together, and one message.
 
-- **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon.
+- **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon. The sockets for looking up names are files too, so the window sees empty folders in their place ([why](#html-mail)).
 - **Every key is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line is made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
 - **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
@@ -75,13 +75,33 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has four 
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
 - **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
 
+### HTML mail
+
+[T55](../logs/index.md), measured in [G4](../research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24). The code is in [html.rs](../../crates/window/src/html.rs).
+
+- **The text comes first,** and the HTML takes its place as soon as it is drawn, unless the user has scrolled already. `v` changes between the two, also for the messages after it. Whoever stays with the text never starts WebKit.
+- **What stops a mail from loading anything,** from the inside out: scripts are off, a policy allows only its own styles and embedded pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
+- **Name lookups were a hole.** A process without a network could still ask the system's name service, because that listens on a file. A sender who gives every mail its own host name would learn when it is opened. The folders of nscd, systemd-resolved and Avahi are now empty for the window and for WebKit. The rule alone also stopped it.
+- **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
+- **Links are not opened.** The bottom line shows the address. Those to another place in the same mail work.
+- **A mail that needs too much ends.** After 5 seconds without a finished picture, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
+- **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end.
+
+Limits:
+
+- **Up to about 1.8 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
+- **Pictures that a mail brings as attachments** (`cid:`) are not shown yet. That needs fetching attachments.
+- **Nothing says that pictures were left out.**
+- **If the rest of a long mail arrives,** its HTML starts at the top again.
+- **WebKit's own faults.** `cargo audit` does not see them. [The version is too old for real mail](connections.md#still-open-before-a-real-account).
+
 Not built yet: search, themes, own key bindings, the command palette and the menu entry for the desktop.
 
 ## Known limits
 
 - **A mailbox that was renamed or removed on the server** stays in the list with its old messages. Aether only adds mailboxes and never removes one.
 - **The sender's name in the list can be anything,** also somebody else's address. The open message shows the real address beside it.
-- **What was shown stays in the memory of the process** after a lock until something else overwrites it. Core dumps are off, and other programs of the user cannot read its memory.
+- **What was shown stays in the memory of the process** after a lock until something else overwrites it. Core dumps are off, and other programs of the user cannot read its memory. They can read that of WebKit's processes, which hold the HTML until the lock. Any program of the user may also ask the daemon for mail until then ([ADR-0018](../decisions/ADR-0018-reading-mail.md)).
 
 - **The slow start comes mostly from the icon theme.** With Papirus, which is set on the development laptop, GTK needs 0.8 s. With Adwaita it needs 0.3 s. Every GTK program there pays this. Choosing another theme inside the program did not help, at two different places. This needs another idea.
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
@@ -93,6 +113,7 @@ Not built yet: search, themes, own key bindings, the command palette and the men
 - Orca itself, only the interface that it reads
 - input methods, although dwl offers what they need
 - opening a link in the browser from a window without a network
+- the mouse in an HTML mail
 - dragging files in from other programs
 - a real newsletter
 - starting right after boot

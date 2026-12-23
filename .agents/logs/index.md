@@ -481,3 +481,21 @@ T54 • 2026-12-23 • [Damaged mail and broken connections](../design/message-t
 **Mistakes of the trial:** the first version of the program in between decrypted the traffic. Aether refused it at first, because the server named an address other than the configured one. Later one JMAP connection got no answer and held the account until the trial ended. That did not happen in 11 runs without decryption, so the trial is the likely cause, but this is not proven.
 
 Not covered: a server that stays silent ([limit](../design/provider-interface.md#still-open)), mail that is damaged in ways only real senders manage, and any hosted provider.
+
+T55 • 2026-12-24 • [HTML mail](../design/user-interface.md#html-mail) in WebKitGTK (ADR-0017), at base 23eb044.
+
+- `nix flake check` passed with 188 tests. The source it built is the same as the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 188 tests (the new cases went into existing ones) passed. Seven new packages, all bindings: webkit6, javascriptcore6, soup3, their `-sys` packages and a second system-deps. No other package changed. `cargo audit` found no vulnerability, and only the known warning about chrono.
+- 6 of 6 planted faults in storage, daemon and protocol were noticed. **The window has no automatic test.** Its barriers were taken away one at a time in copies instead ([G4](../research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)).
+- **The real window with local Dovecot 2.4.5:** a newsletter with 45 kinds of remote addresses, a link, damaged HTML, HTML from 200 days ago that had to be fetched again, paging quickly, WebKit killed, a lock while it starts, links inside the mail and out of it, and mail that needs too much memory. Nothing was asked for, and no WebKit process stayed after a lock.
+
+**Found by the trial and corrected:**
+
+- **Name lookups left the window** although it has no network.
+- **A mail took the keyboard** with a field that takes the focus by itself.
+- **Smooth scrolling lost keys,** and one step was twice as far as intended.
+- **A mail of 1 MB filled 1.8 GB,** and one of 5 kB never finished.
+
+**Mistakes of the trial:** at first WebKit crashed in every mode, because the script passed on rights that its sandbox refuses, and all counts were zero. The next counts were too low, because the fake name service gave no proper answer. One comparison ran before the mail was open. None of these counts was used.
+
+Open: [WebKitGTK is too old for real mail](../design/connections.md#still-open-before-a-real-account).

@@ -56,7 +56,7 @@ Built in step 4 ([mail.sock](ipc.md#mailsock), [window.rs](../../crates/window/s
 - **An attachment before the text** hides the text if it is longer than 256 KiB, or 1000 KiB in an opened message.
 - **What is longer than 1000 KiB** can only be read up to there.
 - **"Next" means after the request that is under way,** which can be up to 2 MiB, and after the lists. A message that is opened during a long first scan waits for the end of it.
-- **The HTML of an older message** is not fetched again yet when it is opened. That comes with showing HTML.
+- **The HTML of an older message** is fetched again when it is opened with HTML switched on ([T55](../logs/index.md)). Until it arrives, its text shows.
 - **On a bad connection** some messages are given up although nothing is wrong with them. With 20 broken connections in a row, that happened to 1 or 2 of 301. Their text comes when they are opened, or after the next unlock. Until then the search does not find it.
 - **Nothing says how much is left to fetch,** and no setting turns it off, for example on a phone's connection.
 

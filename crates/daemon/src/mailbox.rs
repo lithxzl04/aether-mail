@@ -972,6 +972,13 @@ pub struct Synthetic {
 
 const SYNTHETIC_CURSOR: &str = "synthetic-v1";
 const SYNTHETIC_REFUSES: &str = "synthetic beta";
+/// Its picture and its link lead nowhere, and nothing may ask for them.
+const SYNTHETIC_HTML: &str = r##"<body style="background:#fdf6e3;color:#333;font-family:sans-serif">
+<h1 style="color:#b57614">The Weekly Letter</h1>
+<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='30'%3E%3Crect width='90' height='30' fill='%23427b58'/%3E%3C/svg%3E" alt="A green box">
+<img src="https://example.test/tracker.png" alt="A picture that is not loaded">
+<p>An invented letter with <b>bold text</b> and <a href="https://example.test/more">a link</a>.</p>
+<table border="1" cellpadding="6"><tr><th>Day</th><th>Topic</th></tr><tr><td>Monday</td><td>Walruses</td></tr></table>"##;
 
 impl Synthetic {
     /// The newest message of the second account refuses, so that one can see how that looks.
@@ -1030,12 +1037,18 @@ impl Synthetic {
 
 impl Synthetic {
     fn body(&self, id: &str) -> Option<Body> {
-        let (_, Item::Put(body, ..)) = self.message(id.parse::<u32>().ok()?.checked_sub(1)?) else {
+        let message = self.message(id.parse::<u32>().ok()?.checked_sub(1)?);
+        let (_, Item::Put(body, envelope, _)) = message else {
             return None;
         };
         let text = vec![(body, false)];
+        let letter = envelope.sender.contains("letter@");
         Some(Body::Parts(Parts {
             text,
+            html: letter
+                .then(|| SYNTHETIC_HTML.to_owned())
+                .into_iter()
+                .collect(),
             ..Parts::default()
         }))
     }

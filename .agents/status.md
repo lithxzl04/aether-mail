@@ -79,3 +79,7 @@ The window can archive a message, move it to the trash and take that back within
 ## Mailboxes and deleting for good • 2026-12-23
 
 The window can show every mailbox of every account, move a message from the trash or the archive back to the inbox, and delete a message in the trash for good ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). Right before it deletes, Aether checks again that the message is still in the trash and in no other mailbox. A deletion can be taken back for 10 seconds and not after that. It worked against a local Dovecot and a local Stalwart ([D43](research/protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart), [D44](research/protocol-trials.md#d44--deleting-for-good-at-dovecot-and-stalwart)). No hosted account was used.
+
+## HTML mail • 2026-12-24
+
+The window shows HTML mail with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail), [measurements](research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)). A mail cannot run, load or open anything, and no name is looked up for it. `v` changes between HTML and text. **WebKitGTK 2.54.3 has known faults, so no real account may be connected before nixpkgs has 2.54.4 or newer.**

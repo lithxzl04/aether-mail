@@ -103,6 +103,7 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "d", "delete", |w| w.relocate(TRASH)).when(elsewhere),
     on(Place::Message, "z", "undo", Window::take_back),
     on(Place::Message, "x", "", Window::dismiss),
+    on(Place::Message, "v", "HTML or text", Window::turn_over),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),
     on(Place::Message, "k", "up", |w| w.scroll(-0.1)),
     on(Place::Message, "<Control>d", "half a page down", |w| {

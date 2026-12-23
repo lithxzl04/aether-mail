@@ -2,6 +2,7 @@
 //! (ADR-0017, ADR-0018).
 #![deny(unsafe_code)]
 mod command;
+mod html;
 mod list;
 mod places;
 mod show;
@@ -9,27 +10,40 @@ mod window;
 
 use gtk4::{self as gtk, glib, prelude::*};
 use rustix::{
+    mount::{MountFlags, mount},
     process::{
         DumpableBehavior, Resource, Rlimit, getegid, geteuid, set_dumpable_behavior, setrlimit,
     },
     thread::UnshareFlags,
 };
-use std::{fs, io};
+use std::{fs, io, path::Path};
+
+/// Where other programs look up names on the internet for whoever asks. A network of its own does
+/// not stop that, because these are files.
+const LOOKUPS: [&str; 3] = ["/run/nscd", "/run/systemd/resolve", "/run/avahi-daemon"];
 
 /// Moves this process into a network without any connection. Local sockets that are files, such
-/// as those of Wayland, D-Bus and the daemon, still work.
+/// as those of Wayland, D-Bus and the daemon, still work, but not those for looking up names.
 fn leave_network() -> io::Result<()> {
     let (user, group) = (geteuid().as_raw(), getegid().as_raw());
     // SAFETY: only `UnshareFlags::FILES` can take descriptors away from other threads. There are
     // no other threads yet either, or the kernel would refuse a new user namespace.
     #[allow(unsafe_code)]
     unsafe {
-        rustix::thread::unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNET)?;
+        rustix::thread::unshare_unsafe(
+            UnshareFlags::NEWUSER | UnshareFlags::NEWNS | UnshareFlags::NEWNET,
+        )?;
     }
     // Stay the same user, or D-Bus and the daemon would see a stranger.
     fs::write("/proc/self/setgroups", "deny")?;
     fs::write("/proc/self/uid_map", format!("{user} {user} 1"))?;
-    fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
+    fs::write("/proc/self/gid_map", format!("{group} {group} 1"))?;
+    // Only this process and those it starts see the empty directories.
+    let flags = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    for lookup in LOOKUPS.into_iter().filter(|path| Path::new(path).exists()) {
+        mount("none", lookup, "tmpfs", flags, None)?;
+    }
+    Ok(())
 }
 
 fn main() -> io::Result<glib::ExitCode> {

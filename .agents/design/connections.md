@@ -167,4 +167,6 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-Nothing is left to build. The user decides about the first test account at a hosted provider.
+**WebKitGTK has to be 2.54.4 or newer.** The pinned nixpkgs has 2.54.3, and [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html) lists memory corruption by crafted content in it. On 2026-12-24 no branch of nixpkgs had a newer one. Until then only invented mail and local test servers may be shown.
+
+Nothing else is left to build. The user decides about the first test account at a hosted provider.

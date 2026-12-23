@@ -130,6 +130,7 @@ fn shown(shown: Shown) -> Value {
     let Shown {
         text,
         state,
+        html,
         attachments,
     } = shown;
     let state = match state {
@@ -141,7 +142,8 @@ fn shown(shown: Shown) -> Value {
     let attachments = attachments
         .into_iter()
         .map(|Attachment { name, kind, size }| json!({"name":name,"kind":kind,"size":size}));
-    json!({"text":text,"state":state,"attachments":attachments.collect::<Vec<_>>()})
+    json!({"text":text,"state":state,"html":html,
+        "attachments":attachments.collect::<Vec<_>>()})
 }
 
 impl Desk {
@@ -298,7 +300,7 @@ impl Desk {
         }
     }
 
-    /// The user looks at a message whose text is not all there.
+    /// The user looks at a message whose text or HTML is not all there.
     fn fetch(&self, question: &Value) -> Answer {
         let (scope, id) = message(question)?;
         if let Some(wishes) = hold(&self.wishes).get(&scope.account) {
@@ -399,6 +401,10 @@ impl Desk {
             Some("text") => {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
                 reader.text(message)?.map_or(json!({"text":null}), shown)
+            }
+            Some("html") => {
+                let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
+                json!({"html":reader.html(message)?})
             }
             _ => return Err(Fault::Invalid),
         })
@@ -503,7 +509,8 @@ mod tests {
             "flags":["$seen"]});
         assert_eq!(rows, json!({"rows":[row]}));
         let text = peer.get(json!({"ask":"text","message":new}));
-        let expected = json!({"text":"line\nline","state":"waiting","attachments":[]});
+        let expected = json!({"text":"line\nline","state":"waiting","html":false,
+            "attachments":[]});
         assert_eq!(text, expected);
         // Without a task for the account nobody fetches it.
         let fetch = json!({"ask":"fetch","account":7,"folder":1,"remote":"2"});
@@ -517,6 +524,21 @@ mod tests {
         let gone = peer.get(json!({"ask":"text","message":999}));
         assert_eq!(gone, json!({"text":null}));
 
+        let mut html = |id: &Value| peer.get(json!({"ask":"html","message":id}));
+        assert_eq!(html(new), json!({"html":null}));
+        let text = aether_storage::Text {
+            body: "b".into(),
+            html: Some("<p>\"b\"".into()),
+            ..Default::default()
+        };
+        let keep = move |store: &mut Store| {
+            store.keep_text(scope, "2", Some(&text), Duration::from_secs(300), true)
+        };
+        assert!(matches!(desk.store(keep), Ok(true)));
+        assert_eq!(html(new), json!({"html":"<p>\"b\""}));
+        let text = peer.get(json!({"ask":"text","message":new}));
+        assert_eq!((&text["text"], &text["html"]), (&json!("b"), &json!(true)));
+
         for nonsense in [
             json!(null),
             json!([]),
@@ -528,6 +550,7 @@ mod tests {
             json!({"ask":"rows","messages":vec![1; ROWS + 1]}),
             json!({"ask":"rows","messages":[1.5]}),
             json!({"ask":"text"}),
+            json!({"ask":"html"}),
             json!({"ask":"fetch","account":7}),
             json!({"ask":"change","since":-1}),
             json!({"ask":"flag"}),

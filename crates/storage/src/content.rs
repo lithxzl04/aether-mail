@@ -46,14 +46,15 @@ impl Store {
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The folder of a message whose text was not fetched yet or is cut off. `None` if there is
-    /// nothing more to fetch.
+    /// The folder of a message whose text was not fetched yet or is cut off, or whose HTML is not
+    /// kept any more. `None` if there is nothing more to fetch.
     pub fn lacking(&self, scope: Scope, id: &str) -> Result<Option<String>> {
         let folder = self.db.query_row(
             "SELECT s.remote FROM scope s JOIN message m ON m.account=s.account AND m.scope=s.id
             LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
             AND c.remote_id=m.remote_id
-            WHERE s.account=? AND s.id=? AND m.remote_id=? AND (m.fetched=0 OR c.cut=1)
+            WHERE s.account=? AND s.id=? AND m.remote_id=? AND (m.fetched=0 OR c.cut=1
+                OR c.html=1 AND NOT EXISTS(SELECT 1 FROM content_html WHERE content=c.id))
             AND m.born<=s.visible AND +m.seen>=s.visible",
             params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
             |r| r.get(0),
@@ -322,7 +323,9 @@ mod tests {
 
     #[test]
     fn html_goes_after_90_days_and_comes_back_when_opened() {
-        let (_tmp, mut store, scope, now) = open();
+        let (_tmp, mut store, reader, _) = crate::flag::tests::open();
+        let scope = store.bind(1, "INBOX").unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let today = now.as_secs() as i64;
         let mail = [
             ("new", today - 89 * DAY),
@@ -351,12 +354,30 @@ mod tests {
             ("new".into(), today + DAY),
         ];
         assert_eq!(html(&store), first);
+        let shown = |id: &str| {
+            let n = store.db.query_row(
+                "SELECT local_id FROM message WHERE remote_id=?",
+                [id],
+                |r| r.get(0),
+            );
+            let n = n.unwrap();
+            (
+                reader.text(n).unwrap().unwrap().html,
+                reader.html(n).unwrap(),
+            )
+        };
+        assert_eq!(shown("new"), (true, Some("<p>new".into())));
+        assert_eq!(shown("old"), (true, None));
+        assert_eq!(reader.html(999).unwrap(), None);
         // It has an HTML version, though that is not kept.
         assert_eq!(count(&store, "content WHERE html=1"), 3);
+        assert_eq!(store.lacking(scope, "old").unwrap().unwrap(), "INBOX");
+        assert_eq!(store.lacking(scope, "new").unwrap(), None);
         store
             .keep_text(scope, "old", Some(&text("old")), now, true)
             .unwrap();
         assert_eq!(html(&store)[2], ("old".into(), today + 90 * DAY));
+        assert_eq!(store.lacking(scope, "old").unwrap(), None);
 
         // Opened 90 days ago.
         let then = now - Duration::from_secs(90 * DAY as u64);

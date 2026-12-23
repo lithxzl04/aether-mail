@@ -48,6 +48,8 @@ pub struct Shown {
     /// If it is `Waiting` or `Unreadable`, what came with the list.
     pub text: String,
     pub state: State,
+    /// Whether there is HTML of it too, here or on the server.
+    pub html: bool,
     pub attachments: Vec<Attachment>,
 }
 
@@ -207,7 +209,7 @@ impl Reader {
         // Both questions have to see the same state.
         let tx = self.db.unchecked_transaction()?;
         let mut stmt = tx.prepare(
-            "SELECT coalesce(c.body,t.body),c.id,c.body IS NULL,c.cut
+            "SELECT coalesce(c.body,t.body),c.id,c.body IS NULL,c.cut,coalesce(c.html,0)
             FROM message_text t JOIN message m ON local_id=t.message
             LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
             AND c.remote_id=m.remote_id
@@ -222,9 +224,9 @@ impl Reader {
                 Some(_) if r.get(3)? => State::Cut,
                 Some(_) => State::Whole,
             };
-            Ok((r.get(0)?, state, content))
+            Ok((r.get(0)?, state, content, r.get(4)?))
         });
-        let Some((text, state, content)) = found.optional()? else {
+        let Some((text, state, content, html)) = found.optional()? else {
             return Ok(None);
         };
         let mut stmt =
@@ -239,8 +241,23 @@ impl Reader {
         Ok(Some(Shown {
             text,
             state,
+            html,
             attachments: attachments.collect::<rusqlite::Result<_>>()?,
         }))
+    }
+
+    /// The HTML of a message, as its sender wrote it. `None` if it has none or if that is not
+    /// kept any more, which [`crate::Store::lacking`] tells apart.
+    pub fn html(&self, message: i64) -> Result<Option<String>> {
+        let html = self.db.query_row(
+            "SELECT h.body FROM message m JOIN content c ON c.account=m.account
+            AND c.scope=m.scope AND c.remote_id=m.remote_id JOIN content_html h ON h.content=c.id
+            JOIN scope s ON s.account=m.account AND s.id=m.scope
+            WHERE local_id=? AND born<=visible AND seen>=visible",
+            [message],
+            |r| r.get(0),
+        );
+        Ok(html.optional()?)
     }
 }
 
@@ -376,6 +393,7 @@ mod tests {
             Ok(Some(Shown {
                 text,
                 state,
+                html: false,
                 attachments,
             }))
         };

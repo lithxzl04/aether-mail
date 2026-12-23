@@ -2,6 +2,7 @@
 //! thread, so a slow answer never holds up the window.
 use crate::{
     command::{COMMANDS, Command, Place},
+    html,
     list::{Entry, Order, follow},
     places::{View, views},
     show,
@@ -19,6 +20,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
+use webkit6::{self as webkit, prelude::*};
 use zeroize::Zeroizing;
 
 /// Rows in one question.
@@ -29,6 +31,8 @@ const MAILBOXES: usize = 100;
 pub const NOWHERE: &str = "nowhere";
 /// How long a sentence stays in place of the key hints.
 const SAID: Duration = Duration::from_secs(10);
+/// How long WebKit may take to draw a mail. Some need all the memory there is, or never end.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 type Shared = Arc<Mutex<Mail>>;
 
@@ -58,6 +62,15 @@ pub struct Window {
     about: gtk::Label,
     text: gtk::TextView,
     scrolled: gtk::ScrolledWindow,
+    /// The page with the open message.
+    message: gtk::Box,
+    /// Takes the place of the text. From the first message with HTML until Aether is locked,
+    /// because WebKit needs a while to start.
+    canvas: RefCell<Option<webkit::WebView>>,
+    /// The HTML in it.
+    drawn: RefCell<String>,
+    /// Whether the user wants HTML where there is some.
+    formatted: Cell<bool>,
     hints: gtk::Label,
     /// How many sentences were shown there.
     said: Cell<u32>,
@@ -103,9 +116,29 @@ async fn ask<T: Send + 'static>(
     elsewhere(move || question(&mut mail.lock().unwrap_or_else(PoisonError::into_inner))).await
 }
 
-/// Whether there may be more of it on the server.
-fn partial(text: &Text) -> bool {
-    matches!(text.state, State::Waiting | State::Cut)
+/// A message as far as it is here.
+struct Found {
+    row: Row,
+    text: Text,
+    html: Option<String>,
+    /// Whether there may be more of it on the server.
+    partial: bool,
+}
+
+/// Looks up a message, with its HTML if that is `wanted`.
+fn find(mail: &mut Mail, id: i64, wanted: bool) -> io::Result<Option<Found>> {
+    let (Some(row), Some(text)) = (mail.rows(&[id])?.pop(), mail.text(id)?) else {
+        return Ok(None);
+    };
+    let wanted = wanted && text.html;
+    let html = if wanted { mail.html(id)? } else { None };
+    let partial = matches!(text.state, State::Waiting | State::Cut) || (wanted && html.is_none());
+    Ok(Some(Found {
+        row,
+        text,
+        html,
+        partial,
+    }))
 }
 
 fn label(class: &str) -> gtk::Label {
@@ -236,6 +269,10 @@ impl Window {
                 .wrap_mode(gtk::WrapMode::WordChar)
                 .build(),
             scrolled: gtk::ScrolledWindow::builder().vexpand(true).build(),
+            message: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            canvas: RefCell::default(),
+            drawn: RefCell::default(),
+            formatted: Cell::new(true),
             hints: label("hints"),
             said: Cell::new(0),
             notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
@@ -278,7 +315,6 @@ impl Window {
         list.append(&self.heading);
         list.append(&mail);
 
-        let message = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
         header.add_css_class("header");
         for label in [&self.subject, &self.sender, &self.date, &self.attached] {
@@ -287,15 +323,15 @@ impl Window {
         self.attached.set_wrap(true);
         self.attached.set_lines(3);
         self.about.set_wrap(true);
-        message.append(&header);
-        message.append(&self.about);
+        self.message.append(&header);
+        self.message.append(&self.about);
         self.scrolled.set_child(Some(&self.text));
-        message.append(&self.scrolled);
+        self.message.append(&self.scrolled);
 
         self.pages.add_named(&start, Some("start"));
         self.pages.add_named(&mailboxes, Some("mailboxes"));
         self.pages.add_named(&list, Some("list"));
-        self.pages.add_named(&message, Some("message"));
+        self.pages.add_named(&self.message, Some("message"));
         let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
         self.pages.set_vexpand(true);
         all.append(&self.pages);
@@ -394,6 +430,8 @@ impl Window {
         });
 
         let keys = gtk::ShortcutController::new();
+        // Before the mail, because a field in it can take the focus by itself and with it every key.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         for command in COMMANDS {
             let weak = this.clone();
             let run = gtk::CallbackAction::new(move |_, _| match weak.upgrade() {
@@ -613,7 +651,7 @@ impl Window {
             let shown = bound.into_iter().chain(self.open.get());
             shown.for_each(|id| self.want(id));
             if self.partial.get() {
-                self.look_again(mail).await;
+                self.look_again(mail, false).await;
             }
         }
     }
@@ -734,6 +772,10 @@ impl Window {
         self.shown.take();
         self.moved.take();
         self.close();
+        // WebKit's processes end with it.
+        if let Some(canvas) = self.canvas.take() {
+            self.message.remove(&canvas);
+        }
         self.views.take();
         self.mailboxes.remove_all();
         self.turn_view(View::inboxes());
@@ -756,6 +798,30 @@ impl Window {
         // if a screen reader looked at the text.
         let empty = gtk::TextBuffer::new(None);
         self.text.set_buffer(Some(&empty));
+        if !self.drawn.take().is_empty()
+            && let Some(canvas) = &*self.canvas.borrow()
+        {
+            match canvas.is_loading() {
+                // It may be too busy to listen.
+                true => canvas.terminate_web_process(),
+                false => canvas.load_html("", None),
+            }
+        }
+        self.show_plain();
+    }
+
+    /// Shows the text instead of the HTML.
+    fn show_plain(&self) {
+        self.scrolled.set_visible(true);
+        if let Some(canvas) = &*self.canvas.borrow()
+            && canvas.is_visible()
+        {
+            let focused = canvas.has_focus();
+            canvas.set_visible(false);
+            if focused {
+                self.text.grab_focus();
+            }
+        }
     }
 
     fn is_current(&self, mail: &Shared) -> bool {
@@ -1016,14 +1082,13 @@ impl Window {
         self.open.set(Some(id));
         let this = self.clone();
         glib::spawn_future_local(async move {
+            let formatted = this.formatted.get();
             let question = move |mail: &mut Mail| {
-                let (row, text) = (mail.rows(&[id])?.pop(), mail.text(id)?);
-                if let (Some(row), Some(text)) = (&row, &text)
-                    && partial(text)
-                {
-                    mail.fetch(row)?;
+                let found = find(mail, id, formatted)?;
+                if let Some(found) = found.as_ref().filter(|found| found.partial) {
+                    mail.fetch(&found.row)?;
                 }
-                Ok((row, text))
+                Ok(found)
             };
             let answer = ask(&mail, question).await;
             // Meanwhile it may have been locked, or another message opened.
@@ -1033,15 +1098,18 @@ impl Window {
             this.close();
             this.open.set(Some(id));
             match answer {
-                Ok((Some(row), Some(text))) => {
-                    this.show_message(&row, &text);
-                    let unread = !row.has(SEEN);
-                    this.refresh(row);
+                Ok(Some(found)) => {
+                    this.show_message(&found);
+                    let unread = !found.row.has(SEEN);
+                    if let Some(html) = found.html {
+                        this.draw(&mail, id, html);
+                    }
+                    this.refresh(found.row);
                     if unread {
                         this.mark(SEEN, Some(true));
                     }
                 }
-                Ok(_) => this.subject.set_text("This message is gone"),
+                Ok(None) => this.subject.set_text("This message is gone"),
                 Err(error) => {
                     let problem = format!("This message cannot be shown: {error}");
                     this.subject.set_text(&problem);
@@ -1052,24 +1120,37 @@ impl Window {
         });
     }
 
-    /// Shows more of the open message if it arrived.
-    async fn look_again(&self, mail: &Shared) {
+    /// Shows more of the open message if it arrived. If the user asked for it, the daemon fetches
+    /// what is missing.
+    async fn look_again(self: &Rc<Self>, mail: &Shared, asked: bool) {
         let id = self.open.get();
         let shown = id.and_then(|id| self.shown.borrow().get(&id).cloned());
         let Some(shown) = shown else {
             return;
         };
         let id = shown.id;
-        let question = move |mail: &mut Mail| Ok(mail.rows(&[id])?.pop().zip(mail.text(id)?));
-        let answer = ask(mail, question).await;
-        // The number of a message that is gone can be another one's.
-        if let Ok(Some((row, text))) = answer
-            && row.is(&shown)
+        let formatted = self.formatted.get();
+        let before = shown.clone();
+        let question = move |mail: &mut Mail| {
+            // The number of a message that is gone can be another one's.
+            let found = find(mail, id, formatted)?.filter(|found| found.row.is(&before));
+            if let Some(found) = found.as_ref().filter(|found| asked && found.partial) {
+                mail.fetch(&found.row)?;
+            }
+            Ok(found)
+        };
+        if let Ok(Some(found)) = ask(mail, question).await
             && self.is_current(mail)
             && self.open.get() == Some(id)
         {
             let before = self.about.text();
-            self.show_text(&row, &text);
+            self.show_text(&found);
+            if asked && !found.text.html {
+                self.say("This message has no HTML");
+            }
+            if let Some(html) = found.html {
+                self.draw(mail, id, html);
+            }
             match self.about.text() {
                 now if now == before => {}
                 now if now.is_empty() => self.announce("The text is here"),
@@ -1078,17 +1159,127 @@ impl Window {
         }
     }
 
-    fn show_message(&self, row: &Row, text: &Text) {
+    fn show_message(&self, found: &Found) {
+        let row = &found.row;
         self.sender.set_text(&row.sender);
         self.subject.set_text(match row.subject.trim() {
             "" => "(no subject)",
             subject => subject,
         });
-        self.show_text(row, text);
+        self.show_text(found);
     }
 
-    fn show_text(&self, row: &Row, text: &Text) {
-        self.partial.set(partial(text));
+    /// Draws the HTML of the open message. The text stays until that is done.
+    fn draw(self: &Rc<Self>, mail: &Shared, id: i64, html: String) {
+        if html == *self.drawn.borrow() {
+            return self.reveal();
+        }
+        let (this, mail) = (self.clone(), mail.clone());
+        glib::spawn_future_local(async move {
+            let ready = this.canvas.borrow().clone();
+            let canvas = match ready {
+                Some(canvas) => canvas,
+                None => match this.start_webkit().await {
+                    Ok(canvas) => canvas,
+                    Err(error) => {
+                        return this.say(&format!("HTML cannot be shown safely: {error}"));
+                    }
+                },
+            };
+            // Meanwhile it may have been locked, or another message opened.
+            if !this.is_current(&mail) || this.open.get() != Some(id) {
+                return;
+            }
+            if this.canvas.borrow().is_none() {
+                this.message.append(&canvas);
+                this.canvas.replace(Some(canvas));
+            }
+            let Some(canvas) = this.canvas.borrow().clone() else {
+                return;
+            };
+            // shortcut: more of a long message starts at its top again, keep the place once WebKit
+            // can tell it without scripts.
+            canvas.load_html(&html, None);
+            this.drawn.replace(html);
+            glib::timeout_future(PATIENCE).await;
+            if this.open.get() == Some(id) && canvas.is_loading() {
+                canvas.terminate_web_process();
+            }
+        });
+    }
+
+    async fn start_webkit(self: &Rc<Self>) -> Result<webkit::WebView, glib::Error> {
+        let this = Rc::downgrade(self);
+        let weak = this.clone();
+        let canvas = html::view(move |address| {
+            if let Some(this) = weak.upgrade() {
+                this.say(&format!("Links are not opened: {address}"));
+            }
+        });
+        let canvas = canvas.await?;
+        let weak = this.clone();
+        canvas.connect_load_changed(move |_, event| {
+            if let Some(this) = weak.upgrade()
+                && event == webkit::LoadEvent::Finished
+            {
+                this.reveal();
+            }
+        });
+        canvas.connect_web_process_terminated(move |_, _| {
+            if let Some(this) = this.upgrade()
+                && !this.drawn.take().is_empty()
+            {
+                this.show_plain();
+                this.say("WebKit failed at this message, so this is its text");
+            }
+        });
+        Ok(canvas)
+    }
+
+    /// Shows the HTML in place of the text, once it is drawn.
+    fn reveal(&self) {
+        let drawn = !self.drawn.borrow().is_empty() && self.formatted.get();
+        // Whoever scrolled is reading the text already.
+        let reading = self.scrolled.vadjustment().value() > 0.0;
+        if let Some(canvas) = &*self.canvas.borrow()
+            && drawn
+            && !reading
+            && !canvas.is_loading()
+        {
+            let focused = self.text.has_focus();
+            canvas.set_visible(true);
+            self.scrolled.set_visible(false);
+            if focused {
+                canvas.grab_focus();
+            }
+        }
+    }
+
+    /// The HTML, if it is on the screen.
+    fn in_front(&self) -> Option<webkit::WebView> {
+        let canvas = self.canvas.borrow().clone();
+        canvas.filter(|canvas| canvas.is_visible())
+    }
+
+    /// Changes between HTML and text, also for the messages after this one.
+    pub fn turn_over(self: &Rc<Self>) {
+        let formatted = self.in_front().is_none();
+        self.formatted.set(formatted);
+        if !formatted {
+            self.show_plain();
+            return self.announce("text");
+        }
+        let Some(mail) = self.mail.borrow().clone() else {
+            return;
+        };
+        self.scrolled.vadjustment().set_value(0.0);
+        let this = self.clone();
+        glib::spawn_future_local(async move { this.look_again(&mail, true).await });
+    }
+
+    fn show_text(&self, found: &Found) {
+        let Found { row, text, .. } = found;
+        self.partial.set(found.partial);
         // Before the text is there, IMAP gives nothing but the subject, which is above already.
         let known = text.state == State::Waiting || text.state == State::Unreadable;
         let body = match &*text.text {
@@ -1143,6 +1334,9 @@ impl Window {
 
     /// Scrolls the open message by a part of the page.
     pub fn scroll(&self, part: f64) {
+        if let Some(canvas) = self.in_front() {
+            return html::scroll(&canvas, part);
+        }
         let place = self.scrolled.vadjustment();
         place.set_value(place.value() + part * place.page_size());
     }

@@ -68,3 +68,39 @@ Measured on the development laptop (i5-4300U, Haswell graphics), outside the rep
 - All processes together took 220 MB with the filter.
 
 **Audit** of the trial lock files: no vulnerabilities. GTK with WebKit has no warnings, Slint has 7 for unmaintained packages, iced 5, and one for unsound code in `lru`. GTK and WebKit themselves are not covered.
+
+# G4 • HTML mail in the real window • 2026-12-24
+
+webkit6 0.6.1 with WebKitGTK 2.54.3 on the development laptop, in an invisible sway, without a real network. The mail had 45 kinds of remote addresses, each with a host name of its own: style sheets, fonts, pictures, frames, media, preconnect, refresh, scripts, forms and others.
+
+**What a sender would see** if the window did have a network. A name server and a web server in the same namespace answered everything:
+
+|Setting|Names looked up|Hosts that got a request|
+|---|---|---|
+|WebKit as it comes, 41 kinds without media|31|29|
+|Scripts off, 41 kinds|25|24|
+|Scripts off and the policy (CSP), 41 kinds|1, by `preconnect`|0, but a connection was opened|
+|Scripts off and the rule, all 45 kinds|0|0|
+|Scripts off, the rule and the policy, all 45 kinds|0|0|
+
+**Without a network** a fake nscd wrote down the names it was asked for:
+
+|Window|Names|
+|---|---|
+|As built|none|
+|Without the rule and the policy|none|
+|Also without the empty folders|some, among them `css` and `preconnect`|
+|With a rule that is invalid|none, and it shows the text|
+
+- The number of names in the third line is too low and differs between runs, for a reason that was not found. A zero counts, because the first lookup is always seen.
+- With media allowed, the mail made WebKit's process crash, because GStreamer has no plugins here. Media is off.
+- **Time:** the first HTML mail was drawn 0.6 to 0.9 s after it was opened. Another one in the same view took 3 to 5 ms for a small mail, and 320 to 420 ms in a new view. So the view is kept.
+- **Memory:** 187 to 285 MB for the window and WebKit together.
+- **Memory-hungry mail:** 12 grey pictures of 9000×6000 in 1 MB of HTML reached 1.8 GB. A grid with 9,999 rows and columns in 5 kB of HTML never finished and reached 1.1 GB. Both end with the text. 60,000 nested tables did no harm.
+- **Written to disk:** nothing from the mail. Only the shader cache of the graphics driver, as with every GTK program.
+- **Accessibility:** headings, paragraphs and links of the mail are on the accessibility bus.
+- Smooth scrolling loses commands that arrive while it is still moving, so it is off.
+
+**Security notices:** [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html) of 2026-12-18 names five faults that 2.54.3 still has. Two are memory corruption by crafted content. 2.54.4 corrects them. All branches of nixpkgs had 2.54.3 on 2026-12-24.
+
+Not covered: the mouse, a real newsletter, a faulty WebKit that breaks out of its sandbox, and other graphics drivers.

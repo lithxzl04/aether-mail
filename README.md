@@ -65,7 +65,7 @@ nix build
 )
 ```
 
-The bottom line shows the keys. Marking as read, starring, archiving and deleting work on the invented mail too. `m` shows the other mailboxes. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+The bottom line shows the keys. Marking as read, starring, archiving and deleting work on the invented mail too. `m` shows the other mailboxes. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
 
 ## Storage tests
 
@@ -75,4 +75,4 @@ nix develop -c cargo test --locked -p aether-storage
 
 SQLCipher may report page authentication errors during deliberate wrong-key tests. Check the final test result. Use only synthetic profiles. The [storage contract](.agents/design/encrypted-storage.md) covers key handling and limits. Anyone with the recovery code can open the profile. Keep it separate from the database and backups. A passphrase change alone cannot revoke that code.
 
-The Nix build vendors locked Cargo sources, links the Nix packages of SQLCipher, libdbus and GTK 4 and checks the libraries. The output contains aetherd, the window `aether`, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).
+The Nix build vendors locked Cargo sources, links the Nix packages of SQLCipher, libdbus, GTK 4 and WebKitGTK and checks the libraries. The output contains aetherd, the window `aether`, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).

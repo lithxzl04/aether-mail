@@ -12,5 +12,7 @@ path = "src/main.rs"
 aether-ipc = { path = "../ipc" }
 # The window (ADR-0017). Uses the system's GTK 4.
 gtk4 = { version = "=0.11.5", features = ["v4_14"] }
-rustix = { version = "1.1", features = ["process", "thread"] }
+rustix = { version = "1.1", features = ["mount", "process", "thread"] }
+# Shows HTML mail (ADR-0017). Uses the system's WebKitGTK.
+webkit6 = { version = "=0.6.1", features = ["v2_42"] }
 zeroize = "1.9"

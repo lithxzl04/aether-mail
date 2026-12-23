@@ -123,6 +123,8 @@ pub struct Text {
     /// If it is `Waiting` or `Unreadable`, what came with the list: the subject or a preview.
     pub text: String,
     pub state: State,
+    /// Whether [`Mail::html`] has it as HTML too, perhaps only after [`Mail::fetch`].
+    pub html: bool,
     pub attachments: Vec<Attachment>,
 }
 
@@ -268,6 +270,7 @@ impl Mail {
                 Some("unreadable") => State::Unreadable,
                 _ => return Err(invalid()),
             },
+            html: number(answer["html"].as_bool())?,
             attachments: list(&answer["attachments"], |one| {
                 Ok(Attachment {
                     name: text(&one["name"])?,
@@ -278,8 +281,18 @@ impl Mail {
         }))
     }
 
+    /// The HTML of a message, exactly as its sender wrote it, so nothing in it can be trusted.
+    /// `None` if it has to be [fetched](Self::fetch) first.
+    pub fn html(&mut self, message: i64) -> io::Result<Option<String>> {
+        let answer = self.get(&json!({"ask":"html","message":message}))?;
+        match &answer["html"] {
+            Value::Null if answer.get("html").is_some() => Ok(None),
+            html => text(html).map(Some),
+        }
+    }
+
     /// Asks for more of a message that the user opened while its text is [`State::Waiting`] or
-    /// [`State::Cut`]. [`change`](Self::change) returns once more is there.
+    /// [`State::Cut`], or while its HTML is not there. [`change`](Self::change) returns once more is there.
     pub fn fetch(&mut self, row: &Row) -> io::Result<()> {
         let question = json!({"ask":"fetch","account":row.account,"folder":row.folder,
             "remote":row.remote});
@@ -388,9 +401,13 @@ mod tests {
             json!({"rows":[row]}),
             json!({"rows":[wrong]}),
             json!({"text":null}),
-            json!({"text":"\0","state":"cut","attachments":[
+            json!({"text":"\0","state":"cut","html":true,"attachments":[
                 {"name":"a\0","kind":"b/c","size":7},{"name":"","kind":"","size":null}]}),
-            json!({"text":"","state":"else","attachments":[]}),
+            json!({"text":"","state":"else","html":false,"attachments":[]}),
+            json!({"html":null}),
+            json!({"html":"<p>\0"}),
+            json!({"else":0}),
+            json!({"html":1}),
             json!({"error":"busy"}),
             json!({"something":"else"}),
             json!({"stored":true}),
@@ -416,10 +433,15 @@ mod tests {
         let text = Text {
             text: "\u{fffd}".into(),
             state: State::Cut,
+            html: true,
             attachments: vec![one("a\u{fffd}", "b/c", Some(7)), one("", "", None)],
         };
         assert_eq!(mail.text(1).unwrap(), Some(text));
         assert!(mail.text(1).is_err());
+        assert_eq!(mail.html(1).unwrap(), None);
+        assert_eq!(mail.html(1).unwrap().unwrap(), "<p>\u{fffd}");
+        assert!(mail.html(1).is_err());
+        assert!(mail.html(1).is_err());
         assert_eq!(mail.change(1).unwrap_err().to_string(), "busy");
         assert!(mail.mailboxes().is_err());
         assert!(mail.flag(&rows[0], STARRED, true).unwrap());
@@ -434,7 +456,7 @@ mod tests {
         assert!(!mail.take_back(&rows[0]).unwrap());
         assert_eq!(mail.destroy(&rows[0]).unwrap(), Moved::Stored);
         mail.fetch(&rows[0]).unwrap();
-        let asked = server.join().unwrap().split_off(7);
+        let asked = server.join().unwrap().split_off(11);
         let mut named = json!({"ask":"undo","account":2,"folder":3,"remote":"r"});
         assert_eq!(asked[4], named);
         named["ask"] = json!("destroy");

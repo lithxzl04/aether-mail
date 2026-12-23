@@ -6,7 +6,7 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      libraries = [ pkgs.sqlcipher pkgs.dbus pkgs.gtk4 ];
+      libraries = [ pkgs.sqlcipher pkgs.dbus pkgs.gtk4 pkgs.webkitgtk_6_0 ];
       # The tests start a private dbus-daemon.
       toolchain = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus.out ];
     in {
