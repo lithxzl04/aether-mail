@@ -8,6 +8,8 @@ pub enum Place {
     Mailboxes,
     List,
     Message,
+    /// The attachments of a message.
+    Files,
 }
 
 pub struct Command {
@@ -70,7 +72,7 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Mailboxes, "<Shift>g", "last", |w| {
         w.go_mailbox(i32::MAX);
     }),
-    on(Place::Mailboxes, "x", "", Window::dismiss),
+    on(Place::Mailboxes, "x", "", Window::stop),
     on(Place::Mailboxes, "<Control>l", "lock", Window::lock),
     on(Place::List, "j", "next", |w| w.go(1)),
     on(Place::List, "k", "previous", |w| w.go(-1)),
@@ -83,7 +85,7 @@ pub const COMMANDS: &[Command] = &[
     on(Place::List, "e", "archive", |w| w.relocate(ARCHIVE)),
     on(Place::List, "d", "delete", |w| w.relocate(TRASH)).when(elsewhere),
     on(Place::List, "z", "undo", Window::take_back),
-    on(Place::List, "x", "", Window::dismiss),
+    on(Place::List, "x", "", Window::stop),
     on(Place::List, "<Control>d", "down", |w| w.go(10)),
     on(Place::List, "<Control>u", "up", |w| w.go(-10)),
     on(Place::List, "g", "first", |w| w.go(i64::MIN)),
@@ -102,7 +104,8 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "e", "archive", |w| w.relocate(ARCHIVE)),
     on(Place::Message, "d", "delete", |w| w.relocate(TRASH)).when(elsewhere),
     on(Place::Message, "z", "undo", Window::take_back),
-    on(Place::Message, "x", "", Window::dismiss),
+    on(Place::Message, "x", "", Window::stop),
+    on(Place::Message, "a", "attachments", Window::show_files),
     on(Place::Message, "v", "HTML or text", Window::turn_over),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),
     on(Place::Message, "k", "up", |w| w.scroll(-0.1)),
@@ -115,6 +118,17 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "n|<Shift>j", "next", |w| w.turn(1)),
     on(Place::Message, "p|<Shift>k", "previous", |w| w.turn(-1)),
     on(Place::Message, "<Control>l", "lock", Window::lock),
+    on(Place::Files, "Return|KP_Enter|l|o", "save", |w| {
+        w.save_selected();
+    }),
+    on(Place::Files, "<Shift>a", "save all", |w| w.save_all()),
+    on(Place::Files, "j", "next", |w| w.go_file(1)),
+    on(Place::Files, "k", "previous", |w| w.go_file(-1)),
+    on(Place::Files, "h|q|Escape|a", "back", |w| w.leave_files()),
+    on(Place::Files, "g", "first", |w| w.go_file(i32::MIN)),
+    on(Place::Files, "<Shift>g", "last", |w| w.go_file(i32::MAX)),
+    on(Place::Files, "x", "", Window::stop),
+    on(Place::Files, "<Control>l", "lock", Window::lock),
 ];
 
 #[cfg(test)]

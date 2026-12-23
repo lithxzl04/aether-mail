@@ -5,17 +5,19 @@ use crate::{
     html,
     list::{Entry, Order, follow},
     places::{View, views},
+    saving::{self, Download, patiently, short, why},
     show,
 };
 use aether_ipc::{
-    ARCHIVE, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, State,
-    Text, UNLOCK, control, endpoint,
+    ARCHIVE, Attachment, File, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED,
+    STATUS, State, Stopper, Text, UNLOCK, control, endpoint,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -38,7 +40,7 @@ type Shared = Arc<Mutex<Mail>>;
 
 pub struct Window {
     window: gtk::ApplicationWindow,
-    /// `start`, `mailboxes`, `list` or `message`.
+    /// `start`, `mailboxes`, `list`, `message` or `files`.
     pages: gtk::Stack,
     title: gtk::Label,
     pass: gtk::PasswordEntry,
@@ -95,6 +97,21 @@ pub struct Window {
     partial: Cell<bool>,
     /// What was archived or deleted, the last one at the end.
     moved: RefCell<Vec<Row>>,
+    /// The attachments of the open message as the message itself names them.
+    known: RefCell<Vec<Attachment>>,
+    /// The same as the server names them now, which is needed to save them.
+    files: RefCell<Vec<File>>,
+    file_list: gtk::ListBox,
+    file_heading: gtk::Label,
+    /// The connection that asks the server for them.
+    asking: RefCell<Option<Rc<Stopper>>>,
+    /// What is saved next, with its message.
+    queue: RefCell<VecDeque<(Row, File)>>,
+    /// Whether something is being saved, and the connection for that.
+    saving: Cell<bool>,
+    fetching: RefCell<Option<Stopper>>,
+    /// How far it is, for the bottom line.
+    progress: RefCell<String>,
 }
 
 async fn elsewhere<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -114,6 +131,45 @@ async fn ask<T: Send + 'static>(
 ) -> io::Result<T> {
     let mail = mail.clone();
     elsewhere(move || question(&mut mail.lock().unwrap_or_else(PoisonError::into_inner))).await
+}
+
+/// Another connection for questions that can take minutes. They would hold up all the others.
+async fn connect() -> io::Result<(Mail, Stopper)> {
+    elsewhere(|| {
+        let mail = Mail::open(&endpoint()?.with_file_name(MAIL_SOCKET))?;
+        let stopper = mail.stopper()?;
+        Ok((mail, stopper))
+    })
+    .await
+}
+
+fn select(list: &gtk::ListBox, at: i32) {
+    if let Some(row) = list.row_at_index(at) {
+        list.select_row(Some(&row));
+        row.grab_focus();
+    }
+}
+
+/// Moves the selection by some lines, at most to either end.
+fn step(list: &gtk::ListBox, by: i32) {
+    let last = list.observe_children().n_items() as i32 - 1;
+    let at = list.selected_row().map_or(0, |row| row.index());
+    select(list, at.saturating_add(by).clamp(0, last.max(0)));
+}
+
+/// A line of a list with two texts.
+fn row_of(name: &str, more: &str, spoken: &str) -> gtk::ListBoxRow {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let left = label("title-line");
+    left.set_text(name);
+    left.set_hexpand(true);
+    let right = label("quiet");
+    right.set_text(more);
+    line.append(&left);
+    line.append(&right);
+    let row = gtk::ListBoxRow::builder().child(&line).build();
+    row.update_property(&[gtk::accessible::Property::Label(spoken)]);
+    row
 }
 
 /// A message as far as it is here.
@@ -288,6 +344,15 @@ impl Window {
             open: Cell::new(None),
             partial: Cell::new(false),
             moved: RefCell::default(),
+            known: RefCell::default(),
+            files: RefCell::default(),
+            file_list: gtk::ListBox::new(),
+            file_heading: label("heading"),
+            asking: RefCell::default(),
+            queue: RefCell::default(),
+            saving: Cell::new(false),
+            fetching: RefCell::default(),
+            progress: RefCell::default(),
         });
         this.arrange();
         this.connect();
@@ -332,6 +397,10 @@ impl Window {
         self.pages.add_named(&mailboxes, Some("mailboxes"));
         self.pages.add_named(&list, Some("list"));
         self.pages.add_named(&self.message, Some("message"));
+        let files = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        files.append(&self.file_heading);
+        files.append(&scrolled().child(&self.file_list).build());
+        self.pages.add_named(&files, Some("files"));
         let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
         self.pages.set_vexpand(true);
         all.append(&self.pages);
@@ -350,6 +419,7 @@ impl Window {
         };
         name(self.pass.upcast_ref(), "Passphrase");
         name(self.mailboxes.upcast_ref(), "Mailboxes");
+        name(self.file_list.upcast_ref(), "Attachments");
         name(self.text.upcast_ref(), "Message");
         // The text has the focus, and may be empty.
         let about = gtk::accessible::Relation::DescribedBy(&[self.about.upcast_ref()]);
@@ -401,6 +471,12 @@ impl Window {
             }
         });
         let weak = this.clone();
+        self.file_list.connect_row_activated(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.save_selected();
+            }
+        });
+        let weak = this.clone();
         self.pass.connect_activate(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.unlock();
@@ -445,9 +521,15 @@ impl Window {
             keys.add_shortcut(gtk::Shortcut::new(trigger, Some(run)));
         }
         self.window.add_controller(keys);
-        // The window has to stay as long as GTK shows it.
+        // The window has to stay as long as GTK shows it. Not until `destroy`, which only comes once
+        // nobody holds it any more.
         let this = RefCell::new(Some(self.clone()));
-        self.window.connect_destroy(move |_| drop(this.take()));
+        self.window.connect_close_request(move |_| {
+            if let Some(this) = this.take() {
+                this.halt();
+            }
+            glib::Propagation::Proceed
+        });
     }
 
     fn place(&self) -> Option<Place> {
@@ -455,6 +537,7 @@ impl Window {
             Some("mailboxes") => Some(Place::Mailboxes),
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
+            Some("files") => Some(Place::Files),
             _ => None,
         }
     }
@@ -480,7 +563,12 @@ impl Window {
         };
         let commands = COMMANDS.iter();
         let commands = commands.filter(|c| self.takes(c) && !c.label.is_empty());
-        let hints: Vec<_> = commands.filter_map(hint).collect();
+        let progress = self.progress.borrow().clone();
+        let progress = (!progress.is_empty()).then_some(progress);
+        let hints: Vec<_> = progress
+            .into_iter()
+            .chain(commands.filter_map(hint))
+            .collect();
         self.hints.set_text(&hints.join("   "));
         self.hints.remove_css_class("said");
         self.hints.set_visible(self.place().is_some());
@@ -702,37 +790,19 @@ impl Window {
             };
             this.mailboxes.remove_all();
             for view in &views {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-                let name = label("title-line");
-                name.set_text(&view.name);
-                name.set_hexpand(true);
-                let account = label("quiet");
-                account.set_text(&view.account);
-                line.append(&name);
-                line.append(&account);
-                let row = gtk::ListBoxRow::builder().child(&line).build();
-                row.update_property(&[gtk::accessible::Property::Label(&view.title())]);
+                let row = row_of(&view.name, &view.account, &view.title());
                 this.mailboxes.append(&row);
             }
             let now = this.view.borrow().id;
             let at = views.iter().position(|view| view.id == now);
             this.views.replace(views);
             this.turn_to("mailboxes");
-            this.select_mailbox(at.unwrap_or(0) as i32);
+            select(&this.mailboxes, at.unwrap_or(0) as i32);
         });
     }
 
-    fn select_mailbox(&self, at: i32) {
-        if let Some(row) = self.mailboxes.row_at_index(at) {
-            self.mailboxes.select_row(Some(&row));
-            row.grab_focus();
-        }
-    }
-
     pub fn go_mailbox(&self, by: i32) {
-        let last = self.views.borrow().len() as i32 - 1;
-        let at = self.mailboxes.selected_row().map_or(0, |row| row.index());
-        self.select_mailbox(at.saturating_add(by).clamp(0, last.max(0)));
+        step(&self.mailboxes, by);
     }
 
     pub fn open_mailbox(self: &Rc<Self>) {
@@ -771,6 +841,7 @@ impl Window {
         self.wanted.take();
         self.shown.take();
         self.moved.take();
+        self.halt();
         self.close();
         // WebKit's processes end with it.
         if let Some(canvas) = self.canvas.take() {
@@ -787,6 +858,10 @@ impl Window {
     fn close(&self) {
         self.open.set(None);
         self.partial.set(false);
+        self.known.take();
+        self.files.take();
+        self.asking.take();
+        self.file_list.remove_all();
         for label in [&self.sender, &self.subject, &self.date] {
             label.set_text("");
         }
@@ -1286,6 +1361,7 @@ impl Window {
     fn show_text(&self, found: &Found) {
         let Found { row, text, .. } = found;
         self.partial.set(found.partial);
+        self.known.replace(text.attachments.clone());
         // Before the text is there, IMAP gives nothing but the subject, which is above already.
         let known = text.state == State::Waiting || text.state == State::Unreadable;
         let body = match &*text.text {
@@ -1312,6 +1388,237 @@ impl Window {
                 buffer.place_cursor(&buffer.start_iter());
                 self.scrolled.vadjustment().set_value(0.0);
             }
+        }
+    }
+
+    /// Lists the attachments of the open message, and asks the server for those that the message
+    /// does not know.
+    pub fn show_files(self: &Rc<Self>) {
+        let Some((row, mail)) = self.current() else {
+            return;
+        };
+        let known = self.known.borrow().clone();
+        if known.is_empty() && !self.partial.get() {
+            return self.say("This message has no attachments");
+        }
+        self.files.take();
+        self.fill_files(&known);
+        self.file_heading
+            .set_text("Attachments (asking the server)");
+        self.turn_to("files");
+        select(&self.file_list, 0);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let id = row.id;
+            let (mut mail_of_its_own, mine) = match connect().await {
+                Ok((mail, stopper)) => (mail, Rc::new(stopper)),
+                Err(error) => {
+                    this.file_heading.set_text("Attachments");
+                    return this.say(&format!("The server cannot be asked: {}", why(&error)));
+                }
+            };
+            // This ends an older question.
+            this.asking.replace(Some(mine.clone()));
+            let answer = elsewhere(move || patiently(|| mail_of_its_own.files(&row))).await;
+            // Meanwhile it may have been locked, or left.
+            let asking = this.asking.borrow().clone();
+            if !asking.is_some_and(|now| Rc::ptr_eq(&now, &mine))
+                || !this.is_current(&mail)
+                || this.open.get() != Some(id)
+            {
+                return;
+            }
+            this.asking.take();
+            this.file_heading.set_text("Attachments");
+            match answer {
+                Ok(files) => {
+                    let all: Vec<_> = files.iter().map(|one| one.attachment.clone()).collect();
+                    // Only if it differs, because the focus would be lost.
+                    if all != known {
+                        let at = this.file_list.selected_row().map_or(0, |row| row.index());
+                        this.fill_files(&all);
+                        if this.place() == Some(Place::Files) {
+                            select(&this.file_list, at);
+                        }
+                    }
+                    if files.is_empty() && this.place() == Some(Place::Files) {
+                        this.leave_files();
+                        this.say("This message has no attachments");
+                    }
+                    this.files.replace(files);
+                }
+                Err(error) => {
+                    let why = why(&error);
+                    this.say(&format!("The attachments cannot be saved, because {why}"));
+                }
+            }
+        });
+    }
+
+    fn fill_files(&self, all: &[Attachment]) {
+        self.file_list.remove_all();
+        for one in all {
+            let name = saving::name(&one.name);
+            let more = match one.size {
+                Some(size) => format!("{}, {}", one.kind, glib::format_size(size)),
+                None => one.kind.clone(),
+            };
+            let row = row_of(&name, &more, &format!("{name}, {more}"));
+            self.file_list.append(&row);
+        }
+    }
+
+    pub fn go_file(&self, by: i32) {
+        step(&self.file_list, by);
+    }
+
+    /// Back to the message.
+    pub fn leave_files(&self) {
+        self.asking.take();
+        self.turn_to("message");
+        match self.in_front() {
+            Some(canvas) => canvas.grab_focus(),
+            None => self.text.grab_focus(),
+        };
+    }
+
+    pub fn save_selected(self: &Rc<Self>) {
+        let row = self.file_list.selected_row();
+        let at = row.map_or(0, |row| row.index() as usize);
+        let file = self.files.borrow().get(at).cloned();
+        self.save(file.into_iter().collect());
+    }
+
+    pub fn save_all(self: &Rc<Self>) {
+        let files = self.files.borrow().clone();
+        self.save(files);
+    }
+
+    fn save(self: &Rc<Self>, files: Vec<File>) {
+        let Some((row, _)) = self.current() else {
+            return;
+        };
+        if files.is_empty() {
+            // It is asked again if that failed.
+            return match self.asking.borrow().is_some() {
+                true => self.say("The server is still being asked for the attachments"),
+                false => self.show_files(),
+            };
+        }
+        let files = files.into_iter().map(|file| (row.clone(), file));
+        self.queue.borrow_mut().extend(files);
+        // The progress takes the place of an older sentence.
+        self.hints.remove_css_class("said");
+        self.announce("Saving");
+        if !self.saving.replace(true) {
+            // So that an unfinished file is deleted if the window is closed.
+            let hold = self.window.application().map(|app| app.hold());
+            let this = self.clone();
+            glib::spawn_future_local(async move {
+                // More can be chosen while the last one still stops.
+                while !this.queue.borrow().is_empty() {
+                    this.save_queue().await;
+                }
+                this.fetching.take();
+                this.progress.take();
+                this.saving.set(false);
+                drop(hold);
+            });
+        }
+    }
+
+    /// Saves one after the other until nothing is left, one fails or the user stops it.
+    async fn save_queue(self: &Rc<Self>) {
+        let (mut paths, mut damaged) = (Vec::new(), 0);
+        loop {
+            let next = self.queue.borrow_mut().pop_front();
+            let Some((row, file)) = next else {
+                break;
+            };
+            let name = saving::name(&file.attachment.name);
+            match self.fetch(row, file, &name).await {
+                Ok(Some((path, whole))) => {
+                    damaged += usize::from(!whole);
+                    paths.push(path);
+                }
+                // The user has been told already.
+                Ok(None) => return,
+                Err(error) => {
+                    self.queue.take();
+                    self.progress.take();
+                    let why = why(&error);
+                    return self.say(&format!("{name} is not saved, because {why}"));
+                }
+            }
+        }
+        self.progress.take();
+        let folder = short(&saving::folder());
+        let saved = match &paths[..] {
+            [path] => format!("Saved as {}", short(path)),
+            all => format!("Saved {} files in {folder}", all.len()),
+        };
+        self.say(&match (damaged, paths.len()) {
+            (0, _) => saved,
+            (_, 1) => format!("{saved}, but some of it is missing or damaged"),
+            (n, _) => format!("{saved}, but {n} of them are not complete"),
+        });
+    }
+
+    /// Where a file was saved and whether it is whole, or nothing if the user stopped it.
+    async fn fetch(
+        self: &Rc<Self>,
+        row: Row,
+        file: File,
+        name: &str,
+    ) -> io::Result<Option<(PathBuf, bool)>> {
+        let size = file.attachment.size.map(glib::format_size);
+        let size = size.map_or(String::new(), |size| format!(" of {size}"));
+        let far = |written| {
+            let written = glib::format_size(written);
+            self.progress
+                .replace(format!("Saving {name}, {written}{size}   x stop"));
+            // A sentence stays for its time.
+            if !self.hints.has_css_class("said") {
+                self.show_hints();
+            }
+        };
+        far(0);
+        let (mail, stopper) = connect().await?;
+        // It may have been stopped before there was anything to end.
+        if self.progress.borrow().is_empty() {
+            return Ok(None);
+        }
+        self.fetching.replace(Some(stopper));
+        let start = move || Download::new(mail, row, file, &saving::folder());
+        let mut download = elsewhere(start).await?;
+        loop {
+            let (done, now) = elsewhere(move || (download.step(), download)).await;
+            download = now;
+            if self.fetching.borrow().is_none() {
+                return Ok(None);
+            }
+            if done? {
+                break;
+            }
+            far(download.written);
+        }
+        let whole = !download.damaged;
+        let path = elsewhere(move || download.finish()).await?;
+        Ok(Some((path, whole)))
+    }
+
+    /// Ends what is being saved. True if there was something.
+    fn halt(&self) -> bool {
+        self.queue.take();
+        self.fetching.take();
+        !self.progress.take().is_empty()
+    }
+
+    /// Stops saving. If nothing is being saved, it hides the notice.
+    pub fn stop(self: &Rc<Self>) {
+        match self.halt() {
+            true => self.say("Stopped, and the unfinished file is deleted"),
+            false => self.dismiss(),
         }
     }
 

@@ -1,10 +1,11 @@
-//! Aether's window. It shows what the daemon sends, keeps nothing on disk and has no network
-//! (ADR-0017, ADR-0018).
+//! Aether's window. It shows what the daemon sends and has no network (ADR-0017, ADR-0018). It writes
+//! nothing to the disk but the attachments that the user saves (ADR-0023).
 #![deny(unsafe_code)]
 mod command;
 mod html;
 mod list;
 mod places;
+mod saving;
 mod show;
 mod window;
 

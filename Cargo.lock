@@ -42,6 +42,7 @@ dependencies = [
  "aether-ipc",
  "gtk4",
  "rustix",
+ "tempfile",
  "webkit6",
  "zeroize",
 ]

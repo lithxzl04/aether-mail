@@ -60,17 +60,18 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 
 ## What is built
 
-The program `aether` ([source](../../crates/window/src/window.rs)). It has four pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the messages of one of them or of all inboxes together, and one message.
+The program `aether` ([source](../../crates/window/src/window.rs)). It has five pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the messages of one of them or of all inboxes together, one message, and its attachments.
 
 - **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon. The sockets for looking up names are files too, so the window sees empty folders in their place ([why](#html-mail)).
 - **Every key is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line is made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
 - **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
 - **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. The bottom line says for 10 seconds what happened, and a screen reader is told too.
-- **An open message** says above its text if that is not here yet, cut off, not readable or empty, and fetches more by itself ([how](message-text.md#an-opened-message)). A screen reader reads this line with the text, and is told when the rest arrives. Attachments are listed below the date, at most three lines of them. They cannot be saved yet.
+- **An open message** says above its text if that is not here yet, cut off, not readable or empty, and fetches more by itself ([how](message-text.md#an-opened-message)). A screen reader reads this line with the text, and is told when the rest arrives. Attachments are listed below the date, at most three lines of them.
+- **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. The bottom line shows how far it is, on every page, and `x` stops it. Nothing is overwritten and nothing is opened.
 - **`m` or `h` shows the mailboxes** of all accounts, those with a use first. The list then has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
-- **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it.
+- **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it. While a file is being saved, `x` stops that first.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
 - **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
@@ -90,7 +91,7 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has four 
 Limits:
 
 - **Up to about 2 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
-- **Pictures that a mail brings as attachments** (`cid:`) are not shown yet. That needs fetching attachments.
+- **Pictures that a mail brings as attachments** (`cid:`) are not shown yet. They can be saved. Showing them needs [a decision](saving-attachments.md#7-not-part-of-this), because it would fetch something without a key.
 - **Nothing says that pictures were left out.**
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
