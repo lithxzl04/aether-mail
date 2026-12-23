@@ -6,7 +6,7 @@
 
 1. **`mail-parser` 1.0.6 or later reads mail,** with `full_encoding`. It is a new dependency and brings 7 packages. Input is limited to 1 MiB, it runs on a thread of its own, and a panic only costs that message its text.
 2. **Aether keeps the text of all mail and the HTML of the last 90 days.** HTML of older mail is fetched when the message is opened. Attachments are listed and never downloaded by themselves.
-3. **Schema v9.** Accounts, waiting changes and outgoing mail stay. Synced mail is deleted from the profile and fetched again. The old profile is kept as a copy for 7 days, under the rules of [ADR-0014](ADR-0014-migration-copy.md). Version 8 kept none.
+3. **Schema v9.** Accounts, waiting changes and outgoing mail stay. Synced mail is deleted from the profile and fetched again. The old profile is kept as a copy for 7 days, under the rules of [ADR-0014](ADR-0014-migration-copy.md). Version 8 kept none. Moves and deletions that wait in the copy are given up there, so that going back deletes nothing.
 4. The text is fetched after the list, newest first, and a message that is opened goes to the front. Changes of the user go before both.
 
 ## Consequences

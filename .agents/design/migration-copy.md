@@ -4,7 +4,7 @@ Approved in [ADR-0014](../decisions/ADR-0014-migration-copy.md) and done ([T40](
 
 ## Problem
 
-This describes the program before the change. [Opening a v6 profile](encrypted-storage.md#migration-from-v6) turns it into v7 and first keeps the old file as `profile.v6.db`. Three things are wrong with that copy:
+This describes the program before the change. [Opening a v6 profile](encrypted-storage.md#migration) turns it into v7 and first keeps the old file as `profile.v6.db`. Three things are wrong with that copy:
 
 - **Nothing deletes it.** It holds the mail and passwords of that time.
 - **It breaks a promise.** A removed account or a replaced password is overwritten in `profile.db`, but stays in the copy.
@@ -21,6 +21,8 @@ The copy is only there in case the new version turns out to be bad. Mail can be 
 3. **Going back never sends by itself.** While the copy is made, all mail in it that waits to be sent is marked as `unknown`. Aether never sends such mail on its own. The store lets the user mark it as sent, cancel it or send it again ([rules](submission.md#unknown-outcomes)), and v6 knows that state too. No command offers these choices yet, for any mail.
 
 The next migration uses the same rules for its copy.
+
+**Addition for v9** ([ADR-0022](../decisions/ADR-0022-message-text.md)): v8 can hold moves and deletions that wait. In the copy they are marked as given up, for the same reason as mail. Flags still go on, because a wrong one is easy to change back.
 
 ## Limits
 

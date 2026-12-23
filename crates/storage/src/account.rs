@@ -1,5 +1,5 @@
 //! Mail accounts, their servers and secrets, inside the encrypted profile (ADR-0008, ADR-0011).
-use crate::{Error, Result, Store, outbox::valid_address, profile::delete_copy, sync::millis};
+use crate::{Error, Result, Store, outbox::valid_address, profile::delete_copies, sync::millis};
 use rusqlite::{OptionalExtension, params};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -157,7 +157,7 @@ impl Store {
             [secret, address],
         )?;
         if changed > 0 {
-            delete_copy(&self.dir)?;
+            delete_copies(&self.dir)?;
         }
         tx.commit()?;
         Ok(changed > 0)
@@ -228,12 +228,16 @@ impl Store {
             // Deleting only marks words as gone in the search index. This rewrites it without
             // them.
             tx.execute("INSERT INTO search(search) VALUES('optimize')", [])?;
+            tx.execute(
+                "INSERT INTO search_text(search_text) VALUES('optimize')",
+                [],
+            )?;
         }
         for table in ["mailbox", "scope", "intent", "submission", "pause"] {
             tx.execute(&format!("DELETE FROM {table} WHERE account=?"), [key])?;
         }
         tx.execute("DELETE FROM account WHERE id=?", [id])?;
-        delete_copy(&self.dir)?;
+        delete_copies(&self.dir)?;
         tx.commit()?;
         Ok(true)
     }
@@ -242,7 +246,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, Envelope, Marks, Operation, Outgoing, Page, Resolution};
+    use crate::{Attachment, Change, Envelope, Marks, Operation, Outgoing, Page, Resolution, Text};
 
     fn server(host: &str) -> Server {
         Server {
@@ -382,6 +386,18 @@ mod tests {
             };
             db.apply(&base, Page::Complete("done".into()), &[put])
                 .unwrap();
+            let text = Text {
+                body: format!("{word}text"),
+                html: Some("<p>".into()),
+                cut: false,
+                attachments: vec![Attachment {
+                    name: "a".into(),
+                    kind: "b/c".into(),
+                    size: 1,
+                }],
+            };
+            let now = Duration::from_secs(1);
+            db.keep_text(scope, "1", Some(&text), now, true).unwrap();
             let change = Operation {
                 id: [1; 16],
                 payload: b"synthetic".to_vec(),
@@ -391,9 +407,14 @@ mod tests {
         }
         // Words in the index's own storage, not what a search returns.
         let indexed = |db: &Store, word: &str| -> bool {
-            let find =
-                "SELECT EXISTS(SELECT 1 FROM search_data WHERE instr(block,CAST(? AS BLOB)))";
-            db.db.query_row(find, [word], |r| r.get(0)).unwrap()
+            let found = ["search", "search_text"].map(|index| -> bool {
+                let find = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {index}_data WHERE instr(block,CAST(? AS BLOB)))"
+                );
+                db.db.query_row(&find, [word], |r| r.get(0)).unwrap()
+            });
+            assert_eq!(found[0], found[1], "{word}");
+            found[0]
         };
         assert!(indexed(&db, "xylophone") && indexed(&db, "quartz"));
         assert_eq!(db.remove_account("a@example.test"), Ok(true));
@@ -404,6 +425,9 @@ mod tests {
             "scope",
             "message",
             "message_text",
+            "content",
+            "content_html",
+            "attachment",
             "mailbox",
             "placed",
             "intent",

@@ -147,6 +147,8 @@ Known limits, to settle before live accounts:
 
 - Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
 - The text is the subject only, until [the rest](message-text.md) is built.
+- Sender and subject share 8 KiB. A message with many hundreds of senders is listed without its subject if that comes later.
+- After a full scan, changes that waited go out in the next round, up to 30 seconds later. This also holds for the first unlock with a new profile version ([T51](../logs/index.md)).
 - A placeholder stays until the folder is scanned again.
 - A rejected answer still stops its folder if it is not a FETCH or if its UID is not certain.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.

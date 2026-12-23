@@ -221,7 +221,7 @@ T40 • 2026-12-23 • [The copy a migration keeps](../design/migration-copy.md)
 - In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and the same 121 tests passed. The tests were built once and ran as separate programs in two groups.
 - `cargo audit` found no vulnerabilities in 172 packages, only the known chrono warning. No change to dependencies or schema.
 
-**Trial with the last v6 version** (cff80f6~1), in a scratch copy with a synthetic profile. v6 queued a message, v7 migrated the profile and recorded the message as sent, and the copy was put back as the [steps](../design/encrypted-storage.md#migration-from-v6) say. v6 then showed the message as unknown and had nothing to send, until it was released by hand. With the marking left out, v6 would have sent it again.
+**Trial with the last v6 version** (cff80f6~1), in a scratch copy with a synthetic profile. v6 queued a message, v7 migrated the profile and recorded the message as sent, and the copy was put back as the [steps](../design/encrypted-storage.md#migration) say. v6 then showed the message as unknown and had nothing to send, until it was released by hand. With the marking left out, v6 would have sent it again.
 
 **Deliberate faults** in a scratch copy each failed a test, 13 in all: no marking, never deleting the copy, deleting it after half the time, keeping one from the future, refusing the unlock if it cannot be deleted, and for a changed password or a removed account: keeping the copy, deleting it too late, ignoring a failed deletion, and deleting it although nothing changed. The fault for a password that is changed before the copy goes was first written wrongly and failed for another reason. It was corrected and run again.
 
@@ -413,3 +413,26 @@ T50 • 2026-12-23 • [Sender, subject and time of IMAP mail](../design/message
 **What changed for existing mail:** two spaces in a folded subject become one, and signs that have no place in a list, such as NUL or a line break, become a space. Mail that is stored already gets its sender and time with schema v9.
 
 Not covered: a server that writes `INTERNALDATE` wrongly, except scripted, and any hosted provider.
+
+T51 • 2026-12-23 • [Schema v9: a place for fetched texts](../design/message-text.md#5-the-profile), step 2 of ADR-0022 at base 3f25e5e.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 178 tests. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 178 tests passed. No new package.
+- 18 planted faults were all noticed, among them a text that is lost in a scan, HTML that is never deleted, words of a removed account that stay in the search index, and a copy that would still delete mail.
+- **A real upgrade:** the program of 3f25e5e synced seven messages from a local Dovecot 2.4.5, and the user starred one and moved one to the trash while the server was off. The new program kept the old profile as `profile.v8.db`, fetched the mail again, and sent both changes 31 seconds after the first sync. The old program refused the new profile. Started on the copy, it showed the mail again and gave up the move that had waited in it. The server stayed as it was.
+
+**Measured** in a release build on the laptop's own disk, once, with 100,125 invented messages:
+
+|Step|Median|Slowest|
+|---|---|---|
+|Find the newest message without a text, among 125|0.05 ms|0.17 ms|
+|The same among 100,000|0.04 ms|0.08 ms|
+|Keep 4 KiB of text and 20 KiB of HTML|6 ms|47 ms|
+|Keep 32 KiB of text and 224 KiB of HTML|17 ms|139 ms|
+|Keep 256 KiB of text|129 ms|443 ms|
+
+Removing 25 messages in one turn takes 3 ms without texts, and about 2 s if each has 256 KiB of text. Changes of the user wait that long, a list and a lock do not. So much plain text in many messages is rare. If it shows with real mail, the turns have to count bytes.
+
+**Decided while building:** in the copy of the old profile, moves and deletions that wait are given up. ADR-0014 did not speak about them, because v6 and v7 had none.
+
+Not covered: the upgrade of a large profile, and how much a profile grows with real mail.

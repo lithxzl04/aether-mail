@@ -1,14 +1,15 @@
 use crate::{Error, Reader, Result, Store};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The old profile that a migration keeps. It holds old passwords and mail.
-const COPY: &str = "profile.v6.db";
+/// Versions that can be upgraded. The copy that is kept of one holds old passwords and mail.
+const OLD: RangeInclusive<i64> = 6..=8;
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Possession grants full access. Never print, log or store beside the profile.
@@ -121,9 +122,9 @@ const NEW: &str = concat!(
     include_str!("mail.sql"),
     "COMMIT;"
 );
-const V8: &str = concat!(
+const V9: &str = concat!(
     "BEGIN IMMEDIATE;",
-    include_str!("migrate-v8.sql"),
+    include_str!("migrate-v9.sql"),
     include_str!("mail.sql"),
     "COMMIT;"
 );
@@ -135,18 +136,27 @@ fn version(db: &Connection) -> Result<i64> {
     Ok(if id == 0x41455448 { version } else { 0 })
 }
 
-/// Deletes the copy that a migration kept. Fine if there is none.
-pub(crate) fn delete_copy(dir: &Path) -> Result<()> {
-    match fs::remove_file(dir.join(COPY)) {
+fn copy_of(dir: &Path, version: i64) -> PathBuf {
+    dir.join(format!("profile.v{version}.db"))
+}
+
+fn delete_copy(dir: &Path, version: i64) -> Result<()> {
+    match fs::remove_file(copy_of(dir, version)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         deleted => deleted?,
     }
     Ok(File::open(dir)?.sync_all()?)
 }
 
-/// Turns a v6 profile into v7. First keeps a checked copy, which opens with the same passphrase
-/// and recovery code. After any failure the profile is still v6.
-fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
+/// Deletes the copies that migrations kept. Fine if there are none.
+pub(crate) fn delete_copies(dir: &Path) -> Result<()> {
+    OLD.into_iter()
+        .try_for_each(|version| delete_copy(dir, version))
+}
+
+/// Turns an older profile into the current version. First keeps a checked copy, which opens with
+/// the same passphrase and recovery code. After any failure the profile can still be upgraded.
+fn migrate(dir: &Path, key: &str, db: Connection, from: i64) -> Result<Connection> {
     // Leaves no write-ahead log, so that the file alone is the whole profile.
     let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
     if mode != "delete" {
@@ -155,7 +165,7 @@ fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
     drop(db);
     let file = dir.join("profile.db");
     // A crash can leave this one behind. The next try overwrites it.
-    let staging = dir.join("profile.v6.new");
+    let staging = dir.join(format!("profile.v{from}.new"));
     fs::copy(&file, &staging)?;
     let copy = connect(&staging, key, false)?;
     // After a crash, a journal file would be applied to the next copy.
@@ -165,16 +175,25 @@ fn migrate(dir: &Path, key: &str, db: Connection) -> Result<Connection> {
         "UPDATE submission_recipient SET state='unknown' WHERE state IN ('queued','deferred')",
         [],
     )?;
+    // The user may take a move back before someone goes back to the copy. It could be a deletion.
+    copy.execute(
+        "UPDATE intent SET refusal=iif(state='uncertain','unconfirmed','conflict'),state='refused'
+        WHERE state IN ('pending','uncertain','blocked') AND substr(payload,1,1)=X'3E'",
+        [],
+    )?;
     let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    if check != "ok" || version(&copy)? != 6 {
+    if check != "ok" || version(&copy)? != from {
         return Err(Error::Unreadable);
     }
     drop(copy);
     File::open(&staging)?.sync_all()?;
-    fs::rename(staging, dir.join(COPY))?;
+    fs::rename(staging, copy_of(dir, from))?;
     File::open(dir)?.sync_all()?;
     let db = connect(&file, key, false)?;
-    db.execute_batch(include_str!("migrate-v7.sql"))?;
+    if from == 6 {
+        db.execute_batch(include_str!("migrate-v7.sql"))?;
+    }
+    db.execute_batch(V9)?;
     Ok(db)
 }
 
@@ -186,27 +205,26 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
     if create {
         db.execute_batch(NEW)?;
     }
-    let (db, found) = match version(&db)? {
-        6 => (migrate(dir, key, db)?, 7),
-        found => (db, found),
-    };
-    match found {
-        8 => {}
-        7 => db.execute_batch(V8)?,
+    let db = match version(&db)? {
+        9 => db,
+        old if OLD.contains(&old) => migrate(dir, key, db, old)?,
         _ => return Err(Error::UnsupportedSchema),
-    }
+    };
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
         return Err(Error::UnsafeProfile);
     }
     // A crash or lock can leave an outgoing attempt half done. Settle it before anyone reads.
     crate::outbox::recover(&db)?;
-    let copy = dir.join(COPY).symlink_metadata();
-    let made = copy.and_then(|meta| meta.modified());
     // A time in the future must not keep it forever.
-    if made.is_ok_and(|made| !made.elapsed().is_ok_and(|age| age < KEEP_COPY)) {
+    let expired = |version| {
+        let copy = copy_of(dir, version).symlink_metadata();
+        let made = copy.and_then(|meta| meta.modified());
+        made.is_ok_and(|made| !made.elapsed().is_ok_and(|age| age < KEEP_COPY))
+    };
+    for old in OLD.filter(|version| expired(*version)) {
         // No reason to refuse the profile. The next unlock tries again.
-        let _ = delete_copy(dir);
+        let _ = delete_copy(dir, old);
     }
     Ok(db)
 }

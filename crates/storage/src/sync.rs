@@ -104,11 +104,15 @@ pub struct Operation {
 }
 
 // A NULL in any of these matches no row.
+macro_rules! same_text {
+    () => {
+        "received IS ?9 AND sender IS ?10 AND subject IS ?11 AND EXISTS(
+            SELECT 1 FROM message_text WHERE message=local_id AND body=?4)"
+    };
+}
 macro_rules! same {
     () => {
-        "(flags IS ?5 AND mailboxes IS ?6 AND received IS ?9 AND sender IS ?10
-            AND subject IS ?11 AND EXISTS(
-            SELECT 1 FROM message_text WHERE message=local_id AND body=?4))"
+        concat!("(flags IS ?5 AND mailboxes IS ?6 AND ", same_text!(), ")")
     };
 }
 // Per-ID statements, bound as account, scope, ID, body, flags, mailboxes, visible, generation,
@@ -128,6 +132,11 @@ const EXTEND: &str = concat!(
     "UPDATE message SET seen=?8 WHERE account=?1 AND scope=?2 AND remote_id=?3 AND +seen>=?7
     AND ",
     same!()
+);
+const REMARK: &str = concat!(
+    "UPDATE message SET flags=?5,mailboxes=?6 WHERE account=?1 AND scope=?2 AND remote_id=?3
+    AND born<=?7 AND +seen>=?7 AND ",
+    same_text!()
 );
 const MARK: &str = "UPDATE message SET flags=?5,mailboxes=?6 WHERE account=?1 AND scope=?2
     AND remote_id=?3 AND born<=?4 AND +seen>=?4";
@@ -176,7 +185,8 @@ fn insert(
     } = envelope;
     tx.execute(
         "INSERT INTO message(account,scope,remote_id,flags,mailboxes,born,seen,
-            received,sender,subject) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9)",
+            received,sender,subject,fetched) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,
+            EXISTS(SELECT 1 FROM content WHERE account=?1 AND scope=?2 AND remote_id=?3))",
         params![
             account, folder, id, flags, mailboxes, generation, received, sender, subject
         ],
@@ -453,6 +463,25 @@ impl Store {
                 stage(&tx, key, visible, generation, id, content.as_ref())?;
                 continue;
             }
+            // A message that is sent again keeps its row, and with it the text fetched for it.
+            if let Some((body, envelope, flags, mailboxes)) = &content {
+                let row = params![
+                    account,
+                    folder,
+                    id,
+                    body,
+                    flags,
+                    mailboxes,
+                    visible,
+                    generation,
+                    envelope.received,
+                    envelope.sender,
+                    envelope.subject
+                ];
+                if tx.execute(REMARK, row)? > 0 {
+                    continue;
+                }
+            }
             tx.execute(
                 "DELETE FROM message WHERE account=?1 AND scope=?2 AND remote_id=?3
                 AND born<=?4 AND +seen>=?4",
@@ -469,8 +498,8 @@ impl Store {
         Ok(next)
     }
 
-    /// Delete up to `limit` rows that no reader can see again, and up to 1 MiB of a finished
-    /// outgoing message, in short transactions. Returns true if more may remain. Call it
+    /// Delete up to `limit` rows that no reader can see again, as many old HTML versions, and up
+    /// to 1 MiB of a finished outgoing message, in short transactions. Returns true if more may remain. Call it
     /// between foreground work, and after unlock, because a crash or lock can leave rows
     /// behind.
     // shortcut: rows of an abandoned scan wait for the next publication. Add a sweep if
@@ -481,7 +510,8 @@ impl Store {
             return Err(Error::InvalidInput);
         }
         let purged = crate::outbox::purge(&self.db)?;
-        Ok(self.db.execute(CLEAN, [bound])? == limit || purged)
+        let expired = self.db.execute(crate::content::EXPIRED, [bound])? == limit;
+        Ok(self.db.execute(CLEAN, [bound])? == limit || expired || purged)
     }
 
     /// Up to `limit` visible messages after `after`, by the bytes of their IDs.
@@ -524,9 +554,13 @@ impl Store {
     /// Return up to 100 scoped remote IDs matching an FTS5 expression.
     pub fn search(&self, scope: Scope, query: &str) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare(
-            "SELECT remote_id FROM search JOIN message m ON m.local_id=search.rowid
+            "WITH found(id) AS (SELECT rowid FROM search WHERE search MATCH ?1
+                UNION SELECT m.local_id FROM search_text JOIN content c ON c.id=search_text.rowid
+                JOIN message m ON m.account=c.account AND m.scope=c.scope
+                AND m.remote_id=c.remote_id WHERE search_text MATCH ?1)
+            SELECT remote_id FROM found JOIN message m ON m.local_id=found.id
             JOIN scope s ON s.account=m.account AND s.id=m.scope
-            WHERE search MATCH ? AND m.account=? AND m.scope=?
+            WHERE m.account=?2 AND m.scope=?3
             AND m.born<=s.visible AND m.seen>=s.visible ORDER BY m.rowid LIMIT 100",
         )?;
         Ok(stmt
@@ -538,9 +572,10 @@ impl Store {
     }
 
     pub fn rebuild_search(&mut self) -> Result<()> {
-        self.db
-            .execute("INSERT INTO search(search) VALUES('rebuild')", [])?;
-        Ok(())
+        Ok(self.db.execute_batch(
+            "INSERT INTO search(search) VALUES('rebuild');
+            INSERT INTO search_text(search_text) VALUES('rebuild');",
+        )?)
     }
 
     /// Idempotency IDs are unique per account, among the changes that are not over.
@@ -722,7 +757,7 @@ mod tests {
     use super::*;
     use std::{
         collections::BTreeMap,
-        iter, thread,
+        iter, slice, thread,
         time::{Duration, Instant},
     };
 
@@ -763,7 +798,17 @@ mod tests {
     #[test]
     fn statements_use_the_intended_indexes() {
         let (_tmp, store) = open();
-        for sql in [DROP_FUTURE, EXPIRE, EXTEND, STORED] {
+        let gone = "DELETE FROM message WHERE NOT EXISTS(SELECT 1 FROM message m
+            WHERE m.account=? AND m.scope=? AND m.remote_id=?) AND local_id=?";
+        assert!(plan(&store, gone).contains("(account=? AND scope=? AND remote_id=?)"));
+        let next = plan(&store, crate::content::TEXTLESS);
+        assert!(
+            next.contains("INDEX textless") && !next.contains("ORDER BY"),
+            "{next}"
+        );
+        let old = plan(&store, crate::content::EXPIRED);
+        assert!(old.contains("INDEX expiring"), "{old}");
+        for sql in [DROP_FUTURE, EXPIRE, EXTEND, REMARK, STORED] {
             let plan = plan(&store, sql);
             let unique = plan.contains("sqlite_autoindex_message_1");
             let slow = plan.contains("INDEX dead") || plan.contains("TEMP B-TREE");
@@ -863,7 +908,7 @@ mod tests {
         let (_tmp, mut store) = open();
         store.db.execute_batch("PRAGMA synchronous=OFF").unwrap();
         let (mut published, mut abandoned, mut deltas, mut overlapping) = (0, 0, 0, 0);
-        let mut marked = 0;
+        let (mut marked, mut texts) = (0, 0);
         for seed in 1..=100u64 {
             let scope = Scope {
                 account: seed % 3,
@@ -877,6 +922,8 @@ mod tests {
                 (state >> 20) % n
             };
             let (mut shown, mut scan, mut synced) = (Model::new(), Model::new(), false);
+            // Messages that must still have the text fetched for them.
+            let mut fetched = BTreeSet::new();
             for step in 0..60 {
                 let mut page: Vec<_> = (0..1 + random(3))
                     .map(|_| {
@@ -926,7 +973,16 @@ mod tests {
                 match (kind, synced) {
                     (0..=5, true) => {
                         store.apply(&base, Page::Delta(token), &changes).unwrap();
-                        edit(&mut shown, &page);
+                        for (id, new) in &page {
+                            // Another text under the same ID may lose it, and so may a deletion.
+                            let same = |body| shown.get(id).is_some_and(|(old, _)| old == body);
+                            if !matches!(new, Some((None, _)))
+                                && !matches!(new, Some((Some(body), _)) if same(body))
+                            {
+                                fetched.remove(id);
+                            }
+                            edit(&mut shown, slice::from_ref(&(id.clone(), new.clone())));
+                        }
                         deltas += 1;
                     }
                     (0..=5, false) => {
@@ -937,6 +993,7 @@ mod tests {
                         store.apply(&base, Page::Complete(token), &changes).unwrap();
                         edit(&mut scan, &page);
                         shown = std::mem::take(&mut scan);
+                        fetched.retain(|id| shown.contains_key(id));
                         synced = true;
                         published += 1;
                     }
@@ -951,6 +1008,21 @@ mod tests {
                         overlapping += u32::from(!synced);
                     }
                 }
+                if let Some(id) = store.textless(scope, 1).unwrap().pop() {
+                    let text = crate::Text {
+                        body: format!("fetched {id}"),
+                        ..Default::default()
+                    };
+                    let kept = store.keep_text(scope, &id, Some(&text), Duration::ZERO, false);
+                    assert_eq!(kept, Ok(true));
+                    fetched.insert(id);
+                }
+                let mut found = store.search(scope, "fetched").unwrap();
+                found.sort();
+                let lost = fetched.iter().find(|id| !found.contains(id));
+                assert_eq!(lost, None, "seed {seed} step {step}");
+                assert!(found.iter().all(|id| shown.contains_key(id)));
+                texts += found.len();
                 let model: Vec<_> = shown.clone().into_iter().collect();
                 assert_eq!(visible(&store, scope), model, "seed {seed} step {step}");
                 let mut lists: Vec<_> = model
@@ -977,7 +1049,8 @@ mod tests {
                 }
                 let marks = model.iter().map(|(id, (_, marks))| (id, marks));
                 assert!(marks.eq(walk.iter().map(|(id, marks)| (id, marks))));
-                let mut found = store.search(scope, "w1").unwrap();
+                // What was fetched has the sender and subject of the first text of an ID.
+                let mut found = store.search(scope, "body:w1").unwrap();
                 found.sort();
                 let expected: Vec<_> = shown
                     .iter()
@@ -1013,13 +1086,16 @@ mod tests {
         }
         store
             .db
-            .execute_batch("INSERT INTO search(search) VALUES('integrity-check')")
+            .execute_batch(
+                "INSERT INTO search(search) VALUES('integrity-check');
+                INSERT INTO search_text(search_text,rank) VALUES('integrity-check',1);",
+            )
             .unwrap();
         println!(
             "published {published}, abandoned {abandoned}, deltas {deltas}, cleaned while scanning {overlapping}"
         );
         assert!(published > 100 && abandoned > 50 && deltas > 300 && overlapping > 100);
-        assert!(marked > 300, "{marked}");
+        assert!(marked > 300 && texts > 1000, "{marked} {texts}");
         // Each message has its text and no text outlives its message.
         let count = |table: &str| -> i64 {
             let sql = format!("SELECT count(*) FROM {table}");
@@ -1027,6 +1103,9 @@ mod tests {
         };
         assert_eq!(count("message"), count("message_text"));
         assert_eq!(count("placed"), count("place"));
+        assert_eq!(count("content"), count("message WHERE fetched=1"));
+        let known = "JOIN content USING(account,scope,remote_id) WHERE fetched=1";
+        assert_eq!(count("content"), count(&format!("message {known}")));
         assert!(count("placed") > 50);
     }
 

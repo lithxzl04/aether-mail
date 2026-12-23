@@ -26,4 +26,4 @@ Settled with the user while building step 5: `aetherd serve` contacts no IMAP or
 - The migration took 7 s for a 153 MB profile (T31). `aetherd unlock` stops waiting after 15 s, so a profile of several hundred MB would report an error although the daemon finishes the work.
 - An older Aether refuses a v7 profile.
 
-Rollback: revert the code and [restore the v6 copy](../design/encrypted-storage.md#migration-from-v6).
+Rollback: revert the code and [restore the v6 copy](../design/encrypted-storage.md#migration).

@@ -46,18 +46,18 @@ Store::recover opens the existing data with the code before writing a new wrappe
 
 Opening a v7 profile turns it into v8 in one transaction ([SQL](../../crates/storage/src/migrate-v8.sql), [ADR-0018](../decisions/ADR-0018-reading-mail.md)). It deletes the synced mail, which is then fetched again. Changes that wait to be sent become blocked, as after any new scan. No copy is kept, because accounts and outgoing mail are not touched. An older `aetherd` refuses the profile afterwards.
 
-## Migration from v6
+## Migration
 
-Opening a v6 profile, with the passphrase or the recovery code, first turns it into v7 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)):
+Opening a v6, v7 or v8 profile, with the passphrase or the recovery code, first turns it into v9 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v9.sql), [ADR-0022](../decisions/ADR-0022-message-text.md)). N is the old version:
 
 1. Move the write-ahead log into `profile.db` and close it.
-2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, and run SQLite's integrity check on every page. Then name it `profile.v6.db`.
-3. Change `profile.db` in one transaction.
+2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, give up the moves and deletions that wait in it, and run SQLite's integrity check on every page. Then name it `profile.vN.db`.
+3. Change `profile.db` in one transaction. From v6 it takes two, with v7 in between ([SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)).
 
-A failure or crash at any point leaves a usable v6 profile, and the next unlock tries again. It needs free space for a second copy.
+A failure or crash at any point leaves a usable older profile, and the next unlock tries again. It needs free space for a second copy.
 
 The copy is [deleted](migration-copy.md) at the first unlock after 7 days, or as soon as an account is removed or its password is changed.
 
-**Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.v6.db` over `profile.db`. The log mostly remains after a lock, because the interrupts that make a lock fast also stop SQLite from tidying it up. It belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
+**Going back.** Lock Aether, delete `profile.db-wal` and `profile.db-shm`, and copy `profile.vN.db` over `profile.db`. The log mostly remains after a lock, because the interrupts that make a lock fast also stop SQLite from tidying it up. It belongs to the newer file: SQLite could apply it to the old one and damage it. The passphrase and recovery code stay the same.
 
-Everything since the migration is lost that way, including the record of sent mail. Mail that was waiting shows as `unknown`, because it may have been sent since. Aether does not send it until the user decides. There is no restore command.
+Everything since the migration is lost that way, including the record of sent mail. Mail that was waiting shows as `unknown`, because it may have been sent since. Aether does not send it until the user decides. A move or deletion that was waiting shows as given up, because the user may have taken it back since. Flags that were waiting are still changed. There is no restore command.

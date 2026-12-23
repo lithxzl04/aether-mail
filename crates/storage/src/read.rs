@@ -183,10 +183,13 @@ impl Reader {
         )?)
     }
 
-    /// The text of a message, or `None` if it is gone.
+    /// The text of a message, or `None` if it is gone. Until that is fetched, it is what came with
+    /// the list.
     pub fn text(&self, message: i64) -> Result<Option<String>> {
         let mut stmt = self.db.prepare(
-            "SELECT body FROM message_text t JOIN message m ON local_id=t.message
+            "SELECT coalesce(c.body,t.body) FROM message_text t JOIN message m ON local_id=t.message
+            LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
+            AND c.remote_id=m.remote_id
             JOIN scope s ON s.account=m.account AND s.id=m.scope
             WHERE local_id=? AND born<=visible AND seen>=visible",
         )?;
@@ -197,8 +200,9 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, Marks, Page, Place, Store};
+    use crate::{Change, Marks, Page, Place, Store, Text};
     use aether_core::Scope;
+    use std::time::Duration;
 
     const PASS: &str = "synthetic reader test";
 
@@ -322,6 +326,23 @@ mod tests {
         assert!(rows[0].flags.contains("$seen"));
         assert_eq!(reader.text(ids[6]).unwrap().as_deref(), Some("t1"));
         assert_eq!(reader.text(999).unwrap(), None);
+        let row = reader.rows(&[ids[6]]).unwrap().remove(0);
+        let scope = Scope {
+            account: row.account,
+            id: row.folder,
+        };
+        let text = Text {
+            body: "whole".into(),
+            ..Text::default()
+        };
+        for text in [None, Some(&text)] {
+            // One that cannot be read shows what came with the list.
+            let shown = text.map_or("t1", |text| &text.body);
+            store
+                .keep_text(scope, &row.remote, text, Duration::ZERO, false)
+                .unwrap();
+            assert_eq!(reader.text(ids[6]).unwrap().as_deref(), Some(shown));
+        }
     }
 
     #[test]

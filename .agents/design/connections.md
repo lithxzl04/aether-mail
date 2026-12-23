@@ -126,7 +126,7 @@ CREATE TABLE server (
 - `pause` gets the end of the pause.
 - Removing an account also deletes its synced mail and that mail's words in the search index.
 
-**Migration** ([how it works and how to go back](encrypted-storage.md#migration-from-v6)). Existing SMTP settings move to `server` in one transaction. ADR-0003 asks for a verified backup, a migration and a restore trial, so the closed profile is copied first and the copy is opened before anything changes. The other choice, refusing v6 as every version did so far, saves that work once. But backlog I needs a tested migration anyway, and it is safest to try with synthetic data.
+**Migration** ([how it works and how to go back](encrypted-storage.md#migration)). Existing SMTP settings move to `server` in one transaction. ADR-0003 asks for a verified backup, a migration and a restore trial, so the closed profile is copied first and the copy is opened before anything changes. The other choice, refusing v6 as every version did so far, saves that work once. But backlog I needs a tested migration anyway, and it is safest to try with synthetic data.
 
 ## Libraries
 

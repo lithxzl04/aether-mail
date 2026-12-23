@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod content;
 mod flag;
 mod moving;
 mod outbox;
@@ -15,6 +16,7 @@ use std::fs::File;
 use std::path::PathBuf;
 
 pub use account::{Account, Server, Servers};
+pub use content::{Attachment, Text};
 pub use flag::Mutation;
 pub use moving::{Asked, Goal, Move, Wish};
 pub use outbox::{
