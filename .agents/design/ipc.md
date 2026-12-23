@@ -53,7 +53,7 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"text","message":5}`|`text`, or null if it is gone|
 |`{"ask":"change","since":7}`|`revision`, as soon as it is not 7, at most twice a second|
 |`{"ask":"flag","account":1,"folder":2,"remote":"…","flag":"$seen","on":true}`|`stored`, once the change cannot get lost any more. False if the message is gone. Only `$seen` and `$flagged`|
-|`{"ask":"move","account":1,"folder":2,"remote":"…","to":"trash"}`|`stored`, once the move cannot get lost any more. It is sent 10 seconds later. False if the message is gone. Also false, with the number of `folders`, if the account has no trash or more than one folder for it. `to` is `archive`, `trash` or, only for a message in the trash, `inbox`|
+|`{"ask":"move","account":1,"folder":2,"remote":"…","to":"trash"}`|`stored`, once the move cannot get lost any more. It is sent 10 seconds later. False if the message is gone. Also false, with the number of `folders`, if the account has no trash or more than one folder for it. `to` is `archive`, `trash` or, only for a message in one of those two, `inbox`|
 |`{"ask":"destroy","account":1,"folder":2,"remote":"…"}`|`stored`, as with `move`. Deletes for good. False if the message is gone or not only in the trash|
 |`{"ask":"undo","account":1,"folder":2,"remote":"…"}`|`undone`. False if the move or deletion was sent already|
 |`{"ask":"dismiss","last":9}`|`{}`. Forgets the refused changes up to that `last`|

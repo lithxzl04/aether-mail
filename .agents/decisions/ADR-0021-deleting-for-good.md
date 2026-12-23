@@ -10,6 +10,10 @@
 4. **The window can show other mailboxes than the inbox.** That is built first, because the other points need it.
 5. As with a move, the server is told 10 seconds later, and until then it can be taken back. There is no question to confirm.
 
+## Addition • 2026-12-23
+
+After trying it, the user approved the same way back for the archive: a message in the archive can be moved to the inbox too, under the rules of point 3. The rest is unchanged. Deleting for good works only from the trash.
+
 ## Consequences
 
 - A harmful program of the user can empty the mail for good. With ADR-0020 alone, 7 to 30 days were left to notice it in the trash. Now it is seconds.

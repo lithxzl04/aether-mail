@@ -267,7 +267,7 @@ fn mail_is_read_until_the_next_lock() {
     assert!(mail.take_back(&rows[7]).unwrap());
     assert!(listed(&mut mail, &rows[7]));
     assert_eq!(mail.relocate(&rows[8], ARCHIVE).unwrap(), Moved::Stored);
-    // Only the trash has a way back to the inbox.
+    // It is in the inbox already.
     assert_eq!(mail.relocate(&rows[7], INBOX).unwrap(), Moved::Gone);
 
     // A lock ends both, also the one that waits.

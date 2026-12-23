@@ -403,9 +403,9 @@ impl Window {
 
     /// Whether a command works with what is on the screen.
     fn takes(&self, command: &Command) -> bool {
-        let trash = self.view.borrow().trash;
+        let view = self.view.borrow();
         self.place()
-            .is_some_and(|place| command.works(place, trash))
+            .is_some_and(|place| command.works(place, view.role.as_deref()))
     }
 
     fn turn_to(&self, page: &str) {

@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, time::Duration};
 pub enum Goal {
     Archive,
     Trash,
-    /// Only from the trash.
+    /// Only from the trash or the archive.
     Inbox,
     /// Deleted for good. Only what is in the trash and in no other mailbox.
     Nowhere,
@@ -40,7 +40,7 @@ impl Goal {
         match self {
             Self::Archive => matches!(role, Some("inbox" | "trash")),
             Self::Trash => role != Some("trash"),
-            Self::Inbox => role == Some("trash"),
+            Self::Inbox => matches!(role, Some("archive" | "trash")),
             Self::Nowhere => true,
         }
     }
@@ -243,7 +243,9 @@ impl Store {
                 .any(|place| wish.to.leaves(place.role.as_deref()));
         let allowed = match wish.to {
             Goal::Archive | Goal::Trash => true,
-            Goal::Inbox => around.iter().any(is("trash")),
+            Goal::Inbox => around
+                .iter()
+                .any(|place| wish.to.leaves(place.role.as_deref())),
             // Every message has a mailbox. If one had none, `all` alone would let it be deleted.
             Goal::Nowhere => !around.is_empty() && around.iter().all(is("trash")),
         };
@@ -367,12 +369,12 @@ mod tests {
         let bin = places(&mut store, "Trash", &[("", "trash")]);
         scan(&mut store, bin, &mail(&[("c", &[])]));
         assert_eq!(store.set_move(bin, &to(Trash, "c"), LATER), Ok(Asked::Gone));
-        // Only the trash has a way back to the inbox.
+        // Only the trash and the archive have a way back to the inbox.
         let back = |id| to(Goal::Inbox, id);
         assert_eq!(store.set_move(scope, &back("b"), LATER), Ok(Asked::Gone));
         assert_eq!(store.set_move(bin, &back("c"), LATER), Ok(Asked::Stored));
         assert_eq!(store.take_back(bin, "c"), Ok(true));
-        // And only there can a message be deleted for good.
+        // And only in the trash can a message be deleted for good.
         let away = |id| to(Goal::Nowhere, id);
         assert_eq!(store.set_move(scope, &away("b"), LATER), Ok(Asked::Gone));
         assert_eq!(store.set_move(bin, &away("c"), LATER), Ok(Asked::Stored));
@@ -420,6 +422,8 @@ mod tests {
             (&["i", "l"], "", Goal::Archive, "l", &["l"]),
             (&["t"], "archive", Goal::Inbox, "", &["i"]),
             (&["l", "t"], "archive", Goal::Inbox, "l", &["i", "l"]),
+            (&["a", "l"], "archive", Goal::Inbox, "l", &["i", "l"]),
+            (&["a", "i"], "archive", Goal::Inbox, "i", &["i"]),
             (&["t"], "archive", Goal::Archive, "", &["a"]),
             (&["l", "t"], "archive", Goal::Trash, "t", &["t"]),
             (&["t"], "archive", Goal::Nowhere, "", &[]),
@@ -467,7 +471,7 @@ mod tests {
             (&["a", "l"], Goal::Archive),
             (&["t"], Goal::Trash),
             (&["i", "l"], Goal::Inbox),
-            (&["a"], Goal::Inbox),
+            (&["l"], Goal::Inbox),
         ] {
             let marks = Marks {
                 mailboxes: at.iter().map(|&name| name.to_owned()).collect(),

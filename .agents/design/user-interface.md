@@ -68,7 +68,7 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has four 
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
 - **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. The bottom line says for 10 seconds what happened, and a screen reader is told too.
 - **`m` or `h` shows the mailboxes** of all accounts, those with a use first. The list then has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
-- **In the trash** `i` moves a message back to the inbox and `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
+- **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
 - **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.

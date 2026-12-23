@@ -55,7 +55,7 @@ The message disappears from the list at once, but the move is sent only 10 secon
 
 - After a lock or a crash the move is still stored and is sent at the next chance.
 - Later flag changes in the same folder wait behind it. They still show at once.
-- After it was sent, a message in the trash can be moved back to the inbox from there ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). An archived one needs another mail program.
+- After it was sent, a message can be moved back to the inbox from the trash or the archive ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)).
 
 ### 6. In the window
 

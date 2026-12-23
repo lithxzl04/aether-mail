@@ -9,7 +9,8 @@ pub struct View {
     pub name: String,
     /// The address of the account.
     pub account: String,
-    pub trash: bool,
+    /// What it is for, such as `trash`. `None` for all inboxes.
+    pub role: Option<String>,
 }
 
 impl View {
@@ -18,7 +19,7 @@ impl View {
             id: None,
             name: "All inboxes".into(),
             account: String::new(),
-            trash: false,
+            role: None,
         }
     }
 
@@ -52,7 +53,7 @@ pub fn views(all: Mailboxes) -> Vec<View> {
         let role = mailbox.role.as_deref();
         View {
             id: Some(mailbox.id),
-            trash: role == Some(TRASH),
+            role: mailbox.role.clone(),
             // IMAP writes INBOX.
             name: match role {
                 Some(INBOX) => "Inbox".into(),
@@ -108,7 +109,10 @@ mod tests {
                 "Gesendet, account 9",
             ]
         );
-        let trash: Vec<_> = listed.iter().filter(|view| view.trash).collect();
+        let trash: Vec<_> = listed
+            .iter()
+            .filter(|view| view.role.as_deref() == Some(TRASH))
+            .collect();
         assert_eq!((trash.len(), trash[0].id), (1, Some(3)));
     }
 }

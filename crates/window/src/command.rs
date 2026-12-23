@@ -17,18 +17,18 @@ pub struct Command {
     /// Empty if the key is shown somewhere else.
     pub label: &'static str,
     pub run: fn(&Rc<Window>),
-    /// Whether it needs the trash to be shown, or anything else. `None` if it works everywhere.
-    pub trash: Option<bool>,
+    /// Whether it works in a mailbox with this role.
+    pub when: fn(Option<&str>) -> bool,
 }
 
 impl Command {
-    const fn trash(mut self, shown: bool) -> Self {
-        self.trash = Some(shown);
+    const fn when(mut self, when: fn(Option<&str>) -> bool) -> Self {
+        self.when = when;
         self
     }
 
-    pub fn works(&self, place: Place, trash: bool) -> bool {
-        self.place == place && self.trash.is_none_or(|shown| shown == trash)
+    pub fn works(&self, place: Place, role: Option<&str>) -> bool {
+        self.place == place && (self.when)(role)
     }
 }
 
@@ -43,8 +43,21 @@ const fn on(
         keys,
         label,
         run,
-        trash: None,
+        when: |_| true,
     }
+}
+
+fn in_trash(role: Option<&str>) -> bool {
+    role == Some(TRASH)
+}
+
+fn elsewhere(role: Option<&str>) -> bool {
+    !in_trash(role)
+}
+
+/// Where `i` brings a message back from.
+fn put_away(role: Option<&str>) -> bool {
+    in_trash(role) || role == Some(ARCHIVE)
 }
 
 /// The arrow keys, Home, End, Page Up, Page Down and Enter work too. GTK brings them.
@@ -63,12 +76,12 @@ pub const COMMANDS: &[Command] = &[
     on(Place::List, "k", "previous", |w| w.go(-1)),
     on(Place::List, "l|o", "open", |w| w.open_selected()),
     on(Place::List, "m|h", "mailboxes", Window::show_mailboxes),
-    on(Place::List, "i", "to the inbox", |w| w.relocate(INBOX)).trash(true),
-    on(Place::List, "d", "delete for good", |w| w.relocate(NOWHERE)).trash(true),
+    on(Place::List, "i", "to the inbox", |w| w.relocate(INBOX)).when(put_away),
+    on(Place::List, "d", "delete for good", |w| w.relocate(NOWHERE)).when(in_trash),
     on(Place::List, "s", "star", |w| w.mark(STARRED, None)),
     on(Place::List, "u", "read or unread", |w| w.mark(SEEN, None)),
     on(Place::List, "e", "archive", |w| w.relocate(ARCHIVE)),
-    on(Place::List, "d", "delete", |w| w.relocate(TRASH)).trash(false),
+    on(Place::List, "d", "delete", |w| w.relocate(TRASH)).when(elsewhere),
     on(Place::List, "z", "undo", Window::take_back),
     on(Place::List, "x", "", Window::dismiss),
     on(Place::List, "<Control>d", "down", |w| w.go(10)),
@@ -77,17 +90,17 @@ pub const COMMANDS: &[Command] = &[
     on(Place::List, "<Shift>g", "last", |w| w.go(i64::MAX)),
     on(Place::List, "<Control>l", "lock", Window::lock),
     on(Place::Message, "h|q|Escape", "back", |w| w.back()),
-    on(Place::Message, "i", "to the inbox", |w| w.relocate(INBOX)).trash(true),
+    on(Place::Message, "i", "to the inbox", |w| w.relocate(INBOX)).when(put_away),
     on(Place::Message, "d", "delete for good", |w| {
         w.relocate(NOWHERE)
     })
-    .trash(true),
+    .when(in_trash),
     on(Place::Message, "s", "star", |w| w.mark(STARRED, None)),
     on(Place::Message, "u", "read or unread", |w| {
         w.mark(SEEN, None)
     }),
     on(Place::Message, "e", "archive", |w| w.relocate(ARCHIVE)),
-    on(Place::Message, "d", "delete", |w| w.relocate(TRASH)).trash(false),
+    on(Place::Message, "d", "delete", |w| w.relocate(TRASH)).when(elsewhere),
     on(Place::Message, "z", "undo", Window::take_back),
     on(Place::Message, "x", "", Window::dismiss),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),
@@ -113,11 +126,9 @@ mod tests {
         let mut seen = HashSet::new();
         for command in COMMANDS {
             for key in command.keys.split('|') {
-                for trash in [false, true]
-                    .into_iter()
-                    .filter(|t| command.trash != Some(!t))
-                {
-                    let new = seen.insert((command.place as u8, trash, key));
+                let roles = [None, Some(INBOX), Some(ARCHIVE), Some(TRASH)];
+                for role in roles.into_iter().filter(|role| (command.when)(*role)) {
+                    let new = seen.insert((command.place as u8, role, key));
                     assert!(new, "{key} is taken: {}", command.label);
                 }
             }

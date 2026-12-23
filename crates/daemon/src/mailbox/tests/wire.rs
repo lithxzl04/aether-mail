@@ -987,6 +987,13 @@ fn a_moved_message_leaves_the_inbox_and_a_missing_archive_is_made() {
             Some(json!({"mailboxIds/bin":null,"mailboxIds/inbox":true})),
         ),
         (
+            Goal::Inbox,
+            archive.clone(),
+            vec![moved()],
+            Written::Done,
+            Some(json!({"mailboxIds/arch":null,"mailboxIds/bin":null,"mailboxIds/inbox":true})),
+        ),
+        (
             Goal::Archive,
             archive.clone(),
             vec![moved()],
@@ -1164,6 +1171,7 @@ fn a_lost_move_is_looked_up_by_its_mailboxes() {
         (Goal::Archive, json!({"arch":true,"bin":true}), false),
         (Goal::Inbox, json!({"inbox":true,"l":true}), true),
         (Goal::Inbox, json!({"bin":true,"l":true}), false),
+        (Goal::Inbox, json!({"inbox":true,"arch":true}), false),
         (Goal::Nowhere, json!({"bin":true}), false),
         (Goal::Nowhere, json!({"l":true}), false),
         (Goal::Trash, json!({"bin":true}), true),

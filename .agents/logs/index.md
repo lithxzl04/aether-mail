@@ -395,3 +395,10 @@ T47 and T48 • 2026-12-23 • [Choosing a mailbox, back from the trash, and del
 - **Not noticed:** leaving out the check that a message is in any mailbox at all. It has no effect, because the storage gives every message a mailbox. It stays, because the rule behind it would be true for none.
 
 Not covered by a test: the window's keys and sentences, and a message that is marked but whose removal is never confirmed at a real server.
+
+T49 • 2026-12-23 • The way back also from the archive, [addition to ADR-0021](../decisions/ADR-0021-deleting-for-good.md#addition--2026-12-23) at base 1059191.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 172 tests. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 172 tests passed. The tests for the way back cover the archive too. `Cargo.lock` is unchanged, so the audit of T48 still holds.
+- It worked at a local Dovecot and a local Stalwart ([D43](../research/protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart)), and in the real window: `i` in the archive, undo, and nothing in the inbox.
+- 4 deliberate faults each failed a test: no way back from the archive, one from every label, one that leaves the message in the archive with JMAP, and two commands on one key.

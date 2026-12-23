@@ -1597,24 +1597,27 @@ fn a_message_goes_to_the_folder_that_the_server_marks_or_that_has_the_name() {
 }
 
 #[test]
-fn a_message_in_the_trash_goes_back_to_the_inbox() {
-    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Trash) \"/\" Bin\r\n";
-    let mut script = with_folders(list);
-    script.extend([
-        ("SELECT Bin", selected(5, 10, None, "")),
-        // Or another program could remove it there.
-        (UNMARK, "TAG OK done\r\n".into()),
-        ("UID MOVE 7 INBOX", MOVED.into()),
-        (END, String::new()),
-    ]);
-    let (mut imap, server) = peer(vec![script]);
-    run(async {
-        imap.folders().await.unwrap();
-        let written = imap.relocate("Bin", &moving("5/7", Goal::Inbox)).await;
-        assert_eq!(written, Written::Done);
-    });
-    drop(imap);
-    server.join().unwrap();
+fn a_message_goes_back_to_the_inbox() {
+    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Trash) \"/\" Bin\r\n\
+        * LIST (\\Archive) \"/\" Kept\r\n";
+    for (folder, select) in [("Bin", "SELECT Bin"), ("Kept", "SELECT Kept")] {
+        let mut script = with_folders(list);
+        script.extend([
+            (select, selected(5, 10, None, "")),
+            // Or another program could remove it there.
+            (UNMARK, "TAG OK done\r\n".into()),
+            ("UID MOVE 7 INBOX", MOVED.into()),
+            (END, String::new()),
+        ]);
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            let written = imap.relocate(folder, &moving("5/7", Goal::Inbox)).await;
+            assert_eq!(written, Written::Done);
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
 }
 
 const MARK: &str = "UID STORE 7 +FLAGS.SILENT (\\Deleted)";

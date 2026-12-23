@@ -699,6 +699,8 @@ Not covered: a server that answers only after a long time, a server without `MOV
 |A folder that Dovecot calls `Entw&APw-rfe`|listed as `Entwürfe`|
 |Stalwart, from the archive to the trash and from the trash to the inbox|the message is only in the new mailbox|
 |From the inbox to the inbox|refused at once|
+|From the archive back to the inbox, added with T49|there 10.0 to 11.2 s after asking, one copy, none refused. One of the two moves at Dovecot lost its connection after it was sent. A label at Stalwart stays|
+|A message in the archive that another program marked as deleted|arrives in the inbox without the mark|
 
 Not covered: Gmail's labels and any hosted provider.
 

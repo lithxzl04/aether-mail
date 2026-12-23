@@ -72,6 +72,7 @@ It is a move to nowhere, so waiting, taking back, looking and giving up are the 
 - **Aether looks again right before it deletes.** With JMAP a message keeps its ID wherever it goes, so somebody may have taken it out of the trash meanwhile. The server is told to delete it only if nothing changed since that look (`ifInState`). If the account changes three times in between, it is tried again later.
 - **With IMAP a rescued message is safe anyway,** because it has another ID in the other folder.
 - **If the server marks the message but refuses to remove it,** Aether takes the mark off again. If it only lost the answer to the marking, it does both again, because marking removes nothing.
+- **The archive has the way back too.** The user decided that after the rest was built.
 - **A message that goes back to the inbox loses the mark first.** Otherwise the next mail program that tidies the inbox could remove it.
 - **After a move Aether looks at all folders at once** and not only after 30 seconds, so the message soon shows where it is now.
 - **Names of IMAP folders are decoded** (`Entw&APw-rfe` is `Entwürfe`), and a JMAP mailbox inside another shows the path.
@@ -79,5 +80,4 @@ It is a move to nowhere, so waiting, taking back, looking and giving up are the 
 Known limits:
 
 - If the connection breaks between marking and removing, and the three looks still find the message, it stays in the trash with the mark. Another mail program may remove it then.
-- The archive has no way back to the inbox. Only the trash was decided.
 - In the profile the freed space is overwritten (`secure_delete`, checked by a test). The write-ahead log and the drive itself, such as an SSD, can keep old blocks for a while. Those are encrypted.
