@@ -122,9 +122,9 @@ Attachments and message bodies on demand need their own design before `content` 
 
 The first empty Email/get captures the Email state. Email/query sorts by receivedAt and continues from `anchor:state`. Only a complete scan publishes the state. A short page respects a server-clamped limit. Email/changes requests at most the smaller of the driver limit and maxObjectsInGet. Each call has a single method. A change in session state discards the uncommitted read page and allows one replay from its original position under fresh limits. A changed session never triggers a write replay.
 
-New messages index the subject and preview. Updates fetch only marks. A write patches one lowercase keyword, clearing with null. A lost or ambiguous reply leaves the claim uncertain for a separate observation. The driver owns cancellation, durability, backoff and the saved server pause.
+New messages index the subject and preview. Sender, subject, preview and time are only for showing. If one of them is missing or wrong, it stays empty, because Stalwart sends no preview for a message without a text and that kept a whole account from syncing until [T54](../logs/index.md). IDs, mailboxes and flags stay strict. Updates fetch only marks. A write patches one lowercase keyword, clearing with null. A lost or ambiguous reply leaves the claim uncertain for a separate observation. The driver owns cancellation, durability, backoff and the saved server pause.
 
-Each JSON response is capped at 1 MiB before decoding. A page that repeats the anchor or claims changes without advancing its state fails. After 256 pages in one round the adapter reports an interruption, so even an alternating cursor cannot keep the driver busy forever. A large legitimate sync also pays this backoff and continues from the committed position. Test-only limits need measurement before live use.
+Each JSON response is capped at 4 MiB before decoding. A page that repeats the anchor or claims changes without advancing its state fails. After 256 pages in one round the adapter reports an interruption, so even an alternating cursor cannot keep the driver busy forever. A large legitimate sync also pays this backoff and continues from the committed position. Test-only limits need measurement before live use.
 
 ## IMAP over loopback
 
@@ -172,5 +172,5 @@ Before live accounts: the rest of the [connection design](connections.md#order-o
 Known limits of the sync task:
 
 - Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
-- The only change is setting or clearing one flag.
+- A server that accepts a connection and then says nothing holds the account for up to 5 minutes, because only whole calls have a limit.
 - Serializing JMAP sends and sync honors login-wide pauses but a long scan can delay the next send.

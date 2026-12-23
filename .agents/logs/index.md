@@ -463,3 +463,21 @@ T53 • 2026-12-23 • [An opened message](../design/message-text.md#an-opened-m
 **A mistake of the trial:** the program in between closed every connection that was silent for 5 seconds. That looked as if a request for many messages failed. Answers of 2 MiB arrive in one piece.
 
 Not covered: the window with JMAP, a slow connection, and any hosted provider.
+
+T54 • 2026-12-23 • [Damaged mail and broken connections](../design/message-text.md), step 5 of ADR-0022 at base 8b58df1.
+
+- `nix flake check` passed with 188 tests. The source it built is the same as the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 188 tests passed. No new package.
+- 4 of 4 planted faults were noticed.
+- **300 randomly damaged messages** (flipped, missing and repeated bytes, NUL, broken boundaries, lines of 70,000 letters) and one good one in local Dovecot 2.4.5, and the about 200 of them below 100 kB in local Stalwart 0.15.5. A program in between passed the bytes on without decrypting them, and hung up 20 times at random places.
+- **Result of three random seeds:** every message was listed on both servers (301 of 301, and 194, 202 and 203). Over JMAP all had their text. Over IMAP 1 or 2 were given up after four failures, and all of those came when they were opened. With a good connection none was missing. In one of the runs a message was marked as not readable. Nothing was marked as read, no control character was left in what `mail.sock` answers, and the daemon used at most 42 MB.
+- **Eight short runs** that broke JMAP more often: it was in sync at the end of each, and one of its texts was given up.
+
+**Two faults found and corrected:**
+
+- **A JMAP message without a preview stopped its account.** Stalwart leaves the preview out if a message has no text, and the adapter took that for a protocol error. An older build listed 0 of 50 messages, the corrected one all 50. One mail with nothing but an attachment is enough.
+- **Senders and subjects over JMAP kept control characters,** such as a line break in an encoded name. They become spaces now, as over IMAP.
+
+**Mistakes of the trial:** the first version of the program in between decrypted the traffic. Aether refused it at first, because the server named an address other than the configured one. Later one JMAP connection got no answer and held the account until the trial ended. That did not happen in 11 runs without decryption, so the trial is the likely cause, but this is not proven.
+
+Not covered: a server that stays silent ([limit](../design/provider-interface.md#still-open)), mail that is damaged in ways only real senders manage, and any hosted provider.

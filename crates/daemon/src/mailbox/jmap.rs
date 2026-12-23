@@ -3,7 +3,7 @@
 use super::{
     ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks,
     Move, Mutation, PAGE_BYTES, Parts, Place, Position, Refusal, Written, label, recognize, sender,
-    target,
+    target, text,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
@@ -531,16 +531,16 @@ impl Session {
             }
             let marks = marks(email)?;
             let item = if text {
-                let subject = match email.get("subject").ok_or(Protocol)? {
-                    Value::Null => "",
-                    value => string(value)?,
-                };
+                // Only for showing. A message without a text has no preview on some servers, and
+                // must not keep the others from arriving.
+                let field = |name: &str| email[name].as_str().unwrap_or("");
+                let subject = field("subject");
                 let envelope = Envelope {
-                    sender: from(&email["from"]),
-                    subject: label(subject),
+                    sender: text::line(&from(&email["from"])),
+                    subject: text::line(&label(subject)),
                     received: email["receivedAt"].as_str().and_then(unix).unwrap_or(0),
                 };
-                let text = format!("{subject}\n{}", string(&email["preview"])?);
+                let text = format!("{subject}\n{}", field("preview"));
                 Item::Put(text, envelope, marks)
             } else {
                 Item::Mark(marks)

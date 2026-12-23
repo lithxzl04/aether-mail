@@ -121,7 +121,7 @@ fn shorten(mut text: String) -> String {
 }
 
 /// An encoded name can hold line breaks and other signs that have no place in a list.
-fn line(text: &str) -> String {
+pub fn line(text: &str) -> String {
     text.replace(char::is_control, " ").trim().to_owned()
 }
 

@@ -1,6 +1,6 @@
 # The text of a message • approved • 2026-12-23
 
-Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Steps 1 to 4 of the [order of work](#order-of-work) are built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
+Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. All of the [order of work](#order-of-work) is done. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
 
 ## Problem
 
@@ -57,6 +57,7 @@ Built in step 4 ([mail.sock](ipc.md#mailsock), [window.rs](../../crates/window/s
 - **What is longer than 1000 KiB** can only be read up to there.
 - **"Next" means after the request that is under way,** which can be up to 2 MiB, and after the lists. A message that is opened during a long first scan waits for the end of it.
 - **The HTML of an older message** is not fetched again yet when it is opened. That comes with showing HTML.
+- **On a bad connection** some messages are given up although nothing is wrong with them. With 20 broken connections in a row, that happened to 1 or 2 of 301. Their text comes when they are opened, or after the next unlock. Until then the search does not find it.
 - **Nothing says how much is left to fetch,** and no setting turns it off, for example on a phone's connection.
 
 ### 3. How much is kept
@@ -126,4 +127,4 @@ Showing HTML, saving attachments, and conversations. HTML is next and needs WebK
 2. Schema v9 with the migration, and the queue for texts. Done ([T51](../logs/index.md)).
 3. Fetching and parsing with both adapters, and search over the text. Done ([T52](../logs/index.md)).
 4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments. Done ([T53](../logs/index.md)).
-5. A check against Dovecot and Stalwart, with damaged mail and broken connections.
+5. A check against Dovecot and Stalwart, with damaged mail and broken connections. Done ([T54](../logs/index.md)).

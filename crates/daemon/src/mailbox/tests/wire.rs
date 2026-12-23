@@ -347,12 +347,31 @@ fn a_message_brings_its_sender_subject_and_time() {
         let sender = "Jürgen <j@example.test>, b@example.test, c@example.test";
         assert_eq!(found, (sender.into(), "Größe".into(), 1_797_930_000));
 
+        // The server decodes names, and with them what has no place in a line.
+        let from = json!([{"name":"a\r\nb","email":"j@example.test"}]);
+        let found = envelope(from, json!("one\u{0}two\n"), json!(null)).await;
+        assert_eq!(found, ("a  b <j@example.test>".into(), "one two".into(), 0));
         // The message counts even without them.
         let blank = (String::new(), String::new(), 0);
         for from in [json!(null), json!("x"), json!([]), json!([{"name":"x"}, 7])] {
             let found = envelope(from, json!(null), json!("yesterday")).await;
             assert_eq!(found, blank);
         }
+        // Not even the fields have to be there.
+        let bare = json!({"id":"A","keywords":{},"mailboxIds":{"inbox":true}});
+        let script = vec![
+            session(3),
+            delta("old", "new", &["A"], &[], &[]),
+            get(json!([bare])),
+        ];
+        let (mut jmap, server) = peer(script).await;
+        let mut page = jmap.page("a", Position::Since("old"), 3).await.unwrap();
+        let (_, Item::Put(text, found, _)) = page.changes.remove(0) else {
+            panic!("expected a message");
+        };
+        let found = (found.sender, found.subject, found.received);
+        assert_eq!((text.trim(), found), ("", blank));
+        server.await.unwrap();
         // Neither may be longer than the daemon accepts, nor end inside a letter.
         let long = "ü".repeat(LABEL);
         let from = json!([{"email":format!("x{long}")}]);
