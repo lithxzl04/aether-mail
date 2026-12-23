@@ -1201,10 +1201,16 @@ impl Window {
             // can tell it without scripts.
             canvas.load_html(&html, None);
             this.drawn.replace(html);
-            glib::timeout_future(PATIENCE).await;
-            if this.open.get() == Some(id) && canvas.is_loading() {
-                canvas.terminate_web_process();
-            }
+            // Held weakly, or WebKit would outlive a lock until the time is up.
+            let waiting = canvas.downgrade();
+            glib::timeout_add_local_once(PATIENCE, move || {
+                if let Some(canvas) = waiting.upgrade()
+                    && this.open.get() == Some(id)
+                    && canvas.is_loading()
+                {
+                    canvas.terminate_web_process();
+                }
+            });
         });
     }
 
