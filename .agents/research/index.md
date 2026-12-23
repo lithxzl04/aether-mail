@@ -78,3 +78,7 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D41 Moving mail](protocol-trials.md#d41--moving-mail) shows that a move sent again after a broken connection can leave two copies, and which providers have a move command.
 
 [D42 Moves through mail.sock](protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock) runs the finished feature against both servers, with connections cut right after the move was sent.
+
+[D43 Back from the trash](protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart) moves messages out of the trash again and looks how soon Aether shows them in their new folder.
+
+[D44 Deleting for good](protocol-trials.md#d44--deleting-for-good-at-dovecot-and-stalwart) deletes messages at both servers while another program rescues some, and with connections cut between the commands.

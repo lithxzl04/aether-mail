@@ -1,13 +1,14 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 use crate::{
-    command::{COMMANDS, Place},
+    command::{COMMANDS, Command, Place},
     list::{Entry, Order, follow},
+    places::{View, views},
     show,
 };
 use aether_ipc::{
-    ARCHIVE, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, UNLOCK, control,
-    endpoint,
+    ARCHIVE, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, UNLOCK,
+    control, endpoint,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
@@ -24,6 +25,8 @@ use zeroize::Zeroizing;
 const ROWS: usize = 200;
 /// Mailboxes in one question.
 const MAILBOXES: usize = 100;
+/// Where a message goes that is deleted for good.
+pub const NOWHERE: &str = "nowhere";
 /// How long a sentence stays in place of the key hints.
 const SAID: Duration = Duration::from_secs(10);
 
@@ -31,12 +34,18 @@ type Shared = Arc<Mutex<Mail>>;
 
 pub struct Window {
     window: gtk::ApplicationWindow,
-    /// `start`, `list` or `message`.
+    /// `start`, `mailboxes`, `list` or `message`.
     pages: gtk::Stack,
     title: gtk::Label,
     pass: gtk::PasswordEntry,
     again: gtk::Button,
     problem: gtk::Label,
+    mailboxes: gtk::ListBox,
+    /// The same ones.
+    views: RefCell<Vec<View>>,
+    /// What the list shows, and its name above it.
+    view: RefCell<View>,
+    heading: gtk::Label,
     empty: gtk::Label,
     list: gtk::ListView,
     selection: gtk::SingleSelection,
@@ -195,6 +204,10 @@ impl Window {
                 .css_classes(["error"])
                 .wrap(true)
                 .build(),
+            mailboxes: gtk::ListBox::new(),
+            views: RefCell::default(),
+            view: RefCell::new(View::inboxes()),
+            heading: label("heading"),
             empty: gtk::Label::builder()
                 .css_classes(["quiet"])
                 .label("No mail here")
@@ -241,12 +254,16 @@ impl Window {
         start.append(&self.problem);
         start.append(&self.again);
 
-        let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
-        let list = gtk::Overlay::new();
-        list.set_child(Some(&scrolled.child(&self.list).build()));
+        let scrolled = || gtk::ScrolledWindow::builder().vexpand(true);
+        let mailboxes = scrolled().child(&self.mailboxes).build();
+        let mail = gtk::Overlay::new();
+        mail.set_child(Some(&scrolled().child(&self.list).build()));
         self.empty.set_valign(gtk::Align::Center);
         self.empty.set_can_target(false);
-        list.add_overlay(&self.empty);
+        mail.add_overlay(&self.empty);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.append(&self.heading);
+        list.append(&mail);
 
         let message = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -259,6 +276,7 @@ impl Window {
         message.append(&self.scrolled);
 
         self.pages.add_named(&start, Some("start"));
+        self.pages.add_named(&mailboxes, Some("mailboxes"));
         self.pages.add_named(&list, Some("list"));
         self.pages.add_named(&message, Some("message"));
         let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -278,7 +296,7 @@ impl Window {
             widget.update_property(&[gtk::accessible::Property::Label(name)]);
         };
         name(self.pass.upcast_ref(), "Passphrase");
-        name(self.list.upcast_ref(), "Inbox");
+        name(self.mailboxes.upcast_ref(), "Mailboxes");
         name(self.text.upcast_ref(), "Message");
     }
 
@@ -321,6 +339,12 @@ impl Window {
             }
         });
         let weak = this.clone();
+        self.mailboxes.connect_row_activated(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.open_mailbox();
+            }
+        });
+        let weak = this.clone();
         self.pass.connect_activate(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.unlock();
@@ -353,7 +377,7 @@ impl Window {
         for command in COMMANDS {
             let weak = this.clone();
             let run = gtk::CallbackAction::new(move |_, _| match weak.upgrade() {
-                Some(this) if this.place() == Some(command.place) => {
+                Some(this) if this.takes(command) => {
                     (command.run)(&this);
                     glib::Propagation::Stop
                 }
@@ -370,10 +394,18 @@ impl Window {
 
     fn place(&self) -> Option<Place> {
         match self.pages.visible_child_name().as_deref() {
+            Some("mailboxes") => Some(Place::Mailboxes),
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
             _ => None,
         }
+    }
+
+    /// Whether a command works with what is on the screen.
+    fn takes(&self, command: &Command) -> bool {
+        let trash = self.view.borrow().trash;
+        self.place()
+            .is_some_and(|place| command.works(place, trash))
     }
 
     fn turn_to(&self, page: &str) {
@@ -382,19 +414,18 @@ impl Window {
     }
 
     fn show_hints(&self) {
-        let place = self.place();
         let display = WidgetExt::display(&self.window);
-        let hint = |command: &crate::command::Command| {
+        let hint = |command: &Command| {
             let key = command.keys.split('|').next()?;
             let key = gtk::ShortcutTrigger::parse_string(key)?.to_label(&display);
             Some(format!("{key} {}", command.label))
         };
         let commands = COMMANDS.iter();
-        let commands = commands.filter(|c| Some(c.place) == place && !c.label.is_empty());
+        let commands = commands.filter(|c| self.takes(c) && !c.label.is_empty());
         let hints: Vec<_> = commands.filter_map(hint).collect();
         self.hints.set_text(&hints.join("   "));
         self.hints.remove_css_class("said");
-        self.hints.set_visible(place.is_some());
+        self.hints.set_visible(self.place().is_some());
     }
 
     /// The first page: a title, and a passphrase or a button to try again.
@@ -491,13 +522,14 @@ impl Window {
         let first = async {
             let (mail, changes) = elsewhere(open).await?;
             let mail = Arc::new(Mutex::new(mail));
-            Ok::<_, io::Error>((Self::inbox(&mail).await?, mail, changes))
+            Ok::<_, io::Error>((Self::messages(&mail, None).await?, mail, changes))
         };
         match first.await {
             Ok(((order, refused), mail, changes)) => {
                 // Someone may have been typing while Aether was unlocked elsewhere.
                 self.pass.set_text("");
                 self.mail.replace(Some(mail.clone()));
+                self.turn_view(View::inboxes());
                 self.show_order(order.messages);
                 self.show_refused(refused);
                 self.turn_to("list");
@@ -516,13 +548,20 @@ impl Window {
         }
     }
 
-    async fn inbox(mail: &Shared) -> io::Result<(aether_ipc::Order, Refused)> {
-        ask(mail, |mail| {
+    /// The messages of a mailbox, or of all inboxes.
+    async fn messages(
+        mail: &Shared,
+        mailbox: Option<i64>,
+    ) -> io::Result<(aether_ipc::Order, Refused)> {
+        ask(mail, move |mail| {
             let all = mail.mailboxes()?;
             let mailboxes = all.mailboxes.into_iter();
-            let inboxes = mailboxes.filter(|mailbox| mailbox.role.as_deref() == Some("inbox"));
+            let shown = mailboxes.filter(|other| match mailbox {
+                Some(id) => other.id == id,
+                None => other.role.as_deref() == Some(INBOX),
+            });
             // shortcut: only the first 100 accounts, ask more than once when someone has more.
-            let ids: Vec<_> = inboxes.map(|mailbox| mailbox.id).take(MAILBOXES).collect();
+            let ids: Vec<_> = shown.map(|mailbox| mailbox.id).take(MAILBOXES).collect();
             // The first revision counts, so a change in between is not missed.
             let messages = mail.order(&ids)?.messages;
             let revision = all.revision;
@@ -541,9 +580,13 @@ impl Window {
             let waited = elsewhere(move || (changes.change(revision), changes)).await;
             waited.0?;
             changes = waited.1;
-            let (order, refused) = Self::inbox(mail).await?;
+            let id = self.view.borrow().id;
+            let (order, refused) = Self::messages(mail, id).await?;
             revision = order.revision;
-            self.show_order(order.messages);
+            // Otherwise another mailbox was opened meanwhile, which asks for its own.
+            if self.view.borrow().id == id {
+                self.show_order(order.messages);
+            }
             self.show_refused(refused);
             // Flags may have changed without a new order.
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
@@ -567,6 +610,100 @@ impl Window {
         }
     }
 
+    /// Lets the list show something else. Its messages come later.
+    fn turn_view(&self, view: View) {
+        let title = view.title();
+        self.heading.set_text(&title);
+        let name = gtk::accessible::Property::Label(&title);
+        self.list.update_property(&[name]);
+        self.view.replace(view);
+        self.order.set(Vec::new());
+        // It is not known yet.
+        self.empty.set_visible(false);
+    }
+
+    /// Shows the mailboxes to choose from.
+    pub fn show_mailboxes(self: &Rc<Self>) {
+        let Some(mail) = self.mail.borrow().clone() else {
+            return;
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let answer = ask(&mail, Mail::mailboxes).await;
+            if !this.is_current(&mail) || this.place() != Some(Place::List) {
+                return;
+            }
+            let views = match answer {
+                Ok(all) => views(all),
+                Err(error) => {
+                    return this.say(&format!("The mailboxes cannot be shown: {error}"));
+                }
+            };
+            this.mailboxes.remove_all();
+            for view in &views {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                let name = label("title-line");
+                name.set_text(&view.name);
+                name.set_hexpand(true);
+                let account = label("quiet");
+                account.set_text(&view.account);
+                line.append(&name);
+                line.append(&account);
+                let row = gtk::ListBoxRow::builder().child(&line).build();
+                row.update_property(&[gtk::accessible::Property::Label(&view.title())]);
+                this.mailboxes.append(&row);
+            }
+            let now = this.view.borrow().id;
+            let at = views.iter().position(|view| view.id == now);
+            this.views.replace(views);
+            this.turn_to("mailboxes");
+            this.select_mailbox(at.unwrap_or(0) as i32);
+        });
+    }
+
+    fn select_mailbox(&self, at: i32) {
+        if let Some(row) = self.mailboxes.row_at_index(at) {
+            self.mailboxes.select_row(Some(&row));
+            row.grab_focus();
+        }
+    }
+
+    pub fn go_mailbox(&self, by: i32) {
+        let last = self.views.borrow().len() as i32 - 1;
+        let at = self.mailboxes.selected_row().map_or(0, |row| row.index());
+        self.select_mailbox(at.saturating_add(by).clamp(0, last.max(0)));
+    }
+
+    pub fn open_mailbox(self: &Rc<Self>) {
+        let at = self
+            .mailboxes
+            .selected_row()
+            .map(|row| row.index() as usize);
+        let view = at.and_then(|at| self.views.borrow().get(at).cloned());
+        let (Some(view), Some(mail)) = (view, self.mail.borrow().clone()) else {
+            return;
+        };
+        let id = view.id;
+        self.turn_view(view);
+        self.turn_to("list");
+        self.list.grab_focus();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            // Without a connection there is nothing to show, and `follow` notices that.
+            let answer = Self::messages(&mail, id).await;
+            if let Ok((order, refused)) = answer
+                && this.is_current(&mail)
+                && this.view.borrow().id == id
+            {
+                this.show_order(order.messages);
+                this.show_refused(refused);
+                if this.place() == Some(Place::List) {
+                    this.go(i64::MIN);
+                }
+            }
+        });
+    }
+
     /// Drops all mail.
     fn forget(&self) {
         self.mail.take();
@@ -574,6 +711,9 @@ impl Window {
         self.shown.take();
         self.moved.take();
         self.close();
+        self.views.take();
+        self.mailboxes.remove_all();
+        self.turn_view(View::inboxes());
         self.order.set(Vec::new());
         self.show_refused(Refused::default());
         self.start("Aether is locked", "", true);
@@ -700,7 +840,8 @@ impl Window {
         shown.zip(mail)
     }
 
-    /// Archives or deletes the open or the selected message.
+    /// Moves the open or the selected message to the archive, the trash or the inbox, or deletes
+    /// it for good.
     pub fn relocate(self: &Rc<Self>, to: &'static str) {
         let Some((row, mail)) = self.current() else {
             return;
@@ -710,11 +851,14 @@ impl Window {
             // The daemon goes by the server's name of the message, so this one is meant even if
             // another one has its number now.
             let asked = row.clone();
-            let answer = ask(&mail, move |mail| mail.relocate(&asked, to)).await;
+            let question = move |mail: &mut Mail| match to {
+                NOWHERE => mail.destroy(&asked),
+                to => mail.relocate(&asked, to),
+            };
+            let answer = ask(&mail, question).await;
             if !this.is_current(&mail) {
                 return;
             }
-            let archive = to == ARCHIVE;
             match answer {
                 Ok(Moved::Stored) => {
                     // Not to the next message, because opening it would mark it as read.
@@ -725,10 +869,15 @@ impl Window {
                     ids.retain(|id| *id != row.id);
                     this.show_order(ids);
                     this.moved.borrow_mut().push(row);
-                    this.say(match archive {
-                        true => "Archived. Press z to undo.",
-                        false => "Moved to the trash. Press z to undo.",
+                    this.say(match to {
+                        ARCHIVE => "Archived. Press z to undo.",
+                        INBOX => "Moved to the inbox. Press z to undo.",
+                        NOWHERE => "Deleted for good in 10 seconds. Press z to undo.",
+                        _ => "Moved to the trash. Press z to undo.",
                     });
+                }
+                Ok(Moved::Gone) if to == NOWHERE => {
+                    this.say("Not deleted, because it is not only in the trash");
                 }
                 // It is gone, and the list will show that.
                 Ok(Moved::Gone) => {}
@@ -759,7 +908,7 @@ impl Window {
             }
             match answer {
                 // The list will show it.
-                Ok(true) => this.say("The message is back in the inbox"),
+                Ok(true) => this.say("The message is back"),
                 Ok(false) => this.say("Too late to undo, the server has been told"),
                 Err(error) => {
                     this.moved.borrow_mut().push(row);

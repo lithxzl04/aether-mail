@@ -1,8 +1,8 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Move, Mutation,
-    Place, Position, Refusal, Written, label, recognize, target,
+    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
+    Mutation, Place, Position, Refusal, Written, label, recognize, target,
 };
 use crate::{
     outbox::since_1970,
@@ -183,6 +183,8 @@ struct Connection {
     condstore: bool,
     /// The server has MOVE (RFC 6851).
     moves: bool,
+    /// It can remove single messages (RFC 4315).
+    removes: bool,
     selected: Option<Selected>,
     ahead: Option<Ahead>,
 }
@@ -519,6 +521,7 @@ impl Connection {
             qresync: false,
             condstore: false,
             moves: false,
+            removes: false,
             selected: None,
             ahead: None,
         };
@@ -536,6 +539,7 @@ impl Connection {
         let offered = this.capabilities().await?;
         this.condstore = offered.contains(&Capability::CondStore);
         this.moves = offered.contains(&Capability::Move);
+        this.removes = offered.contains(&Capability::UidPlus);
         if offered.contains(&Capability::QResync) {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
@@ -1274,6 +1278,64 @@ impl Connection {
         }
     }
 
+    /// Marks a message as deleted, or takes the mark off. By itself that removes nothing, but the
+    /// next program that tidies the folder does.
+    async fn mark_deleted(&mut self, uid: u32, on: bool) -> Result<StatusBody<'static>> {
+        let kind = match on {
+            true => StoreType::Add,
+            false => StoreType::Remove,
+        };
+        self.end(CommandBody::Store {
+            sequence_set: SequenceSet::try_from(uid).map_err(|_| Protocol)?,
+            kind,
+            response: StoreResponse::Silent,
+            flags: vec![Flag::Deleted],
+            uid: true,
+            modifiers: Vec::new(),
+        })
+        .await
+    }
+
+    /// Removes a message for good. Never with a plain EXPUNGE, which also removes what other
+    /// programs have marked. In another folder a message has another ID, so one that somebody
+    /// took out of the trash is safe.
+    async fn destroy(&mut self, folder: &str, uid: [u32; 2]) -> Written {
+        let [epoch, uid] = uid;
+        match self.ensure(folder, epoch).await {
+            Err(failure) => return Written::NotSent(failure),
+            Ok(selected) if !selected.writable => return Written::Refused(Refusal::Forbidden),
+            Ok(_) => {}
+        }
+        let (Ok(sequence_set), Ok(look)) = (SequenceSet::try_from(uid), fetch(uid, uid, false))
+        else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        match self.mark_deleted(uid, true).await {
+            Ok(end) if end.kind == StatusKind::Ok => {}
+            Ok(_) => return Written::Refused(Refusal::Forbidden),
+            // It can be marked again.
+            Err(failure) => return Written::NotSent(failure),
+        }
+        match self.end(CommandBody::ExpungeUid { sequence_set }).await {
+            Ok(end) if end.kind == StatusKind::Ok => {}
+            Ok(_) => {
+                // If this is lost too, the mark stays. The message is in the trash either way.
+                let _ = self.mark_deleted(uid, false).await;
+                return Written::Refused(Refusal::Forbidden);
+            }
+            Err(_) => return Written::Unknown,
+        }
+        let mut there = false;
+        let each = |reply| {
+            there |= matches!(reply, Reply::Message(message) if message.uid == Some(uid));
+            Ok(())
+        };
+        match self.run(look, each).await {
+            Ok(_) if !there => Written::Done,
+            _ => Written::Unknown,
+        }
+    }
+
     async fn transfer(&mut self, folder: &str, uid: [u32; 2], to: &str) -> Written {
         let [epoch, uid] = uid;
         match self.ensure(folder, epoch).await {
@@ -1339,6 +1401,41 @@ fn copied(code: Option<&Code<'_>>, uid: u32) -> bool {
             (a.min(b)..=a.max(b)).contains(&uid)
         }
     })
+}
+
+/// A folder's name for people. Servers write it in modified UTF-7 (RFC 3501 §5.1.3): `&` begins
+/// UTF-16 in base64, up to a `-`. What is not valid stays as it is.
+fn readable(name: &str) -> String {
+    let (mut text, mut rest) = (String::new(), name);
+    while let Some((plain, coded)) = rest.split_once('&') {
+        text += plain;
+        let part = coded.split_once('-');
+        let part = part.and_then(|(part, after)| Some((utf16(part)?, after)));
+        let (part, after) = part.unwrap_or_else(|| ("&".to_owned(), coded));
+        text += &part;
+        rest = after;
+    }
+    text + rest
+}
+
+fn utf16(coded: &str) -> Option<String> {
+    const DIGITS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    if coded.is_empty() {
+        return Some("&".to_owned());
+    }
+    let (mut bits, mut held, mut units) = (0, 0, Vec::new());
+    for digit in coded.chars() {
+        bits = bits << 6 | DIGITS.find(digit)?;
+        held += 6;
+        if held >= 16 {
+            held -= 16;
+            units.push((bits >> held) as u16);
+            bits &= (1 << held) - 1;
+        }
+    }
+    // What is left only fills up the last digit.
+    let whole = held < 6 && bits == 0;
+    whole.then(|| String::from_utf16(&units).ok()).flatten()
 }
 
 /// What the server says a folder is for (RFC 6154), named as in JMAP.
@@ -1443,7 +1540,11 @@ impl Mailbox for Imap {
 
     async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>> {
         let own = self.places.iter().filter(|place| place.name == folder);
-        Ok(own.cloned().collect())
+        let named = own.map(|place| Place {
+            name: label(&readable(&place.name)),
+            ..place.clone()
+        });
+        Ok(named.collect())
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
@@ -1477,6 +1578,19 @@ impl Mailbox for Imap {
         let Some(uid) = uid(&wish.id) else {
             return Written::Refused(Refusal::Invalid);
         };
+        if wish.to == Goal::Nowhere {
+            let trash = match target(&self.places, Goal::Trash) {
+                Ok(Some(trash)) => trash.name == folder,
+                _ => false,
+            };
+            return match self.connect().await {
+                Ok(connection) if trash && connection.removes => {
+                    connection.destroy(folder, uid).await
+                }
+                Ok(_) => Written::Refused(Refusal::Unsupported),
+                Err(failure) => Written::NotSent(failure),
+            };
+        }
         let to = match target(&self.places, wish.to) {
             Ok(place) => place.map(|place| place.name.clone()),
             Err(unclear) => return unclear,
@@ -1490,6 +1604,15 @@ impl Mailbox for Imap {
             return Written::Refused(Refusal::Unsupported);
         }
         if let Some(to) = to {
+            if wish.to == Goal::Inbox {
+                // Or it would arrive marked as deleted, and the next program could remove it.
+                if let Err(failure) = connection.ensure(folder, uid[0]).await {
+                    return Written::NotSent(failure);
+                }
+                if let Err(failure) = connection.mark_deleted(uid[1], false).await {
+                    return Written::NotSent(failure);
+                }
+            }
             return connection.transfer(folder, uid, &to).await;
         }
         if let Err(written) = connection.create(&archive).await {

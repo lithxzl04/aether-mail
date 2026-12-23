@@ -1,0 +1,114 @@
+//! The mailboxes one can choose from, and what the list shows.
+use aether_ipc::{INBOX, Mailbox, Mailboxes, TRASH};
+
+/// One mailbox, or the inboxes of all accounts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    /// `None` for all inboxes.
+    pub id: Option<i64>,
+    pub name: String,
+    /// The address of the account.
+    pub account: String,
+    pub trash: bool,
+}
+
+impl View {
+    pub fn inboxes() -> Self {
+        Self {
+            id: None,
+            name: "All inboxes".into(),
+            account: String::new(),
+            trash: false,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match &*self.account {
+            "" => self.name.clone(),
+            account => format!("{}, {account}", self.name),
+        }
+    }
+}
+
+/// Roles in the order in which their mailboxes are listed. All others follow by name.
+const FIRST: [&str; 6] = [INBOX, "drafts", "sent", "archive", "junk", TRASH];
+
+/// All inboxes first, and then the mailboxes of each account.
+pub fn views(all: Mailboxes) -> Vec<View> {
+    let (accounts, mut mailboxes) = (all.accounts, all.mailboxes);
+    mailboxes.sort_by_cached_key(|mailbox| {
+        let account = accounts.iter().position(|(id, _)| *id == mailbox.account);
+        let role = mailbox.role.as_deref();
+        let rank = FIRST.iter().position(|first| role == Some(first));
+        (
+            account.unwrap_or(accounts.len()),
+            mailbox.account,
+            rank.unwrap_or(FIRST.len()),
+            mailbox.name.to_lowercase(),
+        )
+    });
+    let view = |mailbox: Mailbox| {
+        let account = accounts.iter().find(|(id, _)| *id == mailbox.account);
+        let role = mailbox.role.as_deref();
+        View {
+            id: Some(mailbox.id),
+            trash: role == Some(TRASH),
+            // IMAP writes INBOX.
+            name: match role {
+                Some(INBOX) => "Inbox".into(),
+                _ => mailbox.name,
+            },
+            account: match account {
+                Some((_, address)) => address.clone(),
+                None => format!("account {}", mailbox.account),
+            },
+        }
+    };
+    let views = mailboxes.into_iter().map(view);
+    std::iter::once(View::inboxes()).chain(views).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailboxes_are_listed_by_account_and_use() {
+        let mailbox = |id, account, name: &str, role: Option<&str>| Mailbox {
+            id,
+            account,
+            name: name.into(),
+            role: role.map(str::to_owned),
+        };
+        let all = Mailboxes {
+            revision: 1,
+            accounts: vec![(2, "b@example.test".into()), (1, "a@example.test".into())],
+            mailboxes: vec![
+                mailbox(1, 1, "INBOX", Some("inbox")),
+                mailbox(2, 2, "work", None),
+                mailbox(3, 2, "Papierkorb", Some("trash")),
+                mailbox(4, 2, "Bills", None),
+                mailbox(5, 2, "Inbox", Some("inbox")),
+                // An invented account has no address.
+                mailbox(6, 9, "Gesendet", Some("sent")),
+            ],
+            refused: Default::default(),
+        };
+        let listed = views(all);
+        let titles: Vec<_> = listed.iter().map(View::title).collect();
+        assert_eq!(
+            titles,
+            [
+                "All inboxes",
+                "Inbox, b@example.test",
+                "Papierkorb, b@example.test",
+                "Bills, b@example.test",
+                "work, b@example.test",
+                "Inbox, a@example.test",
+                "Gesendet, account 9",
+            ]
+        );
+        let trash: Vec<_> = listed.iter().filter(|view| view.trash).collect();
+        assert_eq!((trash.len(), trash[0].id), (1, Some(3)));
+    }
+}

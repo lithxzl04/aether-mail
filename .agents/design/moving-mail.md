@@ -55,7 +55,7 @@ The message disappears from the list at once, but the move is sent only 10 secon
 
 - After a lock or a crash the move is still stored and is sent at the next chance.
 - Later flag changes in the same folder wait behind it. They still show at once.
-- After it was sent, only another mail program can bring the message back, until the window can show other mailboxes.
+- After it was sent, a message in the trash can be moved back to the inbox from there ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). An archived one needs another mail program.
 
 ### 6. In the window
 
@@ -85,7 +85,7 @@ One new question to archive or delete, and one to take the last one back. Both n
 
 ## Built
 
-The queue and what lists leave out are in [moving.rs](../../crates/storage/src/moving.rs), the waiting and the rules for a stuck move in [mailbox.rs](../../crates/daemon/src/mailbox.rs), and the servers' side in the [IMAP](../../crates/daemon/src/mailbox/imap.rs) and [JMAP](../../crates/daemon/src/mailbox/jmap.rs) adapters. Details that the proposal left open:
+The queue and what lists leave out are in [moving.rs](../../crates/storage/src/moving.rs), the waiting and the rules for a stuck move in [mailbox.rs](../../crates/daemon/src/mailbox.rs), and the servers' side in the [IMAP](../../crates/daemon/src/mailbox/imap.rs) and [JMAP](../../crates/daemon/src/mailbox/jmap.rs) adapters. The way back from the trash and deleting for good came later ([design](deleting-for-good.md#built)). Details that the proposal left open:
 
 - **`OK` alone does not settle an IMAP move.** The server also says that if the message was gone already. Without `COPYUID` for this message Aether looks at the inbox first. The same after most refusals, because a server may answer `NO` and still have moved the message.
 - **A new archive is subscribed** on IMAP, because many programs show only subscribed folders. If all folders of the account are inside the inbox, the new one is too.
@@ -96,7 +96,6 @@ The queue and what lists leave out are in [moving.rs](../../crates/storage/src/m
 
 Known limits:
 
-- An archived message is left out of all lists until the server has answered, also out of a JMAP label that it stays in. The window shows only the inbox, so this cannot be seen yet.
 - Each move is one command. A hundred archived messages are a hundred commands.
 - `z` goes back through everything archived or deleted since the window was unlocked, but only the last 10 seconds of it can still be undone.
 - In Gmail, archiving over IMAP would make a label `Archive`.

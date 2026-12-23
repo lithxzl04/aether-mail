@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 mod command;
 mod list;
+mod places;
 mod show;
 mod window;
 

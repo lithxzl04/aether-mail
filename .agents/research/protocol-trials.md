@@ -686,3 +686,41 @@ Two setups, one run each: Dovecot 2.4.5 with CONDSTORE and QRESYNC together with
 The broken connections are the case that made two copies of every message in [D41](#d41--moving-mail), where the move was sent again.
 
 Not covered: a server that answers only after a long time, a server without `MOVE` (scripted in the daemon's tests), Gmail's labels, and any hosted provider.
+
+## D43 • Back from the trash at Dovecot and Stalwart
+
+2026-12-23 • The setup of [D42](#d42--moves-at-dovecot-and-stalwart-through-mailsock) with the same two servers and the same proxy, one run each. High confidence for this setup, none for other servers. The scripts are not kept.
+
+|Case|Result|
+|---|---|
+|Moved to the trash or the archive|there about 11 s after asking, and shown in Aether's other folder at most 0.1 s later|
+|From the trash back to the inbox|one copy, none refused|
+|The same, with the connection cut after the move was sent|one copy, none refused|
+|A folder that Dovecot calls `Entw&APw-rfe`|listed as `Entwürfe`|
+|Stalwart, from the archive to the trash and from the trash to the inbox|the message is only in the new mailbox|
+|From the inbox to the inbox|refused at once|
+
+Not covered: Gmail's labels and any hosted provider.
+
+## D44 • Deleting for good at Dovecot and Stalwart
+
+2026-12-23 • The setup of [D42](#d42--moves-at-dovecot-and-stalwart-through-mailsock), one run for each server setup and each table. A second client put the messages into the trash and listed all folders afterwards. High confidence for this setup, none for other servers. The scripts are not kept.
+
+|Case|Result|
+|---|---|
+|One message deleted for good|gone from the server 10.8 and 10.9 s after asking|
+|Taken back within the 10 seconds|stayed in the trash, without a mark|
+|Asked for a message in the inbox|refused at once|
+|Another program moves the message to the inbox before it is deleted|stays in the inbox, at both servers. At Stalwart it counts as a change that was not accepted|
+|A message that another program had marked as deleted goes back to the inbox|arrives without the mark|
+|Stalwart, a message in the trash and in a label|refused at once|
+
+**Cut connections**, Dovecot with and without the two extensions. The proxy closed the connection right after it had passed on the command. A message in the same folder that another program had marked as deleted stayed there, still marked, every time.
+
+|Cut after|Aether sent|Result|
+|---|---|---|
+|the marking|mark, mark, remove|gone after 12.0 and 12.5 s|
+|the removal|mark, remove|gone after 11.0 and 11.1 s, found out by looking|
+|both, one after the other|mark, mark, remove|gone after 12.4 and 12.5 s|
+
+Not covered: a connection that breaks after the marking and stays broken, a server that marks but refuses to remove (scripted in the daemon's tests), a cut connection at Stalwart (scripted too), Gmail's labels, and any hosted provider.

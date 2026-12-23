@@ -1,5 +1,6 @@
 //! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
-//! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020).
+//! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020), and
+//! from there back to the inbox or away for good (ADR-0021).
 //! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
@@ -214,6 +215,7 @@ impl Desk {
                 },
                 Some("flag") => self.flag(&question),
                 Some("move") => self.relocate(&question),
+                Some("destroy") => self.destroy(&question),
                 Some("undo") => self.take_back(&question),
                 Some("dismiss") => self.dismiss(&question),
                 _ => self.answer(&question),
@@ -296,8 +298,18 @@ impl Desk {
     fn relocate(&self, question: &Value) -> Answer {
         let (scope, id) = message(question)?;
         let role = question["to"].as_str();
-        let to = Goal::ALL.into_iter().find(|to| Some(to.role()) == role);
-        let to = to.ok_or(Fault::Invalid)?;
+        // Deleting for good has its own question, so that no wrong word here can do it.
+        let to = [Goal::Archive, Goal::Trash, Goal::Inbox];
+        let to = to.into_iter().find(|to| Some(to.role()) == role);
+        self.send_away(scope, id, to.ok_or(Fault::Invalid)?)
+    }
+
+    fn destroy(&self, question: &Value) -> Answer {
+        let (scope, id) = message(question)?;
+        self.send_away(scope, id, Goal::Nowhere)
+    }
+
+    fn send_away(&self, scope: Scope, id: String, to: Goal) -> Answer {
         let until = since_1970() + HOLD;
         let asked = self.store(move |store| store.set_move(scope, &Move { id, to }, until))?;
         Ok(match asked {
@@ -368,7 +380,7 @@ impl Desk {
 mod tests {
     use super::*;
     use crate::session::tests::{PASS, profile};
-    use aether_storage::{Change, Envelope, Marks, Page, Store};
+    use aether_storage::{Change, Envelope, Marks, Page, Place, Store};
 
     struct Peer(UnixStream);
 
@@ -483,7 +495,9 @@ mod tests {
             wish("$seen $flagged", json!(true)),
             wish("$seen", json!(1)),
             json!({"ask":"dismiss"}),
-            relocation("inbox"),
+            relocation("sent"),
+            relocation("nowhere"),
+            json!({"ask":"destroy","account":7,"folder":1}),
             json!({"ask":"move","to":"trash"}),
             json!({"ask":"undo","account":7,"folder":1}),
         ] {
@@ -572,6 +586,22 @@ mod tests {
         assert_eq!(peer.get(undo.clone()), json!({"undone":true}));
         assert_eq!(peer.get(undo), json!({"undone":false}));
         assert_eq!(peer.get(order)["messages"], all);
+        // It is in the inbox, so it cannot be deleted for good.
+        let mut destroy = relocation("archive");
+        destroy["ask"] = json!("destroy");
+        assert_eq!(peer.get(destroy.clone()), json!({"stored":false}));
+        let named = desk.store(|store| {
+            let scope = store.bind(7, "INBOX")?;
+            let trash = Place {
+                remote: String::new(),
+                name: "Trash".into(),
+                role: Some("trash".into()),
+            };
+            store.describe(scope, &[trash])
+        });
+        assert!(named.is_ok());
+        assert_eq!(peer.get(destroy), json!({"stored":true}));
+        assert!(woken());
         let mut gone = relocation("archive");
         gone["remote"] = json!("3");
         assert_eq!(peer.get(gone), json!({"stored":false}));

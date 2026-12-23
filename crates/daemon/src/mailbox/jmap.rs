@@ -10,7 +10,7 @@ use aether_storage::Server;
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect, retry};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     mem,
     sync::Arc,
     time::{Duration, Instant},
@@ -25,6 +25,10 @@ const MAIL: &str = "urn:ietf:params:jmap:mail";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
 pub(super) const PAGES_PER_ROUND: usize = 256;
 const REDIRECTS: usize = 3;
+/// How often a removal is tried while something else changes the account.
+const TRIES: usize = 3;
+/// Mailboxes around another one that its name shows.
+const DEPTH: usize = 10;
 /// How long the names of the mailboxes hold, unless a message is in one without a name. Asking
 /// in every round would double the requests of an idle account.
 const NAMES: Duration = Duration::from_secs(10 * 60);
@@ -166,16 +170,28 @@ pub(super) fn unix(date: &str) -> Option<i64> {
 }
 
 /// The mailboxes of a `Mailbox/get` reply. One without a usable ID or name is left out.
-// shortcut: a mailbox inside another shows only its own name. Add the path from parentId when the
-// window shows folders.
+/// One inside another gets a path as its name.
 fn places(reply: &Value) -> Vec<Place> {
     let list = reply["list"].as_array().into_iter().flatten();
-    let place = |mailbox: &'_ Value| {
+    let known = list.clone();
+    let known = known.filter_map(|mailbox| Some((mailbox["id"].as_str()?, mailbox)));
+    let known: HashMap<_, _> = known.collect();
+    let place = |mailbox: &Value| {
         let remote = mailbox["id"].as_str().filter(|key| id(key))?;
         let name = mailbox["name"].as_str()?;
+        let (mut path, mut inner) = (name.to_owned(), mailbox);
+        // Bounded, because a server could name a circle.
+        for _ in 0..DEPTH {
+            let outer = inner["parentId"].as_str().and_then(|key| known.get(key));
+            let Some(outer) = outer else {
+                break;
+            };
+            path = format!("{}/{path}", outer["name"].as_str().unwrap_or("?"));
+            inner = outer;
+        }
         let place = Place {
             remote: remote.to_owned(),
-            name: label(name),
+            name: label(&path),
             role: mailbox["role"].as_str().map(label),
         };
         let top = mailbox["parentId"].is_null();
@@ -298,10 +314,12 @@ impl Jmap {
         self.enter(folder).await
     }
 
-    fn inbox(&self) -> Option<String> {
-        let mut inbox = self.places.iter();
-        let inbox = inbox.find(|place| place.role.as_deref() == Some("inbox"))?;
-        Some(inbox.remote.clone())
+    /// The mailboxes with a role that a move takes a message out of. Empty if the names are not
+    /// known, because every account has an inbox.
+    fn leaving(&self, to: Goal) -> Vec<String> {
+        let marked = self.places.iter().filter(|place| place.role.is_some());
+        let left = marked.filter(|place| to.leaves(place.role.as_deref()));
+        left.map(|place| place.remote.clone()).collect()
     }
 
     async fn enter(&mut self, folder: &str) -> Result<&mut Session> {
@@ -627,10 +645,13 @@ impl Session {
     }
 
     async fn set(&mut self, key: &str, patch: Value) -> Written {
+        self.send_set(key, json!({"update":{(key):patch}})).await
+    }
+
+    async fn send_set(&mut self, key: &str, args: Value) -> Written {
         if !self.writable {
             return Written::Refused(Refusal::Forbidden);
         }
-        let args = json!({"update":{(key):patch}});
         let Ok(request) = self.request("Email/set", args) else {
             return Written::Refused(Refusal::Invalid);
         };
@@ -657,6 +678,39 @@ impl Session {
             };
         }
         receipt(&reply, key)
+    }
+
+    /// Removes a message for good, if it is in the trash and nowhere else. It keeps its ID wherever
+    /// it goes, so somebody may have taken it out again. The server only does it if nothing
+    /// changed since that was looked up.
+    async fn destroy(&mut self, key: &str, trash: &str) -> Written {
+        if !self.writable {
+            return Written::Refused(Refusal::Forbidden);
+        }
+        for _ in 0..TRIES {
+            let args = json!({"ids":[key],"properties":["id","mailboxIds"]});
+            let reply = match self.read("Email/get", args).await {
+                Ok(reply) => reply,
+                Err(failure) => return Written::NotSent(failure),
+            };
+            if reply["notFound"] == json!([key]) {
+                return Written::Done;
+            }
+            let Some(state) = reply["state"].as_str() else {
+                return Written::NotSent(Protocol);
+            };
+            let found = &reply["list"][0];
+            if found["id"] != key || found["mailboxIds"] != json!({(trash):true}) {
+                return Written::Refused(Refusal::Conflict);
+            }
+            let args = json!({"ifInState":state,"destroy":[key]});
+            match self.send_set(key, args).await {
+                // Any change in the account does that. Nothing was removed.
+                Written::Refused(Refusal::Conflict) => {}
+                written => return written,
+            }
+        }
+        Written::NotSent(Interrupted)
     }
 
     /// Makes the archive and returns its ID. The move itself was not sent yet, so any error
@@ -690,12 +744,14 @@ fn receipt(reply: &Value, key: &str) -> Written {
     if !reply["newState"].is_string() {
         return Written::Unknown;
     }
+    if reply["destroyed"] == json!([key]) && empty("notDestroyed") {
+        return Written::Done;
+    }
     if empty("notUpdated") && only("updated").is_some_and(|v| v.is_null() || v.is_object()) {
         return Written::Done;
     }
-    if empty("updated")
-        && let Some(error) = only("notUpdated")
-    {
+    let refused = only("notUpdated").or(only("notDestroyed"));
+    if let Some(error) = refused.filter(|_| empty("updated")) {
         return match error["type"].as_str() {
             Some("notFound") => Written::Refused(Refusal::Gone),
             Some("forbidden") => Written::Refused(Refusal::Forbidden),
@@ -791,6 +847,16 @@ impl Mailbox for Jmap {
         let Some(key) = email_id(folder, &wish.id) else {
             return Written::Refused(Refusal::Invalid);
         };
+        if wish.to == Goal::Nowhere {
+            let trash = match target(&self.places, Goal::Trash) {
+                Ok(Some(trash)) => trash.remote.clone(),
+                _ => return Written::Refused(Refusal::Unsupported),
+            };
+            return match self.enter_to_write(folder).await {
+                Ok(session) => session.destroy(key, &trash).await,
+                Err(error) => Written::NotSent(error),
+            };
+        }
         let mut to = target(&self.places, wish.to).map(|place| place.cloned());
         if let Ok(None) = to {
             // Somebody may have made one since the names were read. The next round stores them.
@@ -805,10 +871,10 @@ impl Mailbox for Jmap {
             Ok(place) => place.map(|place| place.remote),
             Err(unclear) => return unclear,
         };
-        // Every account has one. Without it the names are not known.
-        let Some(inbox) = self.inbox() else {
+        let leaving = self.leaving(wish.to);
+        if leaving.is_empty() {
             return Written::Refused(Refusal::Unsupported);
-        };
+        }
         let session = match self.enter_to_write(folder).await {
             Ok(session) => session,
             Err(error) => return Written::NotSent(error),
@@ -828,12 +894,14 @@ impl Mailbox for Jmap {
             },
         };
         let patch = match wish.to {
-            Goal::Archive => json!({
-                (format!("mailboxIds/{inbox}")): null,
-                (format!("mailboxIds/{to}")): true,
-            }),
             // Out of every other one (RFC 8621 §4.6).
             Goal::Trash => json!({"mailboxIds":{(to):true}}),
+            // Removing it from one where it is not changes nothing (RFC 8620 §5.3).
+            _ => {
+                let path = |key: &str| format!("mailboxIds/{key}");
+                let left = leaving.iter().map(|key| (path(key), Value::Null));
+                left.chain([(path(&to), Value::Bool(true))]).collect()
+            }
         };
         match self.enter(folder).await {
             Ok(session) => session.set(key, patch).await,
@@ -846,9 +914,13 @@ impl Mailbox for Jmap {
             return Ok(true);
         };
         Ok(match (wish.to, target(&self.places, wish.to)) {
-            (Goal::Archive, _) => !marks.mailboxes.contains(&self.inbox().ok_or(Protocol)?),
             (Goal::Trash, Ok(Some(trash))) => marks.mailboxes.iter().eq([&trash.remote]),
             (Goal::Trash, _) => return Err(Protocol),
+            (Goal::Nowhere, _) => false,
+            (to, _) => match &*self.leaving(to) {
+                [] => return Err(Protocol),
+                left => !left.iter().any(|key| marks.mailboxes.contains(key)),
+            },
         })
     }
 

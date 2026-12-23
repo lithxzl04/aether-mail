@@ -313,11 +313,15 @@ pub async fn sync<M: Mailbox, T: Transport>(
             Step::Idle => round(&db, &mut mailbox, Instant::now() >= due).await,
         };
         let stop = match result {
-            Ok((state, held)) => {
+            Ok(Round { state, held, moved }) => {
                 failures = 0;
                 if let Some(state) = state {
                     due = Instant::now() + POLL;
                     db.show(state).await;
+                }
+                // The message is in another folder now, which should show it soon.
+                if moved {
+                    due = Instant::now();
                 }
                 let next = held.map_or(due, |left| due.min(Instant::now() + left));
                 if matches!(step, Step::Idle) && timeout_at(next, queued.notified()).await.is_ok() {
@@ -365,11 +369,18 @@ async fn hold(db: &Db, pause: Duration) {
         .await;
 }
 
-type Round = (Option<String>, Option<Duration>);
+#[derive(Default)]
+struct Round {
+    /// The account's state for the user, if all folders were looked at.
+    state: Option<String>,
+    /// How long until the next move may be sent.
+    held: Option<Duration>,
+    /// A message was moved.
+    moved: bool,
+}
 
-/// Brings every folder up to date once, or only those where a change waits. Returns the
-/// account's state for the user if it looked at all of them, and how long until the next move may
-/// be sent. After any error the next round connects again.
+/// Brings every folder up to date once, or only those where a change waits. After any error the
+/// next round connects again.
 async fn round<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round, Stop> {
     let result = visit(db, mailbox, all).await;
     if result.is_err() {
@@ -384,7 +395,7 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
     let account = db.account;
     let mut lost = 0;
     let mut broken = false;
-    let mut held = None::<Duration>;
+    let mut round = Round::default();
     for folder in call(mailbox.folders()).await? {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
@@ -411,14 +422,18 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
                 mailbox.disconnect();
                 broken = true;
             }
-            done => held = held.into_iter().chain(done?).min(),
+            done => {
+                let (held, moved) = done?;
+                round.held = round.held.into_iter().chain(held).min();
+                round.moved |= moved;
+            }
         }
     }
     if broken {
         return Err(Failure::Protocol.into());
     }
     if !all {
-        return Ok((None, held));
+        return Ok(round);
     }
     let summary = move |store: &mut Store| {
         let mut revision = 0;
@@ -434,7 +449,8 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
             state += &format!(",{name}-{count}");
         }
     }
-    Ok((Some(state), held))
+    round.state = Some(state);
+    Ok(round)
 }
 
 /// Fetches and commits pages until the folder is current.
@@ -583,18 +599,19 @@ async fn push<M: Mailbox>(
     mailbox: &mut M,
     folder: &str,
     scope: Scope,
-) -> Result<Option<Duration>, Stop> {
+) -> Result<(Option<Duration>, bool), Stop> {
+    let mut moved = false;
     while let Some((operation, state)) = db.ask(move |store| store.outstanding(scope)).await? {
         let id = operation.id;
         let wish = Wish::decode(&operation.payload);
         match state {
             // A new scan has to end first.
-            OperationState::Blocked => return Ok(None),
+            OperationState::Blocked => break,
             // The user can still take it back. A longer wait means that the clock was set back.
             OperationState::Held(until)
                 if (1..=HOLD.as_millis()).contains(&left(until).as_millis()) =>
             {
-                return Ok(Some(left(until)));
+                return Ok((Some(left(until)), moved));
             }
             OperationState::Pending | OperationState::Held(_) => {
                 // Uncertain before the first byte leaves, so a lock or crash cannot repeat it.
@@ -607,7 +624,10 @@ async fn push<M: Mailbox>(
                     }
                 };
                 match timeout(CALL_LIMIT, sent).await.unwrap_or(Written::Unknown) {
-                    Written::Done => db.ask(move |store| store.resolve(scope, id)).await?,
+                    Written::Done => {
+                        db.ask(move |store| store.resolve(scope, id)).await?;
+                        moved |= matches!(wish, Some(Wish::Move(_)));
+                    }
                     Written::Refused(why) => {
                         db.ask(move |store| store.refuse(scope, id, why)).await?;
                     }
@@ -652,7 +672,10 @@ async fn push<M: Mailbox>(
                     }
                 };
                 match call(happened).await {
-                    Ok(Some(true)) => db.ask(move |store| store.resolve(scope, id)).await?,
+                    Ok(Some(true)) => {
+                        db.ask(move |store| store.resolve(scope, id)).await?;
+                        moved |= matches!(wish, Wish::Move(_));
+                    }
                     Ok(Some(false)) => {}
                     Ok(None) => {
                         db.ask(move |store| store.refuse(scope, id, Refusal::Gone))
@@ -666,15 +689,15 @@ async fn push<M: Mailbox>(
             }
         }
     }
-    Ok(None)
+    Ok((None, moved))
 }
 
 fn left(until: Duration) -> Duration {
     until.saturating_sub(since_1970())
 }
 
-/// One folder with invented messages. Nothing but the user changes them.
-/// The trash is only a name.
+/// One folder with invented messages and three mailboxes, as with JMAP. Nothing but the user
+/// changes them.
 pub struct Synthetic {
     /// Subject and text of the newest one.
     body: &'static str,
@@ -729,7 +752,10 @@ impl Synthetic {
             subject,
             received: 1_798_000_000 - i64::from(n) * 47 * 60 - shift as i64 * 60,
         };
-        let mut marks = Marks::default();
+        let mut marks = Marks {
+            mailboxes: ["inbox".to_owned()].into(),
+            ..Marks::default()
+        };
         if n % 3 == 1 {
             marks.flags.insert("$seen".into());
         }
@@ -774,16 +800,14 @@ impl Mailbox for Synthetic {
         })
     }
 
-    async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>, Failure> {
-        let place = |remote: &str, name: &str, role: &str| Place {
-            remote: remote.into(),
+    async fn mailboxes(&mut self, _: &str) -> Result<Vec<Place>, Failure> {
+        let places = [("inbox", "Inbox"), ("archive", ARCHIVE), ("trash", "Trash")];
+        let place = |(role, name): (&str, &str)| Place {
+            remote: role.into(),
             name: name.into(),
             role: Some(role.into()),
         };
-        Ok(vec![
-            place("", folder, "inbox"),
-            place("trash", "Trash", Goal::Trash.role()),
-        ])
+        Ok(places.map(place).into())
     }
 
     async fn write(&mut self, _: &str, change: &Mutation) -> Written {

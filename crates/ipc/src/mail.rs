@@ -12,9 +12,10 @@ use std::{
 /// The flags that a program may change.
 pub const SEEN: &str = "$seen";
 pub const STARRED: &str = "$flagged";
-/// Where a program may move a message.
+/// Where a program may move a message. To the inbox only from the trash.
 pub const ARCHIVE: &str = "archive";
 pub const TRASH: &str = "trash";
+pub const INBOX: &str = "inbox";
 
 /// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
 const ANSWER: usize = 8 * 1024 * 1024;
@@ -101,7 +102,7 @@ pub struct Row {
 pub enum Moved {
     /// It is sent soon, and can be taken back until then.
     Stored,
-    /// The message is not there any more.
+    /// The message is not there any more, or cannot go there from where it is.
     Gone,
     /// The account has this many folders for it, and not one.
     NoFolder(u64),
@@ -240,7 +241,7 @@ impl Mail {
         number(answer["stored"].as_bool())
     }
 
-    /// Moves a message to [`ARCHIVE`] or [`TRASH`].
+    /// Moves a message to [`ARCHIVE`], [`TRASH`] or [`INBOX`].
     pub fn relocate(&mut self, row: &Row, to: &str) -> io::Result<Moved> {
         let answer = self.get(
             &json!({"ask":"move","account":row.account,"folder":row.folder,
@@ -254,7 +255,19 @@ impl Mail {
         })
     }
 
-    /// Takes back a move. False if it was sent already.
+    /// Deletes a message for good. It has to be in the trash and in no other mailbox.
+    pub fn destroy(&mut self, row: &Row) -> io::Result<Moved> {
+        let answer = self.get(
+            &json!({"ask":"destroy","account":row.account,"folder":row.folder,
+            "remote":row.remote}),
+        )?;
+        Ok(match number(answer["stored"].as_bool())? {
+            true => Moved::Stored,
+            false => Moved::Gone,
+        })
+    }
+
+    /// Takes back a move or a deletion. False if it was sent already.
     pub fn take_back(&mut self, row: &Row) -> io::Result<bool> {
         let answer = self.get(
             &json!({"ask":"undo","account":row.account,"folder":row.folder,
@@ -328,6 +341,7 @@ mod tests {
             json!({"stored":false}),
             json!({"stored":false,"folders":0}),
             json!({"undone":false}),
+            json!({"stored":true}),
         ]);
         let rows = mail.rows(&[1]).unwrap();
         assert_eq!(
@@ -349,9 +363,12 @@ mod tests {
             assert_eq!(mail.relocate(&rows[0], TRASH).unwrap(), expected);
         }
         assert!(!mail.take_back(&rows[0]).unwrap());
+        assert_eq!(mail.destroy(&rows[0]).unwrap(), Moved::Stored);
         let asked = server.join().unwrap().split_off(6);
         let mut named = json!({"ask":"undo","account":2,"folder":3,"remote":"r"});
         assert_eq!(asked[4], named);
+        named["ask"] = json!("destroy");
+        assert_eq!(asked[5], named);
         (named["ask"], named["to"]) = (json!("move"), json!("trash"));
         assert_eq!(asked[1], named);
         let expected = json!({"ask":"flag","account":2,"folder":3,"remote":"r",

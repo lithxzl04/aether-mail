@@ -1597,6 +1597,154 @@ fn a_message_goes_to_the_folder_that_the_server_marks_or_that_has_the_name() {
 }
 
 #[test]
+fn a_message_in_the_trash_goes_back_to_the_inbox() {
+    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Trash) \"/\" Bin\r\n";
+    let mut script = with_folders(list);
+    script.extend([
+        ("SELECT Bin", selected(5, 10, None, "")),
+        // Or another program could remove it there.
+        (UNMARK, "TAG OK done\r\n".into()),
+        ("UID MOVE 7 INBOX", MOVED.into()),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        imap.folders().await.unwrap();
+        let written = imap.relocate("Bin", &moving("5/7", Goal::Inbox)).await;
+        assert_eq!(written, Written::Done);
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+const MARK: &str = "UID STORE 7 +FLAGS.SILENT (\\Deleted)";
+const UNMARK: &str = "UID STORE 7 -FLAGS.SILENT (\\Deleted)";
+
+#[test]
+fn only_what_is_in_the_trash_is_removed_and_nothing_else_with_it() {
+    const LOOK: &str = "UID FETCH 7 (UID FLAGS)";
+    const OK: &str = "TAG OK done\r\n";
+    const REMOVE: (&str, &str) = ("UID EXPUNGE 7", "* 1 EXPUNGE\r\nTAG OK done\r\n");
+    let forbidden = || Written::Refused(Refusal::Forbidden);
+    let lost = || Written::NotSent(Failure::Interrupted);
+    // Where it is, what the client sends there, and the outcome.
+    type Case = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        Written,
+    );
+    let cases: [Case; 7] = [
+        ("Bin", &[(MARK, OK), REMOVE, (LOOK, OK)], Written::Done),
+        (
+            "Bin",
+            &[
+                (MARK, OK),
+                ("UID EXPUNGE 7", OK),
+                (
+                    LOOK,
+                    "* 1 FETCH (UID 7 FLAGS (\\Deleted))\r\nTAG OK done\r\n",
+                ),
+            ],
+            Written::Unknown,
+        ),
+        // The mark must not stay, or another program would remove it.
+        (
+            "Bin",
+            &[
+                (MARK, OK),
+                ("UID EXPUNGE 7", "TAG NO never\r\n"),
+                (UNMARK, OK),
+            ],
+            forbidden(),
+        ),
+        ("Bin", &[(MARK, "TAG NO never\r\n")], forbidden()),
+        // Marking removes nothing, so it can be done again.
+        ("Bin", &[(MARK, "")], lost()),
+        (
+            "Bin",
+            &[(MARK, OK), ("UID EXPUNGE 7", "")],
+            Written::Unknown,
+        ),
+        ("INBOX", &[], Written::Refused(Refusal::Unsupported)),
+    ];
+    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Trash) \"/\" Bin\r\n";
+    for (n, (folder, commands, expected)) in cases.into_iter().enumerate() {
+        let mut script = with_folders(list);
+        if !commands.is_empty() {
+            script.push(("SELECT Bin", selected(42, 10, None, "")));
+        }
+        let ends = commands.last().is_some_and(|(_, answer)| answer.is_empty());
+        script.extend(
+            commands
+                .iter()
+                .map(|(c, answer)| (*c, (*answer).to_owned())),
+        );
+        if !ends {
+            script.push((END, String::new()));
+        }
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            let written = imap.relocate(folder, &moving("42/7", Goal::Nowhere)).await;
+            assert_eq!(written, expected, "{n}");
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+
+    // A server that can only remove everything that is marked.
+    let mut script = with_folders(list);
+    // The second list counts, after the login.
+    let mut offers = script.iter_mut();
+    let offer = offers.rfind(|(command, _)| *command == "CAPABILITY");
+    offer.unwrap().1 = "* CAPABILITY IMAP4rev1 MOVE\r\nTAG OK done\r\n".into();
+    script.push((END, String::new()));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        imap.folders().await.unwrap();
+        let written = imap.relocate("Bin", &moving("42/7", Goal::Nowhere)).await;
+        assert_eq!(written, Written::Refused(Refusal::Unsupported));
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn folder_names_are_readable() {
+    let names = [
+        ("Entw&APw-rfe", "Entwürfe"),
+        ("Tom &- Jerry", "Tom & Jerry"),
+        // From RFC 3501.
+        ("~peter/mail/&U,BTFw-/&ZeVnLIqe-", "~peter/mail/台北/日本語"),
+        ("&2D3cSw-", "👋"),
+        // A server that does not follow the rule.
+        ("Größe", "Größe"),
+        ("R&D", "R&D"),
+        ("R&D-Team", "R&D-Team"),
+        ("&2D0-", "&2D0-"),
+        ("&AP-x&AOQ-", "&AP-xä"),
+    ];
+    let list: String = names
+        .iter()
+        .map(|(name, _)| format!("* LIST () \"/\" {{{}}}\r\n{name}\r\n", name.len()))
+        .collect();
+    let mut script = with_folders(&list);
+    script.push((END, String::new()));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let folders = imap.folders().await.unwrap();
+        for (name, expected) in names {
+            // The adapter keeps using the server's name.
+            assert!(folders.iter().any(|folder| folder == name), "{name}");
+            let places = imap.mailboxes(name).await.unwrap();
+            assert_eq!(places[0].name, expected);
+        }
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_new_archive_is_made_once_and_mailboxes_have_their_roles() {
     let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Sent) \"/\" Out\r\n";
     let mut script = with_folders(list);

@@ -4,8 +4,8 @@
 mod mail;
 
 pub use mail::{
-    ARCHIVE, Mail, Mailbox, Mailboxes, Moved, Order, Refused, Row, SEEN, STARRED, TRASH, receive,
-    send,
+    ARCHIVE, INBOX, Mail, Mailbox, Mailboxes, Moved, Order, Refused, Row, SEEN, STARRED, TRASH,
+    receive, send,
 };
 
 use rustix::{net::sockopt::socket_peercred, process::geteuid};

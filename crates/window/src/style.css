@@ -7,17 +7,18 @@
 @define-color on-accent #282828;
 @define-color error #fb4934;
 
-window, listview, textview, textview text { background: @surface; color: @text; }
-listview row { min-height: 26px; padding: 0 12px; border-radius: 0; }
-listview row:hover { background: @raised; }
-listview row:selected { background: @accent; color: @on-accent; }
-listview row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
+window, listview, list, textview, textview text { background: @surface; color: @text; }
+listview row, list row { min-height: 26px; padding: 0 12px; border-radius: 0; }
+listview row:hover, list row:hover { background: @raised; }
+listview row:selected, list row:selected { background: @accent; color: @on-accent; }
+listview row:focus-visible, list row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
 .unread { font-weight: bold; }
 .quiet, .hints { color: @quiet; }
 .star { color: @accent; }
-listview row:selected .quiet, listview row:selected .star { color: @on-accent; }
+row:selected .quiet, row:selected .star { color: @on-accent; }
 .hints, .notice { background: @raised; padding: 3px 12px; }
 .hints.said { color: @text; }
+.heading { padding: 6px 12px; font-weight: bold; background: @raised; }
 .header { padding: 12px; background: @raised; }
 .subject { font-size: 1.2em; font-weight: bold; }
 .title { font-size: 1.4em; font-weight: bold; }

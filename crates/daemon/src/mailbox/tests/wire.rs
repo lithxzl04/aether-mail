@@ -969,7 +969,7 @@ fn a_moved_message_leaves_the_inbox_and_a_missing_archive_is_made() {
     let archive = json!([{"id":"arch","name":"Archive","role":null,"parentId":null}]);
     let made = |answer: Value| reply("Mailbox/set", answer);
     let unsupported = Written::Refused(Refusal::Unsupported);
-    let to_archive = |id: &str| json!({"mailboxIds/inbox":null,(format!("mailboxIds/{id}")):true});
+    let to_archive = |id: &str| json!({"mailboxIds/inbox":null,"mailboxIds/bin":null,(format!("mailboxIds/{id}")):true});
     // Where to, the answers after the first list, the outcome, and the patch that was sent.
     let cases = [
         (
@@ -978,6 +978,13 @@ fn a_moved_message_leaves_the_inbox_and_a_missing_archive_is_made() {
             vec![moved()],
             Written::Done,
             Some(json!({"mailboxIds":{"bin":true}})),
+        ),
+        (
+            Goal::Inbox,
+            json!([]),
+            vec![moved()],
+            Written::Done,
+            Some(json!({"mailboxIds/bin":null,"mailboxIds/inbox":true})),
         ),
         (
             Goal::Archive,
@@ -1052,11 +1059,113 @@ fn a_moved_message_leaves_the_inbox_and_a_missing_archive_is_made() {
 }
 
 #[test]
+fn only_what_is_still_in_the_trash_and_nowhere_else_is_destroyed() {
+    let at = |places: Value| get(json!([{"id":"A","mailboxIds":places}]));
+    let bin = || at(json!({"bin":true}));
+    let done = |answer: Value| reply("Email/set", answer);
+    let changed = || reply("error", json!({"type":"stateMismatch"}));
+    let mut gone = get(json!([]));
+    gone["methodResponses"][0][1]["notFound"] = json!(["A"]);
+    let lost = || json!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{");
+    let conflict = || Written::Refused(Refusal::Conflict);
+    // The answers, the outcome, and how often a removal was sent.
+    let cases = [
+        (
+            vec![bin(), done(json!({"newState":"n","destroyed":["A"]}))],
+            Written::Done,
+            1,
+        ),
+        // Somebody took it out of the trash, or it is somewhere else too.
+        (vec![at(json!({"inbox":true}))], conflict(), 0),
+        (vec![at(json!({"bin":true,"l":true}))], conflict(), 0),
+        // Also between the two requests.
+        (
+            vec![bin(), changed(), at(json!({"inbox":true}))],
+            conflict(),
+            1,
+        ),
+        (
+            vec![bin(), changed(), bin(), changed(), bin(), changed()],
+            Written::NotSent(Failure::Interrupted),
+            3,
+        ),
+        (vec![gone], Written::Done, 0),
+        (vec![lost()], Written::NotSent(Failure::Interrupted), 0),
+        (vec![bin(), lost()], Written::Unknown, 1),
+        (
+            vec![
+                bin(),
+                done(json!({"newState":"n","notDestroyed":{"A":{"type":"forbidden"}}})),
+            ],
+            Written::Refused(Refusal::Forbidden),
+            1,
+        ),
+        (
+            vec![bin(), done(json!({"newState":"n","destroyed":["B"]}))],
+            Written::Unknown,
+            1,
+        ),
+    ];
+    run(async {
+        for (n, (answers, expected, sent)) in cases.into_iter().enumerate() {
+            let mut responses = vec![session(3), boxes(&json!([]))];
+            responses.extend(answers);
+            let (mut jmap, server) = peer(responses).await;
+            jmap.folders().await.unwrap();
+            jmap.mailboxes("a").await.unwrap();
+            let (id, to) = ("a/A".into(), Goal::Nowhere);
+            let written = jmap.relocate("a", &Move { id, to }).await;
+            assert_eq!(written, expected, "{n}");
+            let calls = server.await.unwrap();
+            let removals = calls.iter().filter(|call| call[0] == "Email/set");
+            let removals: Vec<_> = removals.map(|call| &call[1]).collect();
+            assert_eq!(removals.len(), sent, "{n}");
+            for args in removals {
+                let only = json!({"accountId":"a","ifInState":"later","destroy":["A"]});
+                assert_eq!(*args, only, "{n}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_mailbox_inside_others_has_their_names_in_front() {
+    let more = json!([
+        {"id":"deep","name":"2026","role":null,"parentId":"old"},
+        {"id":"lost","name":"Lost","role":null,"parentId":"unknown"},
+        {"id":"x","name":"X","role":null,"parentId":"y"},
+        {"id":"y","name":"Y","role":null,"parentId":"x"},
+    ]);
+    run(async {
+        let (mut jmap, server) = peer(vec![session(3), boxes(&more)]).await;
+        jmap.folders().await.unwrap();
+        let places = jmap.mailboxes("a").await.unwrap();
+        let name = |id: &str| &*places.iter().find(|place| place.remote == id).unwrap().name;
+        for (id, expected) in [
+            ("l", "Label"),
+            ("old", "Label/Archive"),
+            ("deep", "Label/Archive/2026"),
+            ("lost", "Lost"),
+        ] {
+            assert_eq!(name(id), expected);
+        }
+        // A circle ends somewhere.
+        assert!(name("x").ends_with("X/Y/X"));
+        server.await.unwrap();
+    });
+}
+
+#[test]
 fn a_lost_move_is_looked_up_by_its_mailboxes() {
     let archive = json!([{"id":"arch","name":"Old","role":"archive","parentId":null}]);
     let cases = [
         (Goal::Archive, json!({"arch":true,"l":true}), true),
         (Goal::Archive, json!({"inbox":true,"arch":true}), false),
+        (Goal::Archive, json!({"arch":true,"bin":true}), false),
+        (Goal::Inbox, json!({"inbox":true,"l":true}), true),
+        (Goal::Inbox, json!({"bin":true,"l":true}), false),
+        (Goal::Nowhere, json!({"bin":true}), false),
+        (Goal::Nowhere, json!({"l":true}), false),
         (Goal::Trash, json!({"bin":true}), true),
         (Goal::Trash, json!({"bin":true,"l":true}), false),
         (Goal::Trash, json!({"inbox":true}), false),

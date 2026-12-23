@@ -85,7 +85,7 @@ impl Reader {
     }
 
     /// The messages of some mailboxes, newest first and each once, without those that are about to
-    /// be moved. Starts after `after`, and says where to go on if there may be more than `limit`.
+    /// leave them. Starts after `after`, and says where to go on if there may be more than `limit`.
     /// Unknown mailboxes are empty.
     pub fn order(
         &mut self,
@@ -103,7 +103,7 @@ impl Reader {
         let tx = self.db.transaction()?;
         let mut parts = Vec::new();
         let mut values = Vec::new();
-        for mailbox in mailboxes {
+        for &mailbox in &mailboxes {
             let visible: Option<i64> = tx
                 .prepare(
                     "SELECT visible FROM scope s JOIN mailbox b ON s.account=b.account
@@ -133,7 +133,7 @@ impl Reader {
         let next = spots.last().copied().filter(|_| spots.len() == limit);
         // One that is in several of the mailboxes.
         spots.dedup();
-        let hidden = hidden(&tx)?;
+        let hidden = hidden(&tx, &mailboxes)?;
         spots.retain(|(_, id)| !hidden.contains(id));
         Ok((spots, next))
     }

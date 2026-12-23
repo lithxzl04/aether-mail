@@ -1,5 +1,5 @@
 use aether_core::Scope;
-use aether_ipc::{ARCHIVE, Mail, Mailbox, Moved, Row, SEEN, STARRED, TRASH};
+use aether_ipc::{ARCHIVE, INBOX, Mail, Mailbox, Moved, Row, SEEN, STARRED, TRASH};
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
@@ -267,6 +267,8 @@ fn mail_is_read_until_the_next_lock() {
     assert!(mail.take_back(&rows[7]).unwrap());
     assert!(listed(&mut mail, &rows[7]));
     assert_eq!(mail.relocate(&rows[8], ARCHIVE).unwrap(), Moved::Stored);
+    // Only the trash has a way back to the inbox.
+    assert_eq!(mail.relocate(&rows[7], INBOX).unwrap(), Moved::Gone);
 
     // A lock ends both, also the one that waits.
     let mut revision = order.revision;

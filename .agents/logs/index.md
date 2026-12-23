@@ -372,3 +372,26 @@ T46 • 2026-12-23 • [Archiving and deleting](../design/moving-mail.md#built),
 **Deliberate faults** in a scratch copy each failed a test, 39 in all: 14 in the queue and what lists leave out, 6 in the waiting and in finding the folders, 11 in the IMAP adapter, 5 in the JMAP adapter, 2 in `mail.sock` and 1 in the window's selection.
 
 Not covered by a test: the window's keys, and a server that takes long to answer a move.
+
+T47 and T48 • 2026-12-23 • [Choosing a mailbox, back from the trash, and deleting for good](../design/deleting-for-good.md#built), ADR-0021 at base f5d34ce.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 172 tests. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 172 tests passed (8 core, 41 storage, 2 ipc, 6 window, 115 daemon, one storage measurement ignored).
+- `cargo audit --no-fetch` found no vulnerabilities, only the known chrono warning. No new package and no new feature. The schema is still v8.
+- Both steps worked at a local Dovecot and a local Stalwart ([D43](../research/protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart), [D44](../research/protocol-trials.md#d44--deleting-for-good-at-dovecot-and-stalwart)). The connection to Dovecot was also cut after each command of a deletion.
+
+**The real window** ran in sway without a screen, as in T44. At full width: the list of mailboxes, an empty trash, a deleted message that appears in the trash, back to the inbox, undo, the archive, and a lock that clears the names. At full and at half width: deleting for good from the list and from an open message, undo, undo when it was too late, and the trash after a lock. At half width the bottom line cut off the two keys that only the trash has. They come right after `M mailboxes` now.
+
+**Mistakes on the way:**
+
+- The first version of the move rules counted the trash as a mailbox that a message leaves when it goes there. A test found it.
+- A test used `inbox` as an example of a target that is refused. It is allowed now, so the example is `sent`.
+- The note about freed space in the profile first said that old pages stay. `secure_delete` overwrites them, and a test checks that it is on.
+
+**Deliberate faults** in a scratch copy, 38 in all. 37 failed a test:
+
+- 18 for the first step: 7 in the rules of a move and what lists leave out, 2 in the sync task, 3 in JMAP, 3 in the names of IMAP folders, 3 in the window.
+- 19 for deleting: 4 in the rules, 6 in JMAP, 7 in IMAP, 1 in `mail.sock` and 1 in the client.
+- **Not noticed:** leaving out the check that a message is in any mailbox at all. It has no effect, because the storage gives every message a mailbox. It stays, because the rule behind it would be true for none.
+
+Not covered by a test: the window's keys and sentences, and a message that is marked but whose removal is never confirmed at a real server.

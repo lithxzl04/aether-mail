@@ -542,8 +542,7 @@ impl Mailbox for Script {
 
 /// Looks at every folder.
 async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
-    let (state, _) = super::round(db, mailbox, true).await?;
-    Ok(state.unwrap())
+    Ok(super::round(db, mailbox, true).await?.state.unwrap())
 }
 
 /// Queues one change per payload, with IDs from 1.
@@ -857,27 +856,32 @@ fn a_move_waits_until_it_may_be_sent() {
             move_to_archive("a", HOLD).await,
             Ok(aether_storage::Asked::Stored)
         );
-        let (_, held) = super::round(&db, &mut script, false).await.unwrap();
-        assert!((HOLD / 2..=HOLD).contains(&held.unwrap()), "{held:?}");
+        let waits = super::round(&db, &mut script, false).await.unwrap();
+        let held = waits.held.unwrap();
+        assert!(
+            (HOLD / 2..=HOLD).contains(&held) && !waits.moved,
+            "{held:?}"
+        );
         let undo = |store: &mut Store| {
             let scope = store.bind(1, "INBOX")?;
             store.take_back(scope, "a")
         };
         assert_eq!(db.ask(undo).await, Ok(true));
-        assert_eq!(
-            super::round(&db, &mut script, false).await,
-            Ok((None, None))
-        );
+        let nothing = super::round(&db, &mut script, false).await.unwrap();
+        assert_eq!((nothing.held, nothing.moved), (None, false));
         assert!(sent().is_empty());
         // The clock was set back since.
         move_to_archive("a", HOLD * 9).await.unwrap();
-        assert_eq!(
-            super::round(&db, &mut script, false).await,
-            Ok((None, None))
-        );
+        let done = super::round(&db, &mut script, false).await.unwrap();
+        assert_eq!((done.held, done.moved), (None, true));
         assert_eq!(sent(), ["move a archive"]);
 
-        // The task wakes up for it.
+        // The task wakes up for it. Only prepared pages are counted.
+        let same = || Coverage::Delta {
+            cursor: "s1".into(),
+            more: false,
+        };
+        script.pages = (0..9).map(|_| page(same(), Vec::new())).collect();
         let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
         let task = tokio::spawn(task);
         while bench.states().is_empty() {
@@ -889,8 +893,21 @@ fn a_move_waits_until_it_may_be_sent() {
         while sent().len() < 2 {
             sleep(Duration::from_millis(5)).await;
         }
+        let took = start.elapsed();
+        // Then it looks at every folder, because the message is in another one now.
+        let pages = || {
+            let calls = calls.lock().unwrap();
+            let after = calls.iter().skip_while(|call| *call != "move b archive");
+            after.filter(|call| *call == "page").count()
+        };
+        let looked = async {
+            while pages() < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(POLL / 2, looked).await.expect("it waits");
         task.abort();
-        start.elapsed()
+        took
     });
     assert!((SETTLE * 19 / 10..POLL / 2).contains(&took), "{took:?}");
 }
@@ -974,11 +991,29 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
     let mut two = Two(Vec::new());
     run(async {
         queue(&db, &["+$seen a"]).await;
-        assert_eq!(super::round(&db, &mut two, false).await, Ok((None, None)));
+        assert!(
+            super::round(&db, &mut two, false)
+                .await
+                .unwrap()
+                .state
+                .is_none()
+        );
         assert_eq!(two.0, ["INBOX"]);
-        assert_eq!(super::round(&db, &mut two, false).await, Ok((None, None)));
+        assert!(
+            super::round(&db, &mut two, false)
+                .await
+                .unwrap()
+                .state
+                .is_none()
+        );
         assert_eq!(two.0, ["INBOX"]);
-        assert!(super::round(&db, &mut two, true).await.unwrap().0.is_some());
+        assert!(
+            super::round(&db, &mut two, true)
+                .await
+                .unwrap()
+                .state
+                .is_some()
+        );
         assert!(two.0.contains(&"Other".to_owned()));
     });
 }
