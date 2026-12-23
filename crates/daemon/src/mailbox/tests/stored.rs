@@ -56,7 +56,7 @@ fn one_session_holds_every_kind_of_account() {
         ("LIST \"\" *", list.into()),
         folder(),
         (
-            "UID FETCH 1:2 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "UID FETCH 1:2 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
             one,
         ),
         folder(),

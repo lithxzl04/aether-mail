@@ -19,6 +19,7 @@ use tokio::{
 
 pub mod imap;
 pub mod jmap;
+mod text;
 
 /// Time between looks at an account that is up to date.
 const POLL: Duration = Duration::from_secs(30);
@@ -122,6 +123,15 @@ pub enum Item {
 
 fn label(text: &str) -> String {
     text[..text.floor_char_boundary(LABEL)].to_owned()
+}
+
+/// The names and addresses of a From header, as `Name <address>`.
+fn sender<'a>(from: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let from = from.map(|(name, address)| match name.trim() {
+        "" => address.to_owned(),
+        name => format!("{name} <{address}>"),
+    });
+    label(&from.collect::<Vec<_>>().join(", "))
 }
 
 /// Changes by message ID. An ID carries the protocol epoch, such as `UIDVALIDITY/UID`.

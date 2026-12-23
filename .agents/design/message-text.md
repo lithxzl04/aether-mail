@@ -1,6 +1,6 @@
 # The text of a message • approved • 2026-12-23
 
-Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Nothing is built yet. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
+Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Step 1 of the [order of work](#order-of-work) is built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
 
 ## Problem
 
@@ -8,7 +8,7 @@ Only the invented accounts have mail that can be read. From a real server Aether
 
 |Server|Fetched now|Missing|
 |---|---|---|
-|IMAP|subject, still encoded (`=?utf-8?q?…?=`)|sender, time, text|
+|IMAP|subject, still encoded (`=?utf-8?q?…?=`), before step 1|sender, time, text|
 |JMAP|sender, subject, time and a short preview|text|
 
 So an IMAP message would open empty, and all of them sort last because they have no time.
@@ -73,6 +73,15 @@ I still recommend it, because with the other one Aether would have to write the 
 
 Schema v9 keeps the text apart from what the list needs, so a full scan does not throw it away. As with v8, accounts, waiting changes and outgoing mail stay, and **synced mail is deleted and fetched again,** because IMAP mail has no sender and no time in v8.
 
+**In detail** (worked out for step 2, not built yet):
+
+- **A table of its own for fetched texts,** named by account, folder and the server's ID. The row of a message can be replaced in a full scan, and today its text goes with it. With real mail every such scan would download everything again.
+- **What is still missing** is marked on the message, with an index over only those. So finding the newest one without a text costs the same in a small and in a large mailbox, and nothing once all are there.
+- **A text goes with its message.** When the last row of a message is deleted, a trigger deletes the text and its search entries, as today.
+- **Search covers both:** the subject from the start, and sender, subject and text once it was fetched.
+- **HTML goes after 90 days,** in the same small turns that remove old rows today. The time counts from when the server received the mail, or from when it was last fetched for reading.
+- **The old profile is kept for 7 days** as `profile.v8.db`, under the rules of [ADR-0014](../decisions/ADR-0014-migration-copy.md): it goes at once when an account is removed or its password changes, and mail that was waiting in it is never sent by itself. Version 8 had no such copy ([ADR-0018](../decisions/ADR-0018-reading-mail.md)).
+
 ### 6. Not part of this
 
 Showing HTML, saving attachments, and conversations. HTML is next and needs WebKitGTK, which is approved ([ADR-0017](../decisions/ADR-0017-user-interface.md)). Until then such mail shows its text.
@@ -85,7 +94,7 @@ Showing HTML, saving attachments, and conversations. HTML is next and needs WebK
 
 ## Order of work
 
-1. IMAP: sender, decoded subject and time in the list.
+1. IMAP: sender, decoded subject and time in the list. Done ([T50](../logs/index.md)).
 2. Schema v9 with the migration, and the queue for texts.
 3. Fetching and parsing with both adapters, and search over the text.
 4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments.

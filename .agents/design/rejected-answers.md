@@ -23,11 +23,11 @@ UID FETCH 1:9 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)
 - **It costs less.** Dovecot was not slower and sent about a quarter of the bytes.
 - The adapter takes the line apart itself: it removes the name, joins folded lines and cuts at 4 KiB. Encoded words stay encoded, as today.
 
-Sender and date can later come from the same request. K-9 and neomutt read their message lists this way.
+Sender and date can later come from the same request. K-9 and neomutt read their message lists this way. They do since [T50](../logs/index.md): the request asks for `INTERNALDATE` and `HEADER.FIELDS (FROM SUBJECT)` up to 8 KiB, and [mail-parser](../decisions/ADR-0022-message-text.md) reads the header instead of the adapter.
 
 ### 2. Read UID and flags from a rejected answer
 
-What is left are mostly flags. Zoho allows a tag called `(!)`, which IMAP does not. A small reader goes through the rejected bytes from the start and knows only `UID`, `FLAGS`, `MODSEQ` and a header with its length. It stops at anything else.
+What is left are mostly flags. Zoho allows a tag called `(!)`, which IMAP does not. A small reader goes through the rejected bytes from the start and knows only `UID`, `FLAGS`, `MODSEQ`, `INTERNALDATE` and a header with its length. It stops at anything else.
 
 A wrong UID is worse than none. In a comparison, the real message would count as deleted. So the UID counts only if
 

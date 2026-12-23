@@ -402,3 +402,14 @@ T49 • 2026-12-23 • The way back also from the archive, [addition to ADR-0021
 - In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 172 tests passed. The tests for the way back cover the archive too. `Cargo.lock` is unchanged, so the audit of T48 still holds.
 - It worked at a local Dovecot and a local Stalwart ([D43](../research/protocol-trials.md#d43--back-from-the-trash-at-dovecot-and-stalwart)), and in the real window: `i` in the archive, undo, and nothing in the inbox.
 - 4 deliberate faults each failed a test: no way back from the archive, one from every label, one that leaves the message in the archive with JMAP, and two commands on one key.
+
+T50 • 2026-12-23 • [Sender, subject and time of IMAP mail](../design/message-text.md#order-of-work), step 1 of ADR-0022 at base c11cb76.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 175 tests. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 175 tests passed.
+- `cargo audit --no-fetch` found no vulnerabilities, only the known chrono warning. **7 new packages:** `mail-parser` 1.0.6, `encodify` 1.0.3, `encoding_rs` 0.8.44, `hashify` 0.3.2, `core_detect` 1.0.0, `multiversion_no_op` 1.0.0 and `scopeguard` 1.2.0. The [notices of mail-parser](https://github.com/stalwartlabs/mail-parser/security/advisories) were read on this day: two, both fixed in this version.
+- A local Dovecot 2.4.5 with seven odd messages: encoded and unencoded names, Japanese, 900 senders, a subject of 15 kB, no names at all and a broken address. All were listed in the order of the server's time, with readable names. An address that cannot be read is left out.
+
+**What changed for existing mail:** two spaces in a folded subject become one, and signs that have no place in a list, such as NUL or a line break, become a space. Mail that is stored already gets its sender and time with schema v9.
+
+Not covered: a server that writes `INTERNALDATE` wrongly, except scripted, and any hosted provider.

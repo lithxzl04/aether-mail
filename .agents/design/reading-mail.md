@@ -80,7 +80,7 @@ The table of mailboxes costs time when mail is saved: 9.7 to 10.0 instead of 8.6
 ## Known limits
 
 - The whole order grows with the mailbox. A million messages would be around 10 MB and a third of a second for each update, by calculation.
-- IMAP messages have no sender and no time yet, so they sort last.
+- An IMAP message whose time the server writes wrongly sorts last. Others have sender and time since [T50](../logs/index.md).
 - A JMAP mailbox inside another shows only its own name. New names appear within 10 minutes.
 - Conversations are not part of this. They need more headers.
 - Changes are described [separately](changing-mail.md).

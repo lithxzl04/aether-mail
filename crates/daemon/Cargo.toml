@@ -23,6 +23,9 @@ tracing = { version = "0.1", default-features = false, features = ["max_level_of
 # See ADR-0007 for the TLS choices. Without the default features there is no builder,
 # native-tls, connection pool or lookup of the host name.
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+# Reads mail (ADR-0022). `cargo audit` does not know its security notices. They are on
+# https://github.com/stalwartlabs/mail-parser/security/advisories.
+mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
 rustix = { version = "1.1", features = ["event", "net", "process"] }
 # TLS for IMAP and JMAP (ADR-0011), with the features lettre already enables.
 rustls-native-certs = "0.8"

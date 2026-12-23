@@ -170,13 +170,13 @@ fn a_scan_resumes_after_its_last_uid_and_keeps_its_first_modseq() {
         mail(80, "", "cut off"),
     ];
     first.push((
-        "UID FETCH 1:99 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        "UID FETCH 1:99 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
         page.concat(),
     ));
     let mut second = hello(true);
     second.push((SELECT, selected(42, 101, Some(12), "")));
     second.push((
-        "UID FETCH 71:100 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        "UID FETCH 71:100 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
         mail(100, "", "new") + "TAG OK done\r\n",
     ));
     let (mut imap, server) = peer(vec![first, second]);
@@ -184,7 +184,7 @@ fn a_scan_resumes_after_its_last_uid_and_keeps_its_first_modseq() {
         let page = shown(imap.page("INBOX", Position::Start, 2).await).unwrap();
         assert_eq!(page.0, "part 42 9 71 0 0");
         // A keyword that looks like a system flag is not taken for one.
-        let first = r#"42/3 put hello  again {"$seen", "$work"}"#;
+        let first = r#"42/3 put hello again {"$seen", "$work"}"#;
         assert_eq!(page.1, [first, "42/70 put  {}"]);
         // The third message was read but not returned, and then the connection ended.
         let from = Position::Resume("42 9 71 0 0");
@@ -208,7 +208,7 @@ fn a_split_report_keeps_the_old_cursor_until_its_last_page() {
     let mut whole = hello(true);
     whole.push((SINCE_9, selected(42, 21, Some(12), report)));
     whole.push((
-        "UID FETCH 10:20 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+        "UID FETCH 10:20 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
         mail(20, "", "new") + "TAG OK done\r\n",
     ));
     whole.push((
@@ -310,7 +310,8 @@ fn void_positions_expire_and_broken_answers_do_not_commit() {
     }
 }
 
-const TEXTS: &str = "UID FETCH 1:9 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)";
+const TEXTS: &str =
+    "UID FETCH 1:9 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)";
 const FLAGS: &str = "UID FETCH 1:9 (UID FLAGS)";
 
 /// A folder without modseq, in epoch 42.
@@ -392,7 +393,7 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
         // One is new, and the number fits.
         folder(12, 3),
         (
-            "UID FETCH 10:11 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "UID FETCH 10:11 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
             mail(11, "", "d") + "TAG OK done\r\n",
         ),
         // Aether changes a flag itself.
@@ -728,13 +729,50 @@ fn a_rejected_answer_keeps_what_can_be_read() {
         [
             r#"42/1 put tag {"$seen", "(!)"}"#,
             r#"42/2 put odd) UID 9 ( {"\\*", "a]b", "café"}"#,
-            "42/3 put a\u{fffd}b {}",
+            "42/3 put a b {}",
             "42/4 put (Aether could not read this message) {}",
             "42/5 put (Aether could not read this message) {}",
             r#"42/6 put (Aether could not read this message) {"$seen"}"#,
             r#"42/7 put "café" <a"b> \ {}"#,
         ]
     );
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_sender_and_the_time_come_with_the_subject() {
+    let text = header(
+        "From: =?utf-8?q?J=C3=BCrgen?= <j@example.test>\r\nSubject: =?utf-8?b?R3LDvMOfZQ==?=\r\n\r\n",
+    );
+    let line = |items: &str| format!("* 1 FETCH ({items} {text})\r\n");
+    const TIME: &str = "INTERNALDATE \"17-Jul-1996 02:44:25 -0700\"";
+    let answer = [
+        line(&format!("UID 1 FLAGS () {TIME}")),
+        // The library rejects these. (!) is no flag, and the last one has no time.
+        line(&format!("UID 2 {TIME} FLAGS ((!))")),
+        line(&format!("UID 3 FLAGS ((!)) {TIME}")),
+        line("UID 4 FLAGS () INTERNALDATE \"yesterday\""),
+        "TAG OK done\r\n".into(),
+    ];
+    let mut script = hello(true);
+    script.push((SELECT, selected(42, 10, Some(9), "")));
+    script.push((TEXTS, answer.concat()));
+    let (mut imap, server) = peer(vec![script]);
+    let page = run(imap.page("INBOX", Position::Start, 20)).unwrap();
+    let times = [837_596_665, 837_596_665, 837_596_665, 0];
+    assert_eq!(page.changes.len(), times.len());
+    for ((id, item), received) in page.changes.into_iter().zip(times) {
+        let Item::Put(text, envelope, _) = item else {
+            panic!("{id}");
+        };
+        let expected = Envelope {
+            sender: "Jürgen <j@example.test>".into(),
+            subject: "Grüße".into(),
+            received,
+        };
+        assert_eq!((&*text, envelope), ("Grüße", expected), "{id}");
+    }
     drop(imap);
     server.join().unwrap();
 }
@@ -810,7 +848,7 @@ fn a_changed_flag_on_a_placeholder_costs_no_scan() {
         counted(10, 9, 3),
         (FLAGS, list(&[(4, ""), (6, "\\Seen"), (8, "")])),
         (
-            "UID FETCH 6 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "UID FETCH 6 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
             "TAG OK done\r\n".into(),
         ),
         counted(10, 12, 3),
@@ -920,11 +958,11 @@ fn a_message_that_is_not_stored_is_fetched_and_one_that_is_not_sent_gets_a_place
         (FLAGS, list(&all)),
         // At most three changes in a page.
         (
-            "UID FETCH 1:3 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "UID FETCH 1:3 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
             list(&[(1, "")]),
         ),
         (
-            "UID FETCH 5:6,9 (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.4096>)",
+            "UID FETCH 5:6,9 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)",
             mail(6, "\\Seen", "new") + &mail(9, "", "new") + "TAG OK done\r\n",
         ),
         folder(10, 8),

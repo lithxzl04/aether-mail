@@ -2,7 +2,7 @@
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
     ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
-    Mutation, PAGE_BYTES, Place, Position, Refusal, Written, label, recognize, target,
+    Mutation, PAGE_BYTES, Place, Position, Refusal, Written, label, recognize, sender, target,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
@@ -122,18 +122,13 @@ fn marks(email: &Value) -> Result<Marks> {
     })
 }
 
-/// The addresses of a From header, as `Name <address>`. An unreadable one is left out, because the
-/// message counts without it.
-fn sender(from: &Value) -> String {
+/// An unreadable address is left out, because the message counts without it.
+fn from(from: &Value) -> String {
     let addresses = from.as_array().into_iter().flatten();
-    let addresses = addresses.filter_map(|from| {
-        let name = from["name"].as_str().map_or("", str::trim);
-        match (name, from["email"].as_str()?) {
-            ("", email) => Some(email.to_owned()),
-            (name, email) => Some(format!("{name} <{email}>")),
-        }
-    });
-    label(&addresses.collect::<Vec<_>>().join(", "))
+    sender(
+        addresses
+            .filter_map(|one| Some((one["name"].as_str().unwrap_or(""), one["email"].as_str()?))),
+    )
 }
 
 /// Three numbers of exactly these widths.
@@ -538,7 +533,7 @@ impl Session {
                     value => string(value)?,
                 };
                 let envelope = Envelope {
-                    sender: sender(&email["from"]),
+                    sender: from(&email["from"]),
                     subject: label(subject),
                     received: email["receivedAt"].as_str().and_then(unix).unwrap_or(0),
                 };

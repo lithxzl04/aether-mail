@@ -3,6 +3,7 @@
 use super::{
     ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
     Mutation, Place, Position, Refusal, Written, label, recognize, target,
+    text::{self, Header, time},
 };
 use crate::{
     outbox::since_1970,
@@ -57,8 +58,8 @@ const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// The same where the server says so itself, in case it leaves something out.
 const COMPARE_ANYWAY: Duration = Duration::from_secs(24 * 60 * 60);
 const INBOX: &str = "INBOX";
-/// Longer subjects are cut, so that a full page stays under the page cap.
-const SUBJECT: u32 = 4096;
+/// Longer senders and subjects together are cut, so that a full page stays under the page cap.
+const HEADER: u32 = 8192;
 /// The subject of a message whose own one cannot be read, so that it does not go missing.
 // shortcut: it stays until the folder is scanned again. Replace it when whole messages are read.
 const UNREADABLE: &str = "(Aether could not read this message)";
@@ -276,14 +277,39 @@ fn flag(name: &str) -> Option<Flag<'static>> {
 struct Message {
     uid: Option<u32>,
     flags: Option<BTreeSet<String>>,
-    subject: Option<String>,
+    header: Option<Header>,
+    /// When the server received it, in seconds since 1970.
+    received: Option<i64>,
     /// The answer could only be read in part.
     cut: bool,
 }
 
+/// What a list shows of a message, apart from its marks.
+struct Head {
+    header: Header,
+    received: i64,
+}
+
+impl Head {
+    fn unreadable() -> Self {
+        let subject = UNREADABLE.to_owned();
+        let sender = String::new();
+        Self {
+            header: Header { sender, subject },
+            received: 0,
+        }
+    }
+}
+
 impl Message {
+    /// `None` if the answer has no header. One that cannot be read counts as unreadable.
+    fn head(&mut self) -> Option<Head> {
+        let received = self.received.unwrap_or(0);
+        self.header.take().map(|header| Head { header, received })
+    }
+
     fn new(items: Vec1<MessageDataItem<'static>>) -> Self {
-        let (mut uid, mut flags, mut text) = (None, None, None);
+        let (mut uid, mut flags, mut header, mut received) = (None, None, None, None);
         for item in items {
             match item {
                 MessageDataItem::Uid(n) => uid = Some(n.get()),
@@ -294,9 +320,10 @@ impl Message {
                         FlagFetch::Recent => None,
                     })));
                 }
-                // Only the subject is ever asked for.
+                MessageDataItem::InternalDate(time) => received = Some(time.as_ref().timestamp()),
+                // Only the header is ever asked for.
                 MessageDataItem::BodyExt { data, .. } => {
-                    text = Some(subject(&data.into_option().unwrap_or_default()));
+                    header = Some(read(&data.into_option().unwrap_or_default()));
                 }
                 _ => {}
             }
@@ -304,7 +331,8 @@ impl Message {
         Self {
             uid,
             flags,
-            subject: text,
+            header,
+            received,
             cut: false,
         }
     }
@@ -319,7 +347,8 @@ impl Message {
         let mut this = Self {
             uid: None,
             flags: None,
-            subject: None,
+            header: None,
+            received: None,
             cut: true,
         };
         let mut sure = false;
@@ -339,7 +368,7 @@ impl Message {
                 // A stray bracket can end the list too early. A write that removes a flag would
                 // then look confirmed, so only a known item may follow.
                 let ends = |rest: &[u8]| {
-                    let next = [" UID ", " MODSEQ (", " BODY["];
+                    let next = [" UID ", " MODSEQ (", " BODY[", " INTERNALDATE \""];
                     let uid = usize::from(this.uid.is_some());
                     rest == b")\r\n" || next[uid..].iter().any(|item| after(rest, item).is_some())
                 };
@@ -353,10 +382,14 @@ impl Message {
                     })
             } else if let Some(text) = after(rest, "MODSEQ (") {
                 list(text).map(|(_, text)| text)
+            } else if let Some(text) = after(rest, "INTERNALDATE \"") {
+                let end = text.iter().position(|c| *c == b'"')?;
+                this.received = str::from_utf8(&text[..end]).ok().and_then(time);
+                Some(&text[end + 1..])
             } else if let Some(text) = after(rest, "BODY[") {
                 let (length, text) = length(text)?;
                 text.split_at_checked(length).map(|(header, text)| {
-                    this.subject = Some(subject(header));
+                    this.header = Some(read(header));
                     text
                 })
             } else {
@@ -416,22 +449,9 @@ fn length(text: &[u8]) -> Option<(usize, &[u8])> {
     Some((length as usize, after(rest, "}\r\n")?))
 }
 
-/// The subject in a header, without its folds. Empty if there is none.
-// shortcut: encoded words stay encoded. Decode them with the MIME parser that is chosen for
-// message bodies.
-fn subject(header: &[u8]) -> String {
-    let header = String::from_utf8_lossy(header).replace('\0', "\u{fffd}");
-    let mut lines = header.split('\n').map(|line| line.trim_end_matches('\r'));
-    let first = lines.find_map(|line| {
-        let (name, text) = line.split_once(':')?;
-        name.trim_end()
-            .eq_ignore_ascii_case("subject")
-            .then_some(text)
-    });
-    let folded = lines.take_while(|line| line.starts_with([' ', '\t']));
-    let text: String = first.into_iter().chain(folded).collect();
-    let text = text.trim();
-    text[..text.floor_char_boundary(SUBJECT as usize)].to_owned()
+/// A message is never left out because its header is unreadable.
+fn read(header: &[u8]) -> Header {
+    text::header(header).unwrap_or_else(|| Head::unreadable().header)
 }
 
 /// The first and last UID of a VANISHED range.
@@ -452,14 +472,16 @@ fn marks(flags: BTreeSet<String>) -> Marks {
     }
 }
 
-// shortcut: no sender and no time, so these messages sort last. Ask for them once the MIME parser
-// for message bodies is chosen, which can read their names.
-fn put(subject: String, flags: BTreeSet<String>) -> Item {
+fn put(head: Head, flags: BTreeSet<String>) -> Item {
+    let Head { header, received } = head;
+    let Header { sender, subject } = header;
+    let text = subject.clone();
     let envelope = Envelope {
-        subject: label(&subject),
-        ..Envelope::default()
+        sender,
+        subject,
+        received,
     };
-    Item::Put(subject, envelope, marks(flags))
+    Item::Put(text, envelope, marks(flags))
 }
 
 fn code_name(code: Option<&Code<'_>>) -> String {
@@ -484,20 +506,22 @@ fn done(body: &StatusBody<'_>) -> Result<()> {
 }
 
 /// Never `*`, which also matches the last message when the range is empty.
-fn fetch(first: u32, last: u32, subject: bool) -> Result<CommandBody<'static>> {
+fn fetch(first: u32, last: u32, header: bool) -> Result<CommandBody<'static>> {
     let uids = SequenceSet::try_from(first..=last).map_err(|_| Protocol)?;
-    fetch_set(uids, subject)
+    fetch_set(uids, header)
 }
 
-fn fetch_set(sequence_set: SequenceSet, subject: bool) -> Result<CommandBody<'static>> {
+fn fetch_set(sequence_set: SequenceSet, header: bool) -> Result<CommandBody<'static>> {
     let mut items = vec![MessageDataItemName::Uid, MessageDataItemName::Flags];
-    if subject {
+    if header {
+        items.push(MessageDataItemName::InternalDate);
         // Not ENVELOPE, which servers get wrong. A header comes with its length, so nothing in
         // it can pass for an answer.
-        let name = AString::try_from("SUBJECT").map_err(|_| Protocol)?;
+        let name = |name| AString::try_from(name).map_err(|_| Protocol);
+        let names = [name("FROM")?, name("SUBJECT")?];
         items.push(MessageDataItemName::BodyExt {
-            section: Some(Section::HeaderFields(None, Vec1::from(name))),
-            partial: Some((0, SUBJECT.try_into().map_err(|_| Protocol)?)),
+            section: Some(Section::HeaderFields(None, Vec1::unvalidated(names.into()))),
+            partial: Some((0, HEADER.try_into().map_err(|_| Protocol)?)),
             peek: true,
         });
     }
@@ -1035,12 +1059,12 @@ impl Connection {
         }
         while let Some(tag) = ahead.fetch.as_ref().filter(|_| changes.len() < limit) {
             match self.reply(tag).await? {
-                Reply::Message(message) => {
+                Reply::Message(mut message) => {
                     let new = |uid: &u32| (ahead.at.next..ahead.end).contains(uid);
-                    let subject = match message.subject {
-                        Some(subject) => subject,
+                    let head = match message.head() {
+                        Some(head) => head,
                         None if message.cut && message.uid.as_ref().is_some_and(new) => {
-                            UNREADABLE.to_owned()
+                            Head::unreadable()
                         }
                         // The server reports a change made just now. The next poll finds it,
                         // because `at` is older.
@@ -1057,7 +1081,7 @@ impl Connection {
                     if ahead.count_new {
                         ahead.at.count = ahead.at.count.saturating_add(1);
                     }
-                    changes.push((uid, put(subject, flags)));
+                    changes.push((uid, put(head, flags)));
                 }
                 Reply::End(end) => {
                     done(&end)?;
@@ -1091,15 +1115,15 @@ impl Connection {
     async fn texts(&mut self, wanted: BTreeMap<u32, BTreeSet<String>>) -> Result<Vec<(u32, Item)>> {
         let uids: Vec<_> = wanted.keys().copied().collect();
         let set = SequenceSet::try_from(uids.as_slice()).map_err(|_| Protocol)?;
-        let unread = |(uid, flags)| (uid, (UNREADABLE.to_owned(), flags));
+        let unread = |(uid, flags)| (uid, (Head::unreadable(), flags));
         let mut found: BTreeMap<_, _> = wanted.into_iter().map(unread).collect();
         self.run(fetch_set(set, true)?, |reply| {
-            if let Reply::Message(message) = reply
-                && let Some(subject) = message.subject
+            if let Reply::Message(mut message) = reply
+                && let Some(read) = message.head()
             {
                 let uid = message.uid.ok_or(Protocol)?;
-                let (text, flags) = found.get_mut(&uid).ok_or(Protocol)?;
-                *text = subject;
+                let (head, flags) = found.get_mut(&uid).ok_or(Protocol)?;
+                *head = read;
                 if !message.cut || message.flags.is_some() {
                     *flags = message.flags.ok_or(Protocol)?;
                 }
@@ -1107,7 +1131,7 @@ impl Connection {
             Ok(())
         })
         .await?;
-        let put = |(uid, (text, flags))| (uid, put(text, flags));
+        let put = |(uid, (head, flags))| (uid, put(head, flags));
         Ok(found.into_iter().map(put).collect())
     }
 

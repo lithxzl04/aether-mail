@@ -135,7 +135,7 @@ Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count comp
 - **With CONDSTORE alone,** `CHANGEDSINCE` reports changed flags. A comparison covers missing or decreasing modification sequence numbers, a report over 10,000 changes and the daily check ([D36](../research/protocol-trials.md#d36--dovecot-without-qresync)).
 - **With neither extension,** the folder is also compared after Aether changed a flag and every 10 minutes.
 
-The text is asked for as the subject header and not as ENVELOPE. The adapter [steps over](rejected-answers.md) a FETCH answer that the library rejects if its UID is certain, and over an odd `* FLAGS`. Any other rejected answer stops the folder.
+Sender and subject are asked for as header lines and not as ENVELOPE, together with the time the server received the message. The adapter [steps over](rejected-answers.md) a FETCH answer that the library rejects if its UID is certain, and over an odd `* FLAGS`. Any other rejected answer stops the folder.
 
 Rule 10 says that an EXPUNGE without a UID voids the scan. This adapter uses the sequence position only to adjust the expected count. The next report or comparison identifies the deletion. The scan is still published, and the deletion follows.
 
@@ -146,7 +146,7 @@ The driver changed with it. `NotSent(Expired)` resets the folder, which holds it
 Known limits, to settle before live accounts:
 
 - Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
-- The text is the subject only, cut at 4 KiB, with encoded words left encoded. That needs a MIME parser.
+- The text is the subject only, until [the rest](message-text.md) is built.
 - A placeholder stays until the folder is scanned again.
 - A rejected answer still stops its folder if it is not a FETCH or if its UID is not certain.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.
