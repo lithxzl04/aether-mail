@@ -3,8 +3,8 @@
 use super::{Bench, PAGE, Random, Server, converge, run};
 use crate::{
     mailbox::{
-        Batch, Body, Coverage, Db, Failure, Goal, Item, Mailbox, Move, Mutation, Place, Position,
-        Refusal, Stop, Written, imap::Imap, pull, push,
+        Batch, Body, Coverage, Db, Failure, File, Goal, Item, Mailbox, Move, Mutation, PIECE,
+        Piece, Place, Position, Refusal, Stop, TEXT_BYTES, Written, imap::Imap, pull, push,
     },
     outbox::since_1970,
     tls::{
@@ -823,6 +823,152 @@ fn the_beginning_of_messages_is_fetched() {
             let old = imap.bodies("INBOX", &ids.map(str::to_owned), 20).await;
             assert_eq!(old, Err(Failure::Expired));
         }
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+/// An answer to a question for a piece of message 3.
+fn piece(section: &str, from: usize, text: &str) -> String {
+    let length = text.len();
+    format!("* 1 FETCH (UID 3 BODY[{section}]<{from}> {{{length}}}\r\n{text})\r\nTAG OK done\r\n")
+}
+
+#[test]
+fn files_behind_a_long_one_are_found_by_asking_for_the_next_number() {
+    let begin = "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\r\ntext\r\n--m\r\n\
+        Content-Type: image/png; name=long.png\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    let begin = begin.to_owned() + &"QUJD".repeat(TEXT_BYTES as usize);
+    let begin = &begin[..TEXT_BYTES as usize];
+    let file = |name: &str| format!("Content-Type: a/b; name={name}\r\n\r\n");
+    let mut script = hello(true);
+    script.push((SELECT, selected(42, 10, Some(9), "")));
+    script.push((
+        "UID FETCH 3 (UID RFC822.SIZE BODY.PEEK[]<0.262144>)",
+        piece("", 0, begin).replace("UID 3", "UID 3 RFC822.SIZE 9000000"),
+    ));
+    let group = "Content-Type: multipart/mixed; boundary=g\r\n\r\n";
+    for (question, section, answer) in [
+        (
+            "UID FETCH 3 (UID BODY.PEEK[3.MIME]<0.8192>)",
+            "3.MIME",
+            group.to_owned(),
+        ),
+        (
+            "UID FETCH 3 (UID BODY.PEEK[3.1.MIME]<0.8192>)",
+            "3.1.MIME",
+            file("inner"),
+        ),
+        (
+            "UID FETCH 3 (UID BODY.PEEK[3.2.MIME]<0.8192>)",
+            "3.2.MIME",
+            String::new(),
+        ),
+        (
+            "UID FETCH 3 (UID BODY.PEEK[4.MIME]<0.8192>)",
+            "4.MIME",
+            file("last"),
+        ),
+    ] {
+        script.push((question, piece(section, 0, &answer)));
+    }
+    let none = "* 1 FETCH (UID 3 BODY[5.MIME] NIL)\r\nTAG OK done\r\n";
+    script.push(("UID FETCH 3 (UID BODY.PEEK[5.MIME]<0.8192>)", none.into()));
+    script.push((
+        "UID FETCH 4 (UID RFC822.SIZE BODY.PEEK[]<0.262144>)",
+        "TAG OK done\r\n".into(),
+    ));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let found = imap.files("INBOX", "42/0000000003").await.unwrap().unwrap();
+        let file = |file: File| {
+            assert_eq!((file.most, file.attachment.size), (9_000_000, None));
+            format!("{} {}", file.part, file.attachment.name)
+        };
+        let found: Vec<_> = found.into_iter().map(file).collect();
+        assert_eq!(
+            found,
+            ["base64 2 long.png", "none 3.1 inner", "none 4 last"]
+        );
+        assert_eq!(imap.files("INBOX", "42/0000000004").await, Ok(None));
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_file_goes_on_where_the_connection_broke() {
+    // Two signs of a group of four are left over at the end of the first piece.
+    let line = "QUJDREVG".repeat(9) + "\r\n";
+    let sent = line.repeat(PIECE / line.len() + 10);
+    let used = PIECE / line.len() * line.len() + (PIECE % line.len()) / 4 * 4;
+    assert_ne!(used, PIECE);
+    let start = || {
+        let mut script = hello(true);
+        script.push((SELECT, selected(42, 10, Some(9), "")));
+        script
+    };
+    let mut first = start();
+    let flags = "* 1 FETCH (UID 3 FLAGS (\\Seen))\r\n";
+    let question = "UID FETCH 3 (UID BODY.PEEK[2]<0.1024000>)";
+    first.push((question, flags.to_owned() + &piece("2", 0, &sent[..PIECE])));
+    let next: &str = format!("UID FETCH 3 (UID BODY.PEEK[2]<{used}.1024000>)").leak();
+    // The connection ends in the middle of the answer.
+    first.push((next, piece("2", used, &sent[used..])[..500].to_owned()));
+    let mut second = start();
+    // The library rejects the keyword.
+    let odd = piece("2", used, &sent[used..]).replace("UID 3", "UID 3 FLAGS ((!))");
+    second.push((next, odd));
+    // Another place than the one that was asked for, and more than was asked for.
+    second.push((next, piece("2", 0, "QUJD")));
+    let long = "* 1 FETCH (UID 3 BODY[2]<0> {1024001}\r\n";
+    let long = format!("{long}{})\r\nTAG OK done\r\n", "A".repeat(PIECE + 1));
+    let mut third = start();
+    third.push((question, long));
+    let mut fourth = start();
+    // There is no such part, and then no such message.
+    let missing = "UID FETCH 3 (UID BODY.PEEK[7]<0.1024000>)";
+    fourth.push((
+        missing,
+        "* 1 FETCH (UID 3 BODY[7] NIL)\r\nTAG OK done\r\n".into(),
+    ));
+    fourth.push((missing, "TAG OK done\r\n".into()));
+    let (mut imap, server) = peer(vec![first, second, third, fourth]);
+    run(async {
+        let id = "42/0000000003";
+        let begin = imap
+            .piece("INBOX", id, "base64 2", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((begin.next, begin.damaged), (Some(used as u64), false));
+        let broken = imap.piece("INBOX", id, "base64 2", used as u64).await;
+        assert_eq!(broken, Err(Failure::Interrupted));
+        imap.disconnect();
+        let end = imap.piece("INBOX", id, "base64 2", used as u64).await;
+        let end = end.unwrap().unwrap();
+        assert_eq!((end.next, end.damaged), (None, false));
+        let file = [begin.bytes, end.bytes].concat();
+        assert!(file == "ABCDEF".repeat(sent.len() / line.len() * 9).as_bytes());
+        for from in [used as u64, 0] {
+            let wrong = imap.piece("INBOX", id, "base64 2", from).await;
+            assert_eq!(wrong, Err(Failure::Protocol), "{from}");
+            imap.disconnect();
+        }
+        let empty = Piece {
+            bytes: Vec::new(),
+            next: None,
+            damaged: false,
+        };
+        assert_eq!(imap.piece("INBOX", id, "none 7", 0).await, Ok(Some(empty)));
+        assert_eq!(imap.piece("INBOX", id, "none 7", 0).await, Ok(None));
+        // Nothing is asked for these.
+        for (part, from) in [("none 7]", 0), ("none 7", 1 << 32)] {
+            let wrong = imap.piece("INBOX", id, part, from).await;
+            assert_eq!(wrong, Err(Failure::Protocol));
+        }
+        let old = imap.piece("INBOX", "41/0000000003", "none 7", 0).await;
+        assert_eq!(old, Err(Failure::Expired));
     });
     drop(imap);
     server.join().unwrap();

@@ -1,9 +1,11 @@
 //! Questions about mail, on mail.sock. Both directions carry JSON with its length in front, as
-//! four big-endian bytes.
+//! four big-endian bytes. Only the content of a file is not JSON. It follows its answer in the same
+//! way.
 use crate::{check_peer, invalid, read_until};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
+    net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
     time::{Duration, Instant},
@@ -20,11 +22,22 @@ pub const INBOX: &str = "inbox";
 /// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
 const ANSWER: usize = 8 * 1024 * 1024;
 
-pub fn send(mut socket: &UnixStream, message: &Value) -> io::Result<()> {
-    let body = message.to_string();
+/// Errors in an answer about a file: the connection to the server broke, so asking again can help,
+/// nobody could ask the server in time, the message or the file is gone, or the server's answer
+/// makes no sense.
+pub const INTERRUPTED: &str = "interrupted";
+pub const UNREACHABLE: &str = "unreachable";
+pub const GONE: &str = "gone";
+pub const PROTOCOL: &str = "protocol";
+
+pub fn send(socket: &UnixStream, message: &Value) -> io::Result<()> {
+    send_bytes(socket, message.to_string().as_bytes())
+}
+
+pub fn send_bytes(mut socket: &UnixStream, body: &[u8]) -> io::Result<()> {
     let length = u32::try_from(body.len()).map_err(|_| invalid())?;
     let mut frame = length.to_be_bytes().to_vec();
-    frame.extend_from_slice(body.as_bytes());
+    frame.extend_from_slice(body);
     socket.write_all(&frame)
 }
 
@@ -109,7 +122,7 @@ pub enum State {
     Unreadable,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Attachment {
     pub name: String,
     /// Its media type, such as `image/png`.
@@ -149,6 +162,42 @@ impl Row {
         let name = |row: &Self| (row.account, row.folder, row.remote.clone());
         name(self) == name(other)
     }
+}
+
+/// A file inside a message, as the server names it now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub attachment: Attachment,
+    /// How the daemon finds it.
+    part: String,
+    /// More bytes than this it cannot have.
+    pub most: u64,
+}
+
+pub struct Piece {
+    pub bytes: Vec<u8>,
+    /// Where to go on, or `None` after the last one. It is not a length.
+    pub next: Option<u64>,
+    /// Some of it could not be read.
+    pub damaged: bool,
+}
+
+/// Ends a connection when it is dropped, also while another thread waits for an answer on it.
+pub struct Stopper(UnixStream);
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        // It fails if the connection has ended already.
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+fn attachment(value: &Value) -> io::Result<Attachment> {
+    Ok(Attachment {
+        name: text(&value["name"])?,
+        kind: text(&value["kind"])?,
+        size: value["size"].as_u64(),
+    })
 }
 
 /// No text contains a NUL, which C libraries take for its end.
@@ -271,13 +320,7 @@ impl Mail {
                 _ => return Err(invalid()),
             },
             html: number(answer["html"].as_bool())?,
-            attachments: list(&answer["attachments"], |one| {
-                Ok(Attachment {
-                    name: text(&one["name"])?,
-                    kind: text(&one["kind"])?,
-                    size: one["size"].as_u64(),
-                })
-            })?,
+            attachments: list(&answer["attachments"], attachment)?,
         }))
     }
 
@@ -297,6 +340,40 @@ impl Mail {
         let question = json!({"ask":"fetch","account":row.account,"folder":row.folder,
             "remote":row.remote});
         self.get(&question).map(drop)
+    }
+
+    /// All files in a message. The daemon asks the server, so this can take minutes.
+    pub fn files(&mut self, row: &Row) -> io::Result<Vec<File>> {
+        let question = json!({"ask":"files","account":row.account,"folder":row.folder,
+            "remote":row.remote});
+        let answer = self.ask(&question, None)?;
+        list(&answer["files"], |file| {
+            Ok(File {
+                attachment: attachment(file)?,
+                part: file["part"].as_str().ok_or_else(invalid)?.to_owned(),
+                most: number(file["most"].as_u64())?,
+            })
+        })
+    }
+
+    /// A piece of a file, from the beginning with 0. It can take minutes too. After an
+    /// [`INTERRUPTED`] the same one can be asked for again.
+    pub fn piece(&mut self, row: &Row, file: &File, from: u64) -> io::Result<Piece> {
+        let question = json!({"ask":"piece","account":row.account,"folder":row.folder,
+            "remote":row.remote,"part":file.part,"from":from});
+        let answer = self.ask(&question, None)?;
+        let next = &answer["next"];
+        Ok(Piece {
+            next: (!next.is_null())
+                .then(|| number(next.as_u64()))
+                .transpose()?,
+            damaged: number(answer["damaged"].as_bool())?,
+            bytes: receive(&mut self.0, ANSWER, Some(Duration::from_secs(15)))?,
+        })
+    }
+
+    pub fn stopper(&self) -> io::Result<Stopper> {
+        self.0.try_clone().map(Stopper)
     }
 
     /// Sets or clears [`SEEN`] or [`STARRED`]. The daemon keeps the change until the server has
@@ -389,6 +466,54 @@ mod tests {
         let after: Vec<_> = server.join().unwrap();
         let after: Vec<_> = after.iter().map(|question| &question["after"]).collect();
         assert_eq!(after, [&json!(null), &json!([50, 8]), &json!([40, 7])]);
+    }
+
+    #[test]
+    fn a_file_is_read_in_pieces_until_someone_stops_it() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut mail = Mail(client);
+        let row = Row {
+            id: 1,
+            account: 2,
+            folder: 3,
+            remote: "r".into(),
+            sender: String::new(),
+            subject: String::new(),
+            received: 0,
+            flags: Vec::new(),
+        };
+        let stopper = mail.stopper().unwrap();
+        let talk = thread::spawn(move || {
+            let hear = |server: &mut UnixStream| -> Value {
+                serde_json::from_slice(&receive(server, 1024, None).unwrap()).unwrap()
+            };
+            let mut asked = vec![hear(&mut server)];
+            let file = json!({"name":"a\0","kind":"b","size":null,"part":"p 1","most":9});
+            send(&server, &json!({"files":[file]})).unwrap();
+            for (next, damaged) in [(json!(5), true), (json!(null), false)] {
+                asked.push(hear(&mut server));
+                send(&server, &json!({"next":next,"damaged":damaged})).unwrap();
+                send_bytes(&server, b"\0\xff").unwrap();
+            }
+            hear(&mut server);
+            drop(stopper);
+            asked
+        });
+        let files = mail.files(&row).unwrap();
+        assert_eq!(
+            (&*files[0].attachment.name, files[0].most),
+            ("a\u{fffd}", 9)
+        );
+        for (from, next, damaged) in [(0, Some(5), true), (5, None, false)] {
+            let piece = mail.piece(&row, &files[0], from).unwrap();
+            assert_eq!((&*piece.bytes, piece.next), (&b"\0\xff"[..], next));
+            assert_eq!(piece.damaged, damaged);
+        }
+        assert!(mail.piece(&row, &files[0], 0).is_err());
+        let asked = talk.join().unwrap();
+        let expected = json!({"ask":"piece","account":2,"folder":3,"remote":"r","part":"p 1",
+            "from":5});
+        assert_eq!(asked[2], expected);
     }
 
     #[test]

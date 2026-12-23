@@ -871,6 +871,29 @@ impl<F: FnMut(&[String]) -> Bodies + Send + 'static> Mailbox for Shelf<F> {
         unreachable!()
     }
 
+    /// The connection breaks at the second piece the first time.
+    async fn piece(
+        &mut self,
+        folder: &str,
+        id: &str,
+        part: &str,
+        from: u64,
+    ) -> Result<Option<Piece>, Failure> {
+        sleep(Duration::from_millis(20)).await;
+        let call = format!("piece {folder} {id} {part} {from}");
+        let mut calls = self.calls.lock().unwrap();
+        let known = calls.contains(&call);
+        calls.push(call);
+        match from {
+            1 if !known => Err(Failure::Interrupted),
+            _ => Ok(Some(Piece {
+                bytes: vec![b'0' + from as u8],
+                next: (from < 3).then_some(from + 1),
+                damaged: false,
+            })),
+        }
+    }
+
     async fn bodies(&mut self, _: &str, ids: &[String], limit: u32) -> Bodies {
         sleep(Duration::from_millis(20)).await;
         let open = if limit == TEXT_BYTES { "" } else { "open " };
@@ -1061,6 +1084,85 @@ fn a_change_goes_before_the_remaining_texts() {
     let calls = calls.lock().unwrap();
     let place = calls.iter().position(|call| call == "write m01").unwrap();
     assert!(place <= 3 && calls.len() == 13, "{calls:?}");
+}
+
+#[test]
+fn a_file_takes_turns_with_changes_and_texts() {
+    let bench = Bench::new();
+    let (db, events) = (bench.db(1), bench.events());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let shelf = Shelf {
+        give: |ids: &[String]| Ok(ids.iter().map(body).collect()),
+        calls: calls.clone(),
+    };
+    let wishes = Arc::<Wishes>::default();
+    let (bell, mut rung) = UnixStream::pair().unwrap();
+    let ask = |scope, from| {
+        let (answer, answered) = oneshot::channel();
+        wishes.want(Want {
+            scope,
+            id: "m01".into(),
+            piece: Some(("p".into(), from)),
+            answer,
+            taken: Arc::default(),
+            bell: Bell(bell.try_clone().unwrap()),
+        });
+        answered
+    };
+    run(async {
+        let scope = list(&db, 90).await;
+        // Nobody waits for this one any more.
+        drop(ask(scope, 9));
+        let task = sync(1, shelf, events, wishes.clone(), None::<(Smtp, Outbox)>);
+        let task = tokio::spawn(task);
+        let (mut from, mut file, mut broken) = (0, Vec::new(), 0);
+        loop {
+            if from == 2 {
+                let star = Mutation {
+                    id: "m02".into(),
+                    flag: "$flagged".into(),
+                    on: true,
+                };
+                let star = move |store: &mut Store| store.set_flag(scope, &star);
+                db.ask(star).await.unwrap();
+                wishes.change();
+            }
+            let given = timeout(POLL / 2, ask(scope, from)).await;
+            match given.expect("no progress").unwrap() {
+                Ok(Some(Found::Piece(piece))) => {
+                    file.extend(piece.bytes);
+                    match piece.next {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
+                Err(Failure::Interrupted) => broken += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((&*file, broken), (&b"0123"[..], 1));
+        // Another account's folder, or one that is gone.
+        let other = Scope { account: 2, id: 1 };
+        assert_eq!(ask(other, 0).await, Ok(Ok(None)));
+        task.abort();
+    });
+    drop(bell);
+    let mut rings = Vec::new();
+    wishes.take_wanted();
+    std::io::Read::read_to_end(&mut rung, &mut rings).unwrap();
+    assert_eq!(rings.len(), 7);
+    let calls = calls.lock().unwrap();
+    let place = |call: &str| calls.iter().position(|other| other == call).unwrap();
+    assert!(
+        place("write m02") < place("piece INBOX m01 p 2"),
+        "{calls:?}"
+    );
+    let pieces = calls.iter().filter(|call| call.starts_with("piece"));
+    assert_eq!(pieces.count(), 5);
+    // The texts went on meanwhile.
+    let texts = |call: &&String| call.starts_with('m');
+    let between = &calls[place("piece INBOX m01 p 0")..place("piece INBOX m01 p 3")];
+    assert!(between.iter().any(|call| texts(&call)), "{calls:?}");
 }
 
 #[test]

@@ -59,12 +59,15 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"destroy","account":1,"folder":2,"remote":"…"}`|`stored`, as with `move`. Deletes for good. False if the message is gone or not only in the trash|
 |`{"ask":"undo","account":1,"folder":2,"remote":"…"}`|`undone`. False if the move or deletion was sent already|
 |`{"ask":"dismiss","last":9}`|`{}`. Forgets the refused changes up to that `last`|
+|`{"ask":"files","account":1,"folder":2,"remote":"…"}`|`files`, all attachments as the server has them now, with `name`, `kind`, `size` as above, `part` and `most`, the most bytes it can have|
+|`{"ask":"piece","account":1,"folder":2,"remote":"…","part":"…","from":0}`|`next` and `damaged`, and **then the content as a second answer:** its length in the same four bytes and at most 1000 KiB, not JSON. `next` is the `from` for the next piece, or null after the last one. `damaged` says that something in it could not be read|
 
 - `received` is in seconds since 1970, by the server's clock. 0 means unknown.
 - `change` blocks its connection, so a window uses a second one for it. The revision starts again with every unlock.
 - A number can be used again for another message. Ask again after every change. To change a message, name it with the `account`, `folder` and `remote` of its row.
 - `flags` contains changes that the server does not have yet. `order` leaves out messages that are about to leave all of its mailboxes.
 - While a move of a message waits, `flag` answers that it is gone.
-- Errors are `{"error":…}` with `locked` or `busy` (more than 4 connections) before the first question, and `invalid` or `storage` as an answer.
+- `files` and `piece` ask the server and can take over a minute, so a window uses a connection of its own for them. Closing it stops the download. `part` and `from` mean nothing to the client. `from` is not a length. A piece can be empty although more follows ([design](saving-attachments.md#built)).
+- Errors are `{"error":…}` with `locked` or `busy` (more than 8 connections) before the first question, and `invalid` or `storage` as an answer. `files` and `piece` can also answer `interrupted` (worth another try with the same `from`), `unreachable` (no connection to the server now), `gone` (not on the server any more) and `protocol` (an answer that makes no sense).
 
 A lock interrupts a running question, closes the second connection to the profile and ends every client's connection before it replies `locked`.

@@ -1,9 +1,10 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks,
-    Move, Mutation, Place, Position, Refusal, Written, label, recognize, target,
-    text::{self, Header, time},
+    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item, Mailbox,
+    Marks, Move, Mutation, PIECE, Piece, Place, Position, Refusal, TEXT_BYTES, Written, label,
+    recognize, target,
+    text::{self, ATTACHMENTS, Address, Behind, Found, Header, Part, time},
 };
 use crate::{
     outbox::since_1970,
@@ -22,7 +23,7 @@ use imap_next::{
             enable::CapabilityEnable,
             uidplus::{UidElement, UidSet},
         },
-        fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
+        fetch::{self, MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
         flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreResponse, StoreType},
         mailbox::Mailbox as Name,
         response::{Capability, Code, Data, GreetingKind, Status, StatusBody, StatusKind},
@@ -33,6 +34,7 @@ use imap_next::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     sync::Arc,
     time::Duration,
     vec::IntoIter,
@@ -281,6 +283,10 @@ struct Message {
     header: Option<Header>,
     /// The message itself, or its beginning.
     body: Option<Vec<u8>>,
+    /// A piece of one part or of its header, and where the piece starts.
+    part: Option<(u32, Vec<u8>)>,
+    /// How long the whole message is.
+    size: Option<u32>,
     /// When the server received it, in seconds since 1970.
     received: Option<i64>,
     /// The answer could only be read in part.
@@ -313,7 +319,7 @@ impl Message {
 
     fn new(items: Vec1<MessageDataItem<'static>>) -> Self {
         let (mut uid, mut flags, mut header, mut received) = (None, None, None, None);
-        let mut body = None;
+        let (mut body, mut part, mut size) = (None, None, None);
         for item in items {
             match item {
                 MessageDataItem::Uid(n) => uid = Some(n.get()),
@@ -330,6 +336,15 @@ impl Message {
                     data,
                     ..
                 } => body = data.into_option().map(Cow::into_owned),
+                MessageDataItem::BodyExt {
+                    section: Some(Section::Part(_) | Section::Mime(_)),
+                    origin,
+                    data,
+                } => {
+                    let data = data.into_option().unwrap_or_default().into_owned();
+                    part = Some((origin.unwrap_or(0), data));
+                }
+                MessageDataItem::Rfc822Size(n) => size = Some(n),
                 // No other section is ever asked for.
                 MessageDataItem::BodyExt { data, .. } => {
                     header = Some(read(&data.into_option().unwrap_or_default()));
@@ -342,6 +357,8 @@ impl Message {
             flags,
             header,
             body,
+            part,
+            size,
             received,
             cut: false,
         }
@@ -359,6 +376,8 @@ impl Message {
             flags: None,
             header: None,
             body: None,
+            part: None,
+            size: None,
             received: None,
             cut: true,
         };
@@ -397,13 +416,19 @@ impl Message {
                 let end = text.iter().position(|c| *c == b'"')?;
                 this.received = str::from_utf8(&text[..end]).ok().and_then(time);
                 Some(&text[end + 1..])
+            } else if let Some(text) = after(rest, "RFC822.SIZE ") {
+                number(text).map(|(size, text)| {
+                    this.size = Some(size);
+                    text
+                })
             } else if let Some(text) = after(rest, "BODY[") {
-                let whole = text.starts_with(b"]");
-                let (length, text) = length(text)?;
+                let first = *text.first()?;
+                let (origin, length, text) = length(text)?;
                 text.split_at_checked(length).map(|(data, text)| {
-                    match whole {
-                        true => this.body = Some(data.to_vec()),
-                        false => this.header = Some(read(data)),
+                    match first {
+                        b']' => this.body = Some(data.to_vec()),
+                        b'1'..=b'9' => this.part = Some((origin, data.to_vec())),
+                        _ => this.header = Some(read(data)),
                     }
                     text
                 })
@@ -449,19 +474,21 @@ fn list(text: &[u8]) -> Option<(&[u8], &[u8])> {
     (open == 0).then(|| (&text[..end], &text[end + 1..]))
 }
 
-/// The length of a header, and the header with all that follows. In quotes, a broken subject
+/// Where a piece starts, its length, and the piece with all that follows. In quotes, a broken subject
 /// could go on with a line that looks like an answer, so nothing after it could be trusted.
-fn length(text: &[u8]) -> Option<(usize, &[u8])> {
+fn length(text: &[u8]) -> Option<(u32, usize, &[u8])> {
     let end = text.iter().position(|c| *c == b']')?;
     let mut rest = &text[end + 1..];
-    if let Some(origin) = after(rest, "<") {
-        rest = after(number(origin)?.1, ">")?;
+    let mut origin = 0;
+    if let Some(text) = after(rest, "<") {
+        (origin, rest) = number(text)?;
+        rest = after(rest, ">")?;
     }
     if let Some(rest) = after(rest, " NIL").or(after(rest, " \"\"")) {
-        return Some((0, rest));
+        return Some((origin, 0, rest));
     }
     let (length, rest) = number(after(rest, " {")?)?;
-    Some((length as usize, after(rest, "}\r\n")?))
+    Some((origin, length as usize, after(rest, "}\r\n")?))
 }
 
 /// A message is never left out because its header is unreadable.
@@ -553,6 +580,11 @@ fn command(
         uid: true,
         modifiers: Vec::new(),
     }
+}
+
+fn at(address: &Address) -> Result<fetch::Part> {
+    let numbers = Vec1::try_from(address.clone()).map_err(|_| Protocol)?;
+    Ok(fetch::Part(numbers))
 }
 
 impl Connection {
@@ -1224,6 +1256,50 @@ impl Connection {
         })
     }
 
+    /// A piece of a message, or of a section of it. Without a section also the size of the message.
+    /// Empty if there is no such section, and `None` if the message is gone.
+    async fn section(
+        &mut self,
+        wanted: u32,
+        section: Option<Section<'static>>,
+        from: u32,
+        limit: u32,
+    ) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+        let whole = section.is_none();
+        let mut items = vec![MessageDataItemName::Uid];
+        if whole {
+            items.push(MessageDataItemName::Rfc822Size);
+        }
+        items.push(MessageDataItemName::BodyExt {
+            section,
+            partial: Some((from, limit.try_into().map_err(|_| Protocol)?)),
+            peek: true,
+        });
+        let set = SequenceSet::try_from(wanted..=wanted).map_err(|_| Protocol)?;
+        let mut found = None;
+        let each = |reply| {
+            // Others only say that something changed, which the next round finds out.
+            if let Reply::Message(message) = reply
+                && message.uid == Some(wanted)
+            {
+                let piece = match whole {
+                    true => message.body.map(|body| (from, body)),
+                    false => message.part,
+                };
+                if let Some((start, piece)) = piece {
+                    // From another place, the file would be put together wrongly.
+                    if start != from || piece.len() > limit as usize {
+                        return Err(Protocol);
+                    }
+                    found = Some((piece, message.size));
+                }
+            }
+            Ok(())
+        };
+        self.run(command(set, items), each).await?;
+        Ok(found)
+    }
+
     async fn ensure(&mut self, folder: &str, epoch: u32) -> Result<&Selected> {
         if self.selected.as_ref().is_none_or(|s| s.folder != folder) {
             self.select(folder, None).await?;
@@ -1738,6 +1814,78 @@ impl Mailbox for Imap {
         };
         connection.run(command(set, items), each).await?;
         Ok(found)
+    }
+
+    // Not from the server's own list of the parts. The library rejects all of it if one name in
+    // it is written wrongly (D46).
+    async fn files(&mut self, folder: &str, id: &str) -> Result<Option<Vec<File>>> {
+        let [epoch, uid] = uid(id).ok_or(Protocol)?;
+        let connection = self.connect().await?;
+        connection.ensure(folder, epoch).await?;
+        let begin = connection.section(uid, None, 0, TEXT_BYTES).await?;
+        let Some((begin, size)) = begin else {
+            return Ok(None);
+        };
+        let most = size.ok_or(Protocol)?.into();
+        let cut = begin.len() >= TEXT_BYTES as usize;
+        let Found {
+            mut files,
+            mut next,
+        } = text::files(&begin, cut).ok_or(Protocol)?;
+        // shortcut: one request for each part behind the beginning, so a message with many long
+        // files takes a while. Ask for several numbers at once if that shows.
+        for _ in 0..ATTACHMENTS {
+            let Some(address) = next.pop().filter(|_| files.len() < ATTACHMENTS) else {
+                break;
+            };
+            let section = Section::Mime(at(&address)?);
+            let header = connection.section(uid, Some(section), 0, HEADER).await?;
+            let Some((header, _)) = header else {
+                return Ok(None);
+            };
+            // There is no such part, so the level ends.
+            if header.is_empty() {
+                continue;
+            }
+            next.extend(text::beside(&address));
+            match text::behind(&header, address.clone()) {
+                Behind::File(attachment, part) => files.push((attachment, part)),
+                Behind::Group => next.push([address, vec![NonZeroU32::MIN]].concat()),
+                Behind::Unnamed => {}
+            }
+        }
+        let file = |(attachment, part): (_, Part)| File {
+            attachment,
+            part: part.token(),
+            most,
+        };
+        Ok(Some(files.into_iter().map(file).collect()))
+    }
+
+    async fn piece(
+        &mut self,
+        folder: &str,
+        id: &str,
+        part: &str,
+        from: u64,
+    ) -> Result<Option<Piece>> {
+        let [epoch, uid] = uid(id).ok_or(Protocol)?;
+        let part = Part::parse(part).ok_or(Protocol)?;
+        let start = u32::try_from(from).map_err(|_| Protocol)?;
+        let section = Section::Part(at(&part.address)?);
+        let connection = self.connect().await?;
+        connection.ensure(folder, epoch).await?;
+        let piece = connection.section(uid, Some(section), start, PIECE as u32);
+        let Some((piece, _)) = piece.await? else {
+            return Ok(None);
+        };
+        let last = piece.len() < PIECE;
+        let (bytes, used, damaged) = part.decode(&piece, last);
+        Ok(Some(Piece {
+            bytes,
+            next: (!last).then_some(from + used as u64),
+            damaged,
+        }))
     }
 
     fn disconnect(&mut self) {

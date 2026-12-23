@@ -1,9 +1,10 @@
 //! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks,
-    Move, Mutation, PAGE_BYTES, Parts, Place, Position, Refusal, Written, label, recognize, sender,
-    target, text,
+    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item, Mailbox,
+    Marks, Move, Mutation, PAGE_BYTES, PIECE, Parts, Piece, Place, Position, Refusal, Written,
+    label, recognize, sender, target,
+    text::{self, ATTACHMENTS},
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
@@ -23,6 +24,11 @@ mod submission;
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
+/// Gives files in pieces (RFC 9404).
+const BLOB: &str = "urn:ietf:params:jmap:blob";
+/// Where Fastmail keeps files. Its accounts may send the login there (ADR-0023).
+const FASTMAIL: &str = "fastmail.com";
+const FASTMAIL_FILES: &str = "fastmailusercontent.com";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
 pub(super) const PAGES_PER_ROUND: usize = 256;
 /// Longest answer. Some letters of a message take six bytes.
@@ -35,6 +41,8 @@ const DEPTH: usize = 10;
 /// How long the names of the mailboxes hold, unless a message is in one without a name. Asking
 /// in every round would double the requests of an idle account.
 const NAMES: Duration = Duration::from_secs(10 * 60);
+/// Bound on a file that comes as one answer. The caller reads it bit by bit.
+const DOWNLOAD: Duration = Duration::from_secs(24 * 60 * 60);
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -75,6 +83,21 @@ struct Session {
     max_request: usize,
     writable: bool,
     upload: Option<(String, u64)>,
+    /// The server has `Blob/get`.
+    blobs: bool,
+    /// The address for downloads, with gaps to fill in.
+    download: Option<String>,
+    running: Option<Download>,
+}
+
+/// A file that comes as one answer, because the server has no `Blob/get`.
+struct Download {
+    blob: String,
+    response: Response,
+    /// What was read and not handed out, and where that starts in the file.
+    held: Vec<u8>,
+    at: u64,
+    used: Instant,
 }
 
 fn id(s: &str) -> bool {
@@ -232,15 +255,19 @@ async fn exchange(request: RequestBuilder) -> Result<Value> {
     decode(send(request).await?).await
 }
 
-async fn decode(mut response: Response) -> Result<Value> {
+fn check(response: &Response) -> Result<()> {
     match response.status().as_u16() {
-        200 => {}
-        401 => return Err(LoginRefused),
-        403 => return Err(AccessLost),
-        429 | 503 => return Err(Paused(retry_after(response.headers()))),
-        500..=599 => return Err(Interrupted),
-        _ => return Err(Protocol),
+        200 => Ok(()),
+        401 => Err(LoginRefused),
+        403 => Err(AccessLost),
+        429 | 503 => Err(Paused(retry_after(response.headers()))),
+        500..=599 => Err(Interrupted),
+        _ => Err(Protocol),
     }
+}
+
+async fn decode(mut response: Response) -> Result<Value> {
+    check(&response)?;
     let headers = response.headers();
     if headers.contains_key(header::CONTENT_ENCODING)
         || response
@@ -360,6 +387,20 @@ pub(super) fn endpoint(home: &Url, base: &Url, value: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// The same for a download, which Fastmail has on a domain of its own.
+pub(super) fn download(home: &Url, base: &Url, value: &str) -> Result<Url> {
+    let url = base.join(value).map_err(|_| Protocol)?;
+    let within = |url: &Url, domain: &str| {
+        let start = url.domain().and_then(|host| host.strip_suffix(domain));
+        start.is_some_and(|start| start.is_empty() || start.ends_with('.'))
+    };
+    if within(home, FASTMAIL) && within(&url, FASTMAIL_FILES) {
+        let files = Url::parse(&format!("https://{FASTMAIL_FILES}")).map_err(|_| Protocol)?;
+        return endpoint(&files, &files, value);
+    }
+    endpoint(home, base, value)
+}
+
 impl Session {
     async fn discover(tls: &Arc<ClientConfig>, login: &Arc<Login>) -> Result<Self> {
         // Unlike IMAP and SMTP, all addresses of the host share the limit for connecting.
@@ -433,6 +474,10 @@ impl Session {
             max_request: positive("maxSizeRequest")? as usize,
             writable: !remote["isReadOnly"].as_bool().ok_or(Protocol)?,
             upload,
+            blobs: doc["capabilities"][BLOB].is_object()
+                && remote["accountCapabilities"][BLOB].is_object(),
+            download: doc["downloadUrl"].as_str().map(str::to_owned),
+            running: None,
         })
     }
 
@@ -444,6 +489,9 @@ impl Session {
                 return Err(AccessLost);
             }
             using.push(SUBMISSION);
+        }
+        if method.starts_with("Blob/") {
+            using.push(BLOB);
         }
         let body = json!({"using":using, "methodCalls":[[method,args,"0"]]}).to_string();
         if body.len() > self.max_request.min(PAGE_BYTES) {
@@ -507,6 +555,103 @@ impl Session {
             });
         }
         Ok(reply)
+    }
+
+    async fn blob(&mut self, blob: &str, from: u64) -> Result<Option<Piece>> {
+        let args = json!({"ids":[blob],"properties":["data:asBase64","size"],
+            "offset":from,"length":PIECE});
+        let reply = self.read("Blob/get", args).await?;
+        let Some([found]) = reply["list"].as_array().map(Vec::as_slice) else {
+            let gone = reply["notFound"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty());
+            return if gone { Ok(None) } else { Err(Protocol) };
+        };
+        let size = found["size"].as_u64().ok_or(Protocol)?;
+        let (bytes, damaged) = text::base64(string(&found["data:asBase64"])?);
+        let next = from + bytes.len() as u64;
+        // Anything else than what was asked for would put the file together wrongly.
+        let expected = size.saturating_sub(from).min(PIECE as u64);
+        if found["id"] != blob || damaged || bytes.len() as u64 != expected {
+            return Err(Protocol);
+        }
+        Ok(Some(Piece {
+            bytes,
+            next: (next < size).then_some(next),
+            damaged,
+        }))
+    }
+
+    /// Reads on in a download, or starts it again if that broke or went elsewhere. Then the caller
+    /// gets empty pieces until it is back at the same place.
+    async fn stream(&mut self, blob: &str, from: u64) -> Result<Option<Piece>> {
+        let fits = |old: &Download| old.blob == blob && old.at <= from;
+        let mut running = match self.running.take().filter(fits) {
+            Some(running) => running,
+            None => {
+                let address = self.download.as_ref().ok_or(AccessLost)?;
+                let gaps = [
+                    ("{accountId}", self.account.as_str()),
+                    ("{blobId}", blob),
+                    ("{type}", "application%2Foctet-stream"),
+                    ("{name}", "attachment"),
+                ];
+                let fill = |address: String, (gap, value)| address.replace(gap, value);
+                let address = gaps.into_iter().fold(address.clone(), fill);
+                if address.contains(['{', '}']) {
+                    return Err(Protocol);
+                }
+                let request = self.http.get(download(&self.home, &self.base, &address)?);
+                let response = send(self.login.sign(request).timeout(DOWNLOAD)).await?;
+                if response.status().as_u16() == 404 {
+                    return Ok(None);
+                }
+                check(&response)?;
+                if response.headers().contains_key(header::CONTENT_ENCODING) {
+                    return Err(Protocol);
+                }
+                Download {
+                    blob: blob.to_owned(),
+                    response,
+                    held: Vec::new(),
+                    at: 0,
+                    used: Instant::now(),
+                }
+            }
+        };
+        let mut read = 0;
+        let (bytes, more) = loop {
+            let behind = (from - running.at).min(running.held.len() as u64);
+            running.held.drain(..behind as usize);
+            running.at += behind;
+            if running.held.len() >= PIECE {
+                let rest = running.held.split_off(PIECE);
+                break (mem::replace(&mut running.held, rest), true);
+            }
+            // One call must not take as long as all that was there before.
+            if read >= PIECE && running.at < from {
+                break (Vec::new(), true);
+            }
+            match running.response.chunk().await.map_err(|_| Interrupted)? {
+                Some(chunk) => {
+                    read += chunk.len();
+                    running.held.extend_from_slice(&chunk);
+                }
+                None if running.at < from => return Err(Protocol),
+                None => break (mem::take(&mut running.held), false),
+            }
+        };
+        let next = from + bytes.len() as u64;
+        if more {
+            running.at += bytes.len() as u64;
+            running.used = Instant::now();
+            self.running = Some(running);
+        }
+        Ok(Some(Piece {
+            bytes,
+            next: more.then_some(next),
+            damaged: false,
+        }))
     }
 
     // Require exactly one answer per requested id, including notFound (ADR-0009).
@@ -760,10 +905,35 @@ fn receipt(reply: &Value, key: &str) -> Written {
     Written::Unknown
 }
 
+fn kind(part: &Value) -> String {
+    part["type"].as_str().unwrap_or("").to_ascii_lowercase()
+}
+
+fn attachment(part: &Value) -> Attachment {
+    Attachment {
+        name: part["name"].as_str().unwrap_or("").to_owned(),
+        kind: kind(part),
+        size: Some(part["size"].as_u64().unwrap_or(0)),
+    }
+}
+
+/// All that is not shown as text. Pictures between the texts are not in the server's list of the
+/// attachments (RFC 8621 §4.1.4), but Aether does not show those.
+fn enclosed(email: &Value) -> Vec<&Value> {
+    let list = |name: &str| email[name].as_array().into_iter().flatten();
+    let mut all: Vec<_> = list("attachments").collect();
+    for part in list("textBody").chain(list("htmlBody")) {
+        let known = |other: &&Value| other["partId"] == part["partId"];
+        if !kind(part).starts_with("text/") && !all.iter().any(known) {
+            all.push(part);
+        }
+    }
+    all
+}
+
 /// What a message says about its parts. What the server left out or got wrong is not shown.
 fn parts(email: &Value) -> Parts {
     let list = |name: &str| email[name].as_array().into_iter().flatten();
-    let kind = |part: &Value| part["type"].as_str().unwrap_or("").to_ascii_lowercase();
     let mut cut = false;
     let mut values = |name: &str| -> Vec<(String, bool)> {
         let texts = list(name).filter(|part| kind(part).starts_with("text/"));
@@ -780,11 +950,7 @@ fn parts(email: &Value) -> Parts {
     let text = values("textBody");
     let html = values("htmlBody").into_iter().filter(|(_, html)| *html);
     let html = html.map(|(text, _)| text).collect();
-    let attachments = list("attachments").map(|part| Attachment {
-        name: part["name"].as_str().unwrap_or("").to_owned(),
-        kind: kind(part),
-        size: Some(part["size"].as_u64().unwrap_or(0)),
-    });
+    let attachments = enclosed(email).into_iter().map(attachment);
     Parts {
         text,
         html,
@@ -804,6 +970,10 @@ impl Mailbox for Jmap {
         // Every round starts here.
         let kept = self.session.as_ref().is_some_and(|s| !s.stale);
         let session = self.connect().await?;
+        // Nobody reads it any more.
+        session
+            .running
+            .take_if(|running| running.used.elapsed() > CALL_LIMIT);
         session.idle = kept;
         Ok(vec![session.account.clone()])
     }
@@ -996,6 +1166,52 @@ impl Mailbox for Jmap {
             }
         }
         Ok(found)
+    }
+
+    async fn files(&mut self, folder: &str, id: &str) -> Result<Option<Vec<File>>> {
+        let key = email_id(folder, id).ok_or(Protocol)?;
+        let session = self.enter(folder).await?;
+        let args = json!({
+            "ids": [key],
+            "properties": ["id", "textBody", "htmlBody", "attachments"],
+            "bodyProperties": ["partId", "blobId", "type", "name", "size"],
+        });
+        let reply = session.read("Email/get", args).await?;
+        let Some(email) = reply["list"].as_array().ok_or(Protocol)?.first() else {
+            return Ok(None);
+        };
+        if email["id"] != key {
+            return Err(Protocol);
+        }
+        let file = |part: &Value| {
+            let blob = part["blobId"].as_str().filter(|blob| self::id(blob))?;
+            let attachment = text::tidy(attachment(part));
+            let most = attachment.size?;
+            Some(File {
+                attachment,
+                part: blob.to_owned(),
+                most,
+            })
+        };
+        let all = enclosed(email).into_iter().take(ATTACHMENTS);
+        Ok(Some(all.filter_map(file).collect()))
+    }
+
+    async fn piece(
+        &mut self,
+        folder: &str,
+        _: &str,
+        part: &str,
+        from: u64,
+    ) -> Result<Option<Piece>> {
+        if !id(part) {
+            return Err(Protocol);
+        }
+        let session = self.enter(folder).await?;
+        match session.blobs {
+            true => session.blob(part, from).await,
+            false => session.stream(part, from).await,
+        }
     }
 
     fn disconnect(&mut self) {

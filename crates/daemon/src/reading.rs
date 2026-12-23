@@ -1,24 +1,28 @@
 //! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
 //! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020), and
-//! from there back to the inbox or away for good (ADR-0021).
+//! from there back to the inbox or away for good (ADR-0021). Files inside a message are handed over
+//! from the server in pieces and kept nowhere (ADR-0023).
 //! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
-//! has one question and one answer at a time.
+//! has one question and one answer at a time. Only the content of a file is not JSON. It follows
+//! its answer in the same way.
 use crate::{
     hold,
-    mailbox::{HOLD, Job, Wishes},
+    mailbox::{Bell, Failure, File, Found, HOLD, Job, Piece, Want, Wishes},
     outbox::since_1970,
     session::Event,
 };
 use aether_core::Scope;
-use aether_ipc::{SEEN, STARRED, invalid, receive, send};
+use aether_ipc::{
+    GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, UNREACHABLE, invalid, receive, send, send_bytes,
+};
 use aether_storage::{
     Asked, Attachment, Error, Goal, Interrupter, Listed, Move, Mutation, Reader, Row, Shown, Spot,
     State, Store,
 };
 use rustix::{
-    event::{PollFd, PollFlags, poll},
+    event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
 };
 use serde_json::{Value, json};
@@ -29,15 +33,16 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-const CLIENTS: usize = 4;
+/// A window has two, and one more while it saves a file.
+const CLIENTS: usize = 8;
 const QUESTION: usize = 64 * 1024;
 /// Messages in one answer about an order, and in one question for rows.
 const ORDER: usize = 65_536;
@@ -45,6 +50,9 @@ const ROWS: usize = 200;
 /// Shortest time between two answers that say something changed. A first sync commits many pages
 /// a second.
 const PACE: Duration = Duration::from_millis(500);
+/// How long a question about a file waits until the account's task has time for it. Longer than the
+/// longest wait after a broken connection.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 70 });
 
 /// What one unlocked profile lets others read, and the way for their changes.
 pub struct Desk {
@@ -69,6 +77,8 @@ struct Client {
 enum Fault {
     Invalid,
     Storage,
+    /// What the client is told about the server.
+    Server(&'static str),
 }
 
 impl From<Error> for Fault {
@@ -126,6 +136,41 @@ fn row(row: Row) -> Value {
         "subject":envelope.subject,"received":envelope.received,"flags":flags})
 }
 
+fn attachment(one: Attachment) -> Value {
+    let Attachment { name, kind, size } = one;
+    json!({"name":name,"kind":kind,"size":size})
+}
+
+fn file(file: File) -> Value {
+    let File {
+        attachment: one,
+        part,
+        most,
+    } = file;
+    let mut value = attachment(one);
+    (value["part"], value["most"]) = (json!(part), json!(most));
+    value
+}
+
+/// Until something happens or the time is up, or with an error once the client is gone.
+fn sleep(socket: &UnixStream, mut woken: &UnixStream, most: Option<Duration>) -> io::Result<()> {
+    let mut waiting = [
+        PollFd::new(socket, PollFlags::IN),
+        PollFd::new(woken, PollFlags::IN),
+    ];
+    let most = most.map(Timespec::try_from).transpose();
+    match poll(&mut waiting, most.map_err(|_| invalid())?.as_ref()) {
+        Err(Errno::INTR) => return Ok(()),
+        ready => ready?,
+    };
+    // Nothing may be sent before the answer, so the client is gone.
+    if !waiting[0].revents().is_empty() {
+        return Err(invalid());
+    }
+    let _ = woken.read(&mut [0; 64]);
+    Ok(())
+}
+
 fn shown(shown: Shown) -> Value {
     let Shown {
         text,
@@ -139,9 +184,7 @@ fn shown(shown: Shown) -> Value {
         State::Cut => "cut",
         State::Unreadable => "unreadable",
     };
-    let attachments = attachments
-        .into_iter()
-        .map(|Attachment { name, kind, size }| json!({"name":name,"kind":kind,"size":size}));
+    let attachments = attachments.into_iter().map(attachment);
     json!({"text":text,"state":state,"html":html,
         "attachments":attachments.collect::<Vec<_>>()})
 }
@@ -168,6 +211,7 @@ impl Desk {
         let (wake, woken) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         woken.set_nonblocking(true)?;
+        let bell = wake.try_clone()?;
         let client = Client {
             socket: socket.try_clone()?,
             wake,
@@ -188,7 +232,7 @@ impl Desk {
         let desk = self.clone();
         let talk = move || {
             // An error only ends this connection.
-            let _ = desk.talk(&mut socket, &woken);
+            let _ = desk.talk(&mut socket, &woken, &bell);
             desk.leave(id);
         };
         let started = thread::Builder::new().name("reading".into()).spawn(talk);
@@ -223,9 +267,15 @@ impl Desk {
         drop(hold(&self.reader).take());
     }
 
-    fn talk(&self, socket: &mut UnixStream, woken: &UnixStream) -> io::Result<()> {
+    fn talk(
+        &self,
+        socket: &mut UnixStream,
+        woken: &UnixStream,
+        bell: &UnixStream,
+    ) -> io::Result<()> {
         let mut told = None;
         loop {
+            let mut content = None;
             // Whatever is no JSON becomes null, which is no question.
             let question: Value =
                 serde_json::from_slice(&receive(socket, QUESTION, None)?).unwrap_or_default();
@@ -233,6 +283,22 @@ impl Desk {
                 Some("change") => match question["since"].as_u64() {
                     Some(since) => Ok(self.change(since, socket, woken, &mut told)?),
                     None => Err(Fault::Invalid),
+                },
+                Some("files" | "piece") => match self.file(&question, socket, woken, bell)? {
+                    Ok(Found::Files(files)) => {
+                        let files: Vec<_> = files.into_iter().map(file).collect();
+                        Ok(json!({"files":files}))
+                    }
+                    Ok(Found::Piece(piece)) => {
+                        let Piece {
+                            bytes,
+                            next,
+                            damaged,
+                        } = piece;
+                        content = Some(bytes);
+                        Ok(json!({"next":next,"damaged":damaged}))
+                    }
+                    Err(fault) => Err(fault),
                 },
                 Some("fetch") => self.fetch(&question),
                 Some("flag") => self.flag(&question),
@@ -246,6 +312,10 @@ impl Desk {
                 Ok(answer) => send(socket, &answer)?,
                 Err(Fault::Invalid) => refuse(socket, "invalid")?,
                 Err(Fault::Storage) => refuse(socket, "storage")?,
+                Err(Fault::Server(why)) => refuse(socket, why)?,
+            }
+            if let Some(content) = content {
+                send_bytes(socket, &content)?;
             }
         }
     }
@@ -255,29 +325,77 @@ impl Desk {
         &self,
         since: u64,
         socket: &UnixStream,
-        mut woken: &UnixStream,
+        woken: &UnixStream,
         told: &mut Option<Instant>,
     ) -> io::Result<Value> {
         while self.revision.load(Ordering::SeqCst) == since {
-            let mut waiting = [
-                PollFd::new(socket, PollFlags::IN),
-                PollFd::new(woken, PollFlags::IN),
-            ];
-            match poll(&mut waiting, None) {
-                Err(Errno::INTR) => continue,
-                ready => ready?,
-            };
-            // Nothing may be sent before the answer, so the client is gone.
-            if !waiting[0].revents().is_empty() {
-                return Err(invalid());
-            }
-            let _ = woken.read(&mut [0; 64]);
+            sleep(socket, woken, None)?;
         }
         if let Some(early) = told.and_then(|told| PACE.checked_sub(told.elapsed())) {
             thread::sleep(early);
         }
         *told = Some(Instant::now());
         Ok(json!({"revision":self.revision.load(Ordering::SeqCst)}))
+    }
+
+    /// Has the account's task ask the server about files, and waits for that. An error means that
+    /// the client is gone.
+    fn file(
+        &self,
+        question: &Value,
+        socket: &UnixStream,
+        woken: &UnixStream,
+        bell: &UnixStream,
+    ) -> io::Result<Result<Found, Fault>> {
+        let Ok((scope, id)) = message(question) else {
+            return Ok(Err(Fault::Invalid));
+        };
+        let piece = match (question["part"].as_str(), question["from"].as_u64()) {
+            _ if question["ask"] == "files" => None,
+            (Some(part), Some(from)) => Some((part.to_owned(), from)),
+            _ => return Ok(Err(Fault::Invalid)),
+        };
+        let unreachable = Ok(Err(Fault::Server(UNREACHABLE)));
+        let Some(wishes) = hold(&self.wishes).get(&scope.account).cloned() else {
+            return unreachable;
+        };
+        let (answer, mut answered) = oneshot::channel();
+        let taken = Arc::new(AtomicBool::new(false));
+        wishes.want(Want {
+            scope,
+            id,
+            piece,
+            answer,
+            taken: taken.clone(),
+            bell: Bell(bell.try_clone()?),
+        });
+        let until = Instant::now() + PATIENCE;
+        let given = loop {
+            match answered.try_recv() {
+                Ok(given) => break given,
+                // The task has ended, or a lock ended it.
+                Err(oneshot::error::TryRecvError::Closed) => return unreachable,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            // Then it answers within the time that a server has.
+            let left = match taken.load(Ordering::SeqCst) {
+                true => None,
+                false => Some(until.saturating_duration_since(Instant::now())),
+            };
+            if left == Some(Duration::ZERO) {
+                return unreachable;
+            }
+            sleep(socket, woken, left)?;
+        };
+        Ok(match given {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) | Err(Failure::Expired | Failure::AccessLost) => Err(Fault::Server(GONE)),
+            Err(Failure::Protocol) => Err(Fault::Server(PROTOCOL)),
+            Err(Failure::LoginRefused) => return unreachable,
+            Err(Failure::Interrupted | Failure::Untrusted | Failure::Paused(_)) => {
+                Err(Fault::Server(INTERRUPTED))
+            }
+        })
     }
 
     /// Runs a step on the storage thread. Once this returns, the step is durable.
@@ -552,6 +670,9 @@ mod tests {
             json!({"ask":"text"}),
             json!({"ask":"html"}),
             json!({"ask":"fetch","account":7}),
+            json!({"ask":"files","account":7}),
+            json!({"ask":"piece","account":7,"folder":1,"remote":"2","part":"x"}),
+            json!({"ask":"piece","account":7,"folder":1,"remote":"2","part":1,"from":0}),
             json!({"ask":"change","since":-1}),
             json!({"ask":"flag"}),
             wish("$deleted", json!(true)),
@@ -614,6 +735,111 @@ mod tests {
         assert_eq!(peer.get(json!({"ask":"dismiss","last":last})), json!({}));
         let refused = peer.get(json!({"ask":"mailboxes"}))["refused"].clone();
         assert_eq!(refused["count"], 0);
+    }
+
+    /// Asks for the files of the newer message, or for a piece of one.
+    fn about_files(part: Option<&str>) -> Value {
+        match part {
+            None => json!({"ask":"files","account":7,"folder":1,"remote":"2"}),
+            Some(part) => json!({"ask":"piece","account":7,"folder":1,"remote":"2",
+                "part":part,"from":5}),
+        }
+    }
+
+    /// The next question for the account's task.
+    fn wanted(wishes: &Wishes) -> Want {
+        loop {
+            match wishes.take_wanted() {
+                Some(want) => return want,
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    #[test]
+    fn files_are_handed_over_from_the_account_s_task() {
+        let (_tmp, _store, desk) = desk();
+        let mut peer = Peer::new(&desk);
+        let unreachable = json!({"error":"unreachable"});
+        assert_eq!(peer.get(about_files(None)), unreachable);
+        let wishes = desk.wishes(7);
+        // The task has no time for it.
+        let asked = Instant::now();
+        assert_eq!(peer.get(about_files(None)), unreachable);
+        assert!(asked.elapsed() >= PATIENCE);
+        assert!(wishes.take_wanted().is_none());
+
+        peer.ask(&about_files(None));
+        let want = wanted(&wishes);
+        assert_eq!((want.scope, &*want.id), (Scope { account: 7, id: 1 }, "2"));
+        assert_eq!(want.piece, None);
+        // Slower than the time to find someone who answers.
+        thread::sleep(PATIENCE + Duration::from_millis(100));
+        let file = File {
+            attachment: Attachment {
+                name: "a".into(),
+                kind: "b/c".into(),
+                size: None,
+            },
+            part: "none 2".into(),
+            most: 9,
+        };
+        want.answer
+            .send(Ok(Some(Found::Files(vec![file]))))
+            .unwrap();
+        drop(want.bell);
+        let file = json!({"name":"a","kind":"b/c","size":null,"part":"none 2","most":9});
+        assert_eq!(peer.hear(), Some(json!({"files":[file]})));
+
+        peer.ask(&about_files(Some("none 2")));
+        let want = wanted(&wishes);
+        assert_eq!(want.piece, Some(("none 2".into(), 5)));
+        let piece = Piece {
+            bytes: b"\"\0\xff".into(),
+            next: Some(8),
+            damaged: true,
+        };
+        want.answer.send(Ok(Some(Found::Piece(piece)))).unwrap();
+        drop(want.bell);
+        assert_eq!(peer.hear(), Some(json!({"next":8,"damaged":true})));
+        let mut content = [0; 7];
+        peer.0.read_exact(&mut content).unwrap();
+        assert_eq!(content, *b"\0\0\0\x03\"\0\xff");
+
+        for (given, expected) in [
+            (Ok(None), "gone"),
+            (Err(Failure::Expired), "gone"),
+            (Err(Failure::Protocol), "protocol"),
+            (Err(Failure::Interrupted), "interrupted"),
+            (Err(Failure::LoginRefused), "unreachable"),
+        ] {
+            peer.ask(&about_files(Some("x")));
+            let want = wanted(&wishes);
+            want.answer.send(given).unwrap();
+            drop(want.bell);
+            assert_eq!(peer.hear(), Some(json!({"error":expected})));
+        }
+        // The task ends in the middle of it.
+        peer.ask(&about_files(None));
+        drop(wanted(&wishes));
+        assert_eq!(peer.hear(), Some(unreachable));
+
+        // Nobody waits any more, so the server is not asked.
+        peer.ask(&about_files(None));
+        let want = wanted(&wishes);
+        drop(peer);
+        while !want.answer.is_closed() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // A lock ends the wait at once.
+        let mut peer = Peer::new(&desk);
+        peer.ask(&about_files(None));
+        let want = wanted(&wishes);
+        desk.close();
+        assert_eq!(peer.hear(), None);
+        while !want.answer.is_closed() {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Asks to move the older message.

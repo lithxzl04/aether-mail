@@ -3,9 +3,9 @@
 use super::{Bench, round, run};
 use crate::{
     mailbox::{
-        Body, Failure, Goal, Item, LABEL, Mailbox, Move, Mutation, Parts, Position, Refusal, Stop,
-        Written,
-        jmap::{Jmap, REPLY, endpoint, unix},
+        Body, Failure, File, Goal, Item, LABEL, Mailbox, Move, Mutation, PIECE, Parts, Piece,
+        Position, Refusal, Stop, Written,
+        jmap::{Jmap, REPLY, download, endpoint, unix},
     },
     tls::{
         CONNECT_LIMIT,
@@ -30,6 +30,7 @@ mod submission;
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+const BLOB: &str = "urn:ietf:params:jmap:blob";
 /// The user `me` with the password `synthetic password`.
 pub(super) const BASIC: &str = "Basic bWU6c3ludGhldGljIHBhc3N3b3Jk";
 const DISCOVER: &str = "GET /.well-known/jmap";
@@ -190,6 +191,8 @@ pub(super) async fn serve_as(
                         let using =
                             if method.starts_with("EmailSubmission/") || method == "Identity/get" {
                                 json!([CORE, MAIL, SUBMISSION])
+                            } else if method == "Blob/get" {
+                                json!([CORE, MAIL, BLOB])
                             } else {
                                 json!([CORE, MAIL])
                             };
@@ -426,7 +429,12 @@ fn the_text_of_messages_is_fetched_in_parts() {
                 Parts {
                     text: vec![("plain".into(), false)],
                     html: vec!["<p>rich".into()],
-                    attachments: vec![file("a.png", "image/png", 7), file("", "", 0)],
+                    attachments: vec![
+                        file("a.png", "image/png", 7),
+                        file("", "", 0),
+                        // Between the texts, where Aether does not show it.
+                        file("", "image/png", 9),
+                    ],
                     cut: true,
                 },
             ),
@@ -443,6 +451,174 @@ fn the_text_of_messages_is_fetched_in_parts() {
         assert_eq!(calls[0][1]["maxBodyValueBytes"], 99);
         assert_eq!(calls[0][1]["fetchHTMLBodyValues"], true);
     });
+}
+
+#[test]
+fn a_file_comes_in_pieces_through_the_usual_address() {
+    run(async {
+        let mut blobs = session(9);
+        blobs["capabilities"][BLOB] = json!({});
+        blobs["accounts"]["a"]["accountCapabilities"][BLOB] = json!({});
+        let blob = |id: &str, data: &str, size: u64| {
+            let found = json!({"id":id,"data:asBase64":data,"size":size});
+            reply("Blob/get", json!({"list":[found],"notFound":[]}))
+        };
+        let part =
+            |blob: &str, size| json!({"blobId":blob,"type":"A/B","name":"c\u{202e}","size":size});
+        let long = "QUJD".repeat(PIECE / 3) + "QQ==";
+        let size = PIECE as u64 + 2;
+        let gone = json!({"list":[],"notFound":["B1"]});
+        let script = vec![
+            blobs,
+            get(
+                json!([{"id":"M", "attachments":[part("B1", json!(size)), part("B/2", json!(1)),
+                {"partId":"3","type":"x/y","name":null,"size":4}],
+                "textBody":[{"partId":"1","blobId":"T","type":"text/plain","size":1}]}]),
+            ),
+            reply("Email/get", json!({"state":"s","list":[],"notFound":["M"]})),
+            blob("B1", &long, size),
+            blob("B1", "QkM=", size),
+            // Too little, another file, and signs that do not belong there.
+            blob("B1", "QUI=", size - 1),
+            blob("B2", "QUI=", 2),
+            blob("B1", "Q?I=", 2),
+            reply("Blob/get", gone),
+        ];
+        let (mut jmap, server) = peer(script).await;
+        let files = jmap.files("a", "a/M").await.unwrap().unwrap();
+        let [
+            File {
+                attachment,
+                part,
+                most,
+            },
+        ] = &files[..]
+        else {
+            panic!("{files:?}");
+        };
+        assert_eq!((&*attachment.name, &*attachment.kind), ("c", "a/b"));
+        assert_eq!((&**part, *most, attachment.size), ("B1", size, Some(size)));
+        assert_eq!(jmap.files("a", "a/M").await, Ok(None));
+        let first = jmap.piece("a", "a/M", part, 0).await.unwrap().unwrap();
+        assert_eq!((first.bytes.len(), first.next), (PIECE, Some(PIECE as u64)));
+        let last = jmap.piece("a", "a/M", part, PIECE as u64).await;
+        let bytes = b"BC".to_vec();
+        assert_eq!(
+            last,
+            Ok(Some(Piece {
+                bytes,
+                next: None,
+                damaged: false
+            }))
+        );
+        for _ in 0..3 {
+            let wrong = jmap.piece("a", "a/M", part, 0).await;
+            assert_eq!(wrong, Err(Failure::Protocol));
+        }
+        assert_eq!(jmap.piece("a", "a/M", part, 0).await, Ok(None));
+        assert_eq!(
+            jmap.piece("a", "a/M", "../B1", 0).await,
+            Err(Failure::Protocol)
+        );
+        let calls = server.await.unwrap();
+        let properties = json!(["id", "textBody", "htmlBody", "attachments"]);
+        assert_eq!(calls[0][1]["properties"], properties);
+        assert_eq!(calls[3][1]["offset"], PIECE);
+        assert_eq!(calls[3][1]["length"], PIECE);
+        assert_eq!(calls[3][1]["ids"], json!(["B1"]));
+    });
+}
+
+#[test]
+fn a_download_is_read_bit_by_bit_and_starts_again_if_it_breaks() {
+    run(async {
+        let mut old = session(9);
+        old["downloadUrl"] = json!("/get/{accountId}/{blobId}/{name}?accept={type}");
+        let text: String = (0..PIECE * 3)
+            .map(|n| char::from(b'a' + (n % 23) as u8))
+            .collect();
+        let http = |length: usize, body: &str| {
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+            json!(format!("{head} {length}\r\n\r\n{body}"))
+        };
+        let length = text.len();
+        let gone = "HTTP/1.1 404 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let script = vec![
+            old,
+            // Ends early, in the third piece.
+            http(length, &text[..PIECE * 2 + 9]),
+            http(length, &text),
+            json!(gone),
+        ];
+        let (mut jmap, server) = peer(script).await;
+        let (mut from, mut found, mut broken, mut empty) = (0, Vec::new(), 0, 0);
+        loop {
+            match jmap.piece("a", "a/M", "B1", from).await {
+                Err(failure) => {
+                    assert_eq!(failure, Failure::Interrupted);
+                    // Without a disconnect, which would only add another session.
+                    broken += 1;
+                }
+                Ok(piece) => {
+                    let piece = piece.unwrap();
+                    assert!(piece.bytes.len() <= PIECE);
+                    empty += usize::from(piece.bytes.is_empty());
+                    found.extend(piece.bytes);
+                    match piece.next {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
+            }
+        }
+        assert!(found == text.as_bytes());
+        // What was there before the break is read again in more than one step.
+        assert_eq!(broken, 1);
+        assert!(empty >= 1, "{empty}");
+        assert_eq!(jmap.piece("a", "a/M", "B1", 0).await, Ok(None));
+        let address = "GET /get/a/B1/attachment?accept=application%2Foctet-stream";
+        assert_eq!(server.await.unwrap(), [address; 3]);
+    });
+}
+
+#[test]
+fn only_a_fastmail_account_downloads_from_fastmail_s_other_domain() {
+    let url = |text: &str| Url::parse(text).unwrap();
+    let allowed = |home: &str, value: &str| {
+        let home = url(home);
+        download(&home, &home, value).is_ok()
+    };
+    let files = "https://www.fastmailusercontent.com/jmap/download/a/b";
+    for home in ["https://api.fastmail.com/", "https://fastmail.com/"] {
+        assert!(allowed(home, files));
+        assert!(allowed(home, "https://phl-www.fastmailusercontent.com/x"));
+        assert!(allowed(home, "https://fastmailusercontent.com:443/x"));
+        for wrong in [
+            "http://www.fastmailusercontent.com/x",
+            "https://www.fastmailusercontent.com:8443/x",
+            "https://me@www.fastmailusercontent.com/x",
+            "https://www.fastmailusercontent.com/x#y",
+            "https://evilfastmailusercontent.com/x",
+            "https://fastmailusercontent.com.evil.test/x",
+            "https://other.test/x",
+        ] {
+            assert!(!allowed(home, wrong), "{wrong}");
+        }
+        // The rest of the login still stays at home.
+        assert_eq!(
+            endpoint(&url(home), &url(home), files),
+            Err(Failure::Protocol)
+        );
+    }
+    assert!(allowed("https://api.fastmail.com/", "/download/a"));
+    for home in [
+        "https://mail.example.test/",
+        "https://notfastmail.com/",
+        "https://fastmail.com.evil.test/",
+        "https://www.fastmailusercontent.com.evil.test/",
+    ] {
+        assert!(!allowed(home, files), "{home}");
+    }
 }
 
 #[test]

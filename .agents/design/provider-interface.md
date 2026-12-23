@@ -73,6 +73,7 @@ enum Written {
 - `relocate` and `relocated` are the same pair for a move to the archive or the trash ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). `relocate` is never `Done` without a sign that this message moved. It may make a missing archive first, and an error there is `NotSent`, because the move itself did not leave. Deleting for good is a move to nowhere. The adapter checks again that the message is in the trash ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)).
 - An `observe` result never moves a sync cursor.
 - `bodies` gives the beginning of some messages, raw from IMAP and in parts from JMAP ([ADR-0022](../decisions/ADR-0022-message-text.md)). It marks nothing as read. A message that is left out counts as one without a readable text, so an adapter returns an error if the answer as a whole was lost.
+- `files` names all attachments of a message, and `piece` gets a part of one, at most 1000 KiB ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [how](saving-attachments.md#built)). Where the next piece begins comes with each piece, so an adapter keeps nothing that a broken connection could lose. `None` means that it is not on the server any more.
 
 ## Failures
 
@@ -113,8 +114,6 @@ Schema v5 ([store](../../crates/storage/src/sync.rs), [T26](../logs/index.md)):
 5. **Marks** are columns of `message`, and the text is in `message_text`. A change of marks writes neither the text nor the search index. In a full scan, a message with changed marks still gets a new row with its text.
 
 6. **`refuse`** ends a claimed intent whose outcome is a certain no, with the reason (schema v6). It no longer holds up the queue and is listed by `refused` until the user dismisses it.
-
-Attachments have a [proposal](saving-attachments.md) of their own, not approved yet.
 
 ## JMAP over loopback
 

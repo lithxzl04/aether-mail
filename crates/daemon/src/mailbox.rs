@@ -16,6 +16,8 @@ pub use aether_storage::{Move, Mutation};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    io::Write,
+    os::unix::net::UnixStream,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -49,6 +51,8 @@ const TEXT_BYTES: u32 = 256 << 10;
 /// The same for a message that the user opened. A little less than the longest answer of the IMAP
 /// adapter.
 const OPENED_BYTES: u32 = 1000 << 10;
+/// Most that is fetched of a file at once. Base64 makes it a third longer in a JMAP answer.
+const PIECE: usize = OPENED_BYTES as usize;
 /// How many opened messages can wait for their text.
 const OPENED: usize = 8;
 /// How often the server may fail at a message before it has to wait for the next unlock. More than
@@ -212,6 +216,26 @@ pub struct Parts {
     pub cut: bool,
 }
 
+/// A file inside a message.
+#[derive(Debug, PartialEq)]
+pub struct File {
+    pub attachment: Attachment,
+    /// How to find it again. It means nothing outside the adapter.
+    pub part: String,
+    /// More bytes than this it cannot have.
+    pub most: u64,
+}
+
+/// A piece of a file, of at most [`PIECE`] bytes.
+#[derive(Debug, PartialEq)]
+pub struct Piece {
+    pub bytes: Vec<u8>,
+    /// Where the next one starts, or `None` after the last. It means nothing outside the adapter.
+    pub next: Option<u64>,
+    /// Some of it could not be decoded.
+    pub damaged: bool,
+}
+
 /// One login at one server. Futures are dropped at an await point when the session locks, and
 /// must never block the runtime thread. An adapter does not retry on its own.
 pub trait Mailbox: Send + 'static {
@@ -266,6 +290,25 @@ pub trait Mailbox: Send + 'static {
         _limit: u32,
     ) -> impl Future<Output = Result<Vec<(String, Body)>, Failure>> + Send {
         async { Ok(Vec::new()) }
+    }
+    /// All files inside a message, or `None` if it is gone.
+    fn files(
+        &mut self,
+        _folder: &str,
+        _id: &str,
+    ) -> impl Future<Output = Result<Option<Vec<File>>, Failure>> + Send {
+        async { Ok(None) }
+    }
+    /// A piece of one of them, from the beginning with 0. Only the caller remembers how far it is,
+    /// so it can go on after a broken connection. `None` if the message or the file is gone.
+    fn piece(
+        &mut self,
+        _folder: &str,
+        _id: &str,
+        _part: &str,
+        _from: u64,
+    ) -> impl Future<Output = Result<Option<Piece>, Failure>> + Send {
+        async { Ok(None) }
     }
     /// Forgets the connection and anything read ahead on it, which may belong to a position
     /// that no longer applies. The next call connects again.
@@ -348,6 +391,40 @@ pub struct Wishes {
     changed: AtomicBool,
     /// Messages that were opened before all of their text was there, the last one at the end.
     opened: Mutex<Vec<(Scope, String)>>,
+    /// Questions about files, the first one at the start. Each client has at most one.
+    wanted: Mutex<VecDeque<Want>>,
+}
+
+/// A question about the files of a message.
+pub struct Want {
+    pub scope: Scope,
+    pub id: String,
+    /// The file, and where to go on in it. `None` asks for the list.
+    pub piece: Option<(String, u64)>,
+    /// Closed once nobody waits any more.
+    pub answer: oneshot::Sender<Given>,
+    /// The account's task works on it.
+    pub taken: Arc<AtomicBool>,
+    /// Dropped last, so whoever waits then finds the answer, or that there will be none.
+    pub bell: Bell,
+}
+
+pub type Given = Result<Option<Found>, Failure>;
+
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    Files(Vec<File>),
+    Piece(Piece),
+}
+
+/// Wakes a client's thread when it is dropped.
+pub struct Bell(pub UnixStream);
+
+impl Drop for Bell {
+    fn drop(&mut self) {
+        // If it is full, the thread will wake up anyway.
+        let _ = self.0.write(&[0]);
+    }
 }
 
 impl Wishes {
@@ -377,6 +454,22 @@ impl Wishes {
     /// The message that was opened last.
     pub fn take_opened(&self) -> Option<(Scope, String)> {
         hold(&self.opened).pop()
+    }
+
+    pub fn want(&self, want: Want) {
+        let mut wanted = hold(&self.wanted);
+        wanted.retain(|other| !other.answer.is_closed());
+        wanted.push_back(want);
+        drop(wanted);
+        self.wake.notify_one();
+    }
+
+    pub fn take_wanted(&self) -> Option<Want> {
+        let mut wanted = hold(&self.wanted);
+        wanted.retain(|want| !want.answer.is_closed());
+        let want = wanted.pop_front()?;
+        want.taken.store(true, Ordering::SeqCst);
+        Some(want)
     }
 }
 
@@ -496,7 +589,9 @@ async fn rest<M: Mailbox>(
     next: Instant,
 ) -> Result<(), Stop> {
     loop {
-        let idle = texts.folders.is_empty() && hold(&wishes.opened).is_empty();
+        let idle = texts.folders.is_empty()
+            && hold(&wishes.opened).is_empty()
+            && hold(&wishes.wanted).is_empty();
         let until = if idle { next } else { Instant::now() };
         let woken = timeout_at(until, wishes.wake.notified()).await.is_ok();
         if wishes.take_change() {
@@ -506,10 +601,15 @@ async fn rest<M: Mailbox>(
         if Instant::now() >= next {
             return Ok(());
         }
-        let done = match wishes.take_opened() {
-            Some((scope, id)) => open(db, mailbox, texts, wishes, scope, id).await,
-            None if woken => Ok(()),
-            None => fetch(db, mailbox, texts).await,
+        // One piece of a file at a time, so a long one holds nothing up.
+        let done = if let Some((scope, id)) = wishes.take_opened() {
+            open(db, mailbox, texts, wishes, scope, id).await
+        } else if let Some(want) = wishes.take_wanted() {
+            give(db, mailbox, want).await
+        } else if woken {
+            Ok(())
+        } else {
+            fetch(db, mailbox, texts).await
         };
         match done {
             // Those that failed together are tried alone. The next round finds out what became of
@@ -545,6 +645,34 @@ async fn open<M: Mailbox>(
         Err(_) => wishes.open(scope, id),
     }
     done
+}
+
+/// Answers a question about files. Whoever asked decides if it is asked again.
+async fn give<M: Mailbox>(db: &Db, mailbox: &mut M, want: Want) -> Result<(), Stop> {
+    let account = db.account;
+    let bound = db.ask(move |store| store.bound(account)).await?;
+    let folder = bound.into_iter().find(|(scope, _)| *scope == want.scope);
+    let given = match (folder, &want.piece) {
+        (None, _) => Ok(None),
+        (Some((_, folder)), None) => {
+            let files = call(mailbox.files(&folder, &want.id)).await;
+            files.map(|files| files.map(Found::Files))
+        }
+        (Some((_, folder)), Some((part, from))) => {
+            let piece = call(mailbox.piece(&folder, &want.id, part, *from)).await;
+            piece.map(|piece| piece.map(Found::Piece))
+        }
+    };
+    let failure = given.as_ref().err().copied();
+    let _ = want.answer.send(given);
+    drop(want.bell);
+    match failure {
+        None => Ok(()),
+        Some(failure) => {
+            mailbox.disconnect();
+            Err(failure.into())
+        }
+    }
 }
 
 /// Fetches the newest texts of the first folder. The folder is done once it lacks none.
@@ -972,6 +1100,12 @@ pub struct Synthetic {
 
 const SYNTHETIC_CURSOR: &str = "synthetic-v1";
 const SYNTHETIC_REFUSES: &str = "synthetic beta";
+/// The files of the letter. The second one is long, and the third would like to go elsewhere.
+const SYNTHETIC_FILES: [(&str, &str, u64); 3] = [
+    ("Programme.txt", "text/plain", 1200),
+    ("Pictures of the year.zip", "application/zip", 20_000_000),
+    ("../../.profile", "application/octet-stream", 26),
+];
 /// Its picture and its link lead nowhere, and nothing may ask for them.
 const SYNTHETIC_HTML: &str = r##"<body style="background:#fdf6e3;color:#333;font-family:sans-serif">
 <h1 style="color:#b57614">The Weekly Letter</h1>
@@ -1043,14 +1177,27 @@ impl Synthetic {
         };
         let text = vec![(body, false)];
         let letter = envelope.sender.contains("letter@");
+        let attachments = match letter {
+            true => SYNTHETIC_FILES.map(synthetic_file).into(),
+            false => Vec::new(),
+        };
         Some(Body::Parts(Parts {
             text,
+            attachments,
             html: letter
                 .then(|| SYNTHETIC_HTML.to_owned())
                 .into_iter()
                 .collect(),
             ..Parts::default()
         }))
+    }
+}
+
+fn synthetic_file((name, kind, size): (&str, &str, u64)) -> Attachment {
+    Attachment {
+        name: name.into(),
+        kind: kind.into(),
+        size: Some(size),
     }
 }
 
@@ -1121,6 +1268,43 @@ impl Mailbox for Synthetic {
     ) -> Result<Vec<(String, Body)>, Failure> {
         let body = |id: &String| Some((id.clone(), self.body(id)?));
         Ok(ids.iter().filter_map(body).collect())
+    }
+
+    async fn files(&mut self, _: &str, id: &str) -> Result<Option<Vec<File>>, Failure> {
+        let Some(Body::Parts(parts)) = self.body(id) else {
+            return Ok(None);
+        };
+        let file = |(n, attachment): (usize, Attachment)| File {
+            most: attachment.size.unwrap_or(0),
+            attachment,
+            part: n.to_string(),
+        };
+        let files = parts.attachments.into_iter().enumerate();
+        Ok(Some(files.map(file).collect()))
+    }
+
+    async fn piece(
+        &mut self,
+        _: &str,
+        _: &str,
+        part: &str,
+        from: u64,
+    ) -> Result<Option<Piece>, Failure> {
+        // As long as a server could take, so that one can see how that looks.
+        sleep(Duration::from_millis(150)).await;
+        let file = part
+            .parse()
+            .ok()
+            .and_then(|n: usize| SYNTHETIC_FILES.get(n));
+        let Some((_, _, size)) = file else {
+            return Ok(None);
+        };
+        let end = from.saturating_add(PIECE as u64).min(*size);
+        Ok(Some(Piece {
+            bytes: (from..end).map(|n| b'a' + (n % 26) as u8).collect(),
+            next: (end < *size).then_some(end),
+            damaged: false,
+        }))
     }
 
     fn disconnect(&mut self) {}
