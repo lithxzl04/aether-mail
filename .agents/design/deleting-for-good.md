@@ -1,6 +1,6 @@
-# Deleting mail for good • proposal • 2026-12-23
+# Deleting mail for good • approved • 2026-12-23
 
-Not approved. The user asked for this as an action of its own when approving [archiving and deleting](moving-mail.md) ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). Nothing here is built.
+Approved in [ADR-0021](../decisions/ADR-0021-deleting-for-good.md). The user chose the trash as the only place, any program of the user, and the way back to the inbox. Nothing here is built yet. It belongs to [archiving and deleting](moving-mail.md) ([ADR-0020](../decisions/ADR-0020-moving-mail.md)).
 
 Everything Aether can do so far can be undone, at least for the days that the provider keeps its trash. This cannot. That is the only hard part of it. The commands are simple.
 
@@ -45,7 +45,7 @@ Aether removes the message, its text and its search entries from the profile. Wh
 
 Emptying the whole trash with one key. It is the same command for many messages at once, and the provider does it after some days.
 
-## Decisions for the user
+## The questions and what was recommended
 
 1. **Where from?** Only from the trash (recommended), or also from the inbox with a key of its own.
 2. **Who may do it?** Any program of the user could ask for the other changes so far, because Aether cannot tell its own window from another program. Here the risk is larger. A harmful program can already move all mail to the trash, but then 7 to 30 days are left to notice it. With this they shrink to 10 seconds.

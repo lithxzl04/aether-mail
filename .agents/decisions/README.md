@@ -39,3 +39,5 @@
 [ADR-0019](ADR-0019-changing-flags.md) lets any program of the user mark mail as read and star it, and lets no such change hold up later ones for good.
 
 [ADR-0020](ADR-0020-moving-mail.md) lets the same programs archive mail or move it into the trash, never sends a move twice by itself, and creates a missing archive folder.
+
+[ADR-0021](ADR-0021-deleting-for-good.md) lets the same programs delete mail for good, only from the trash, and move it back from there to the inbox.
