@@ -68,4 +68,8 @@ The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). Wha
 
 ## Reading and starring • 2026-12-23
 
-The window can mark mail as read or unread and star it ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md), [design](design/changing-mail.md)). A change is stored before it is shown, sent after about a second, and never holds up later ones for good. Changes that the server did not accept are counted in the window. It worked against a local Dovecot and a local Stalwart ([D40](research/protocol-trials.md#d40--changed-flags-at-dovecot-and-stalwart-through-mailsock)). Mail still cannot be moved, deleted or written.
+The window can mark mail as read or unread and star it ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md), [design](design/changing-mail.md)). A change is stored before it is shown, sent after about a second, and never holds up later ones for good. Changes that the server did not accept are counted in the window. It worked against a local Dovecot and a local Stalwart ([D40](research/protocol-trials.md#d40--changed-flags-at-dovecot-and-stalwart-through-mailsock)).
+
+## Archiving and deleting • 2026-12-23
+
+The window can archive a message, move it to the trash and take that back within 10 seconds ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). A move is never sent twice by itself, because that can leave two copies. If Aether cannot find out whether it worked, the message comes back and the window says so. It worked against a local Dovecot and a local Stalwart, also with connections that broke right after the move was sent ([D42](research/protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock)). IMAP servers without the `MOVE` command refuse it, which probably includes iCloud. Mail still cannot be deleted for good or written.

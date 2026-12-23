@@ -63,6 +63,8 @@ pub enum Change<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum OperationState {
     Pending,
+    /// Pending, but not to be sent before this time since 1970.
+    Held(Duration),
     /// The effect is unknown. `reads` counts the checks spent on it, and the next one may go
     /// out after `wait`, counted from when it was saved or loaded, whichever is later.
     Uncertain {
@@ -608,11 +610,13 @@ impl Store {
              WHERE account=? AND scope=? AND state NOT IN ('done','refused') ORDER BY seq LIMIT 1",
                 [scope.account.to_be_bytes(), scope.id.to_be_bytes()],
                 |r| {
+                    let wait = Duration::from_millis(r.get::<_, i64>(4)? as u64);
                     let state = match r.get::<_, String>(2)?.as_str() {
-                        "pending" => OperationState::Pending,
+                        "pending" if wait.is_zero() => OperationState::Pending,
+                        "pending" => OperationState::Held(wait),
                         "uncertain" => OperationState::Uncertain {
                             reads: r.get(3)?,
-                            wait: Duration::from_millis(r.get::<_, i64>(4)? as u64),
+                            wait,
                         },
                         "blocked" => OperationState::Blocked,
                         _ => return Err(rusqlite::Error::InvalidQuery),

@@ -17,6 +17,7 @@ listview row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
 .star { color: @accent; }
 listview row:selected .quiet, listview row:selected .star { color: @on-accent; }
 .hints, .notice { background: @raised; padding: 3px 12px; }
+.hints.said { color: @text; }
 .header { padding: 12px; background: @raised; }
 .subject { font-size: 1.2em; font-weight: bold; }
 .title { font-size: 1.4em; font-weight: bold; }

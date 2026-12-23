@@ -1,6 +1,6 @@
 //! Everything a key can do, in one table.
 use crate::window::Window;
-use aether_ipc::{SEEN, STARRED};
+use aether_ipc::{ARCHIVE, SEEN, STARRED, TRASH};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +39,9 @@ pub const COMMANDS: &[Command] = &[
     on(Place::List, "l|o", "open", |w| w.open_selected()),
     on(Place::List, "s", "star", |w| w.mark(STARRED, None)),
     on(Place::List, "u", "read or unread", |w| w.mark(SEEN, None)),
+    on(Place::List, "e", "archive", |w| w.relocate(ARCHIVE)),
+    on(Place::List, "d", "delete", |w| w.relocate(TRASH)),
+    on(Place::List, "z", "undo", Window::take_back),
     on(Place::List, "x", "", Window::dismiss),
     on(Place::List, "<Control>d", "down", |w| w.go(10)),
     on(Place::List, "<Control>u", "up", |w| w.go(-10)),
@@ -50,6 +53,9 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "u", "read or unread", |w| {
         w.mark(SEEN, None)
     }),
+    on(Place::Message, "e", "archive", |w| w.relocate(ARCHIVE)),
+    on(Place::Message, "d", "delete", |w| w.relocate(TRASH)),
+    on(Place::Message, "z", "undo", Window::take_back),
     on(Place::Message, "x", "", Window::dismiss),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),
     on(Place::Message, "k", "up", |w| w.scroll(-0.1)),

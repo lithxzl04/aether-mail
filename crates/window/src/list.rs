@@ -1,7 +1,10 @@
 //! The messages of the list, as GTK wants them: their number is known, and what they contain
 //! is loaded only for those in view.
 use gtk4::{gio, glib, prelude::*, subclass::prelude::*};
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 mod imp {
     use super::*;
@@ -75,6 +78,19 @@ fn difference(old: &[i64], new: &[i64]) -> (usize, usize, usize) {
     (same, old.len() - tail, new.len() - tail)
 }
 
+/// Where the message at a position is in the new order. If it is not there any more, the place of
+/// the next one that is, or else of the last.
+pub fn follow(old: &[i64], at: usize, new: &[i64]) -> Option<u32> {
+    let id = old.get(at)?;
+    let same = new.iter().position(|other| other == id);
+    let next = || {
+        let places: HashMap<_, _> = new.iter().zip(0..).collect();
+        let next = old[at..].iter().find_map(|id| places.get(id).copied());
+        next.or(new.len().checked_sub(1))
+    };
+    same.or_else(next).map(|n| n as u32)
+}
+
 impl Order {
     pub fn new() -> Self {
         glib::Object::new()
@@ -84,9 +100,8 @@ impl Order {
         self.imp().ids.borrow().get(position as usize).copied()
     }
 
-    pub fn position(&self, id: i64) -> Option<u32> {
-        let ids = self.imp().ids.borrow();
-        ids.iter().position(|other| *other == id).map(|n| n as u32)
+    pub fn ids(&self) -> Vec<i64> {
+        self.imp().ids.borrow().clone()
     }
 
     /// Reports only what changed, so the list stays where it is when new mail arrives.
@@ -102,6 +117,25 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_selection_goes_to_the_next_message() {
+        let old = [5, 4, 3, 2];
+        for (at, new, expected) in [
+            (1, &[5, 4, 3, 2][..], Some(1)),
+            // New mail arrived.
+            (1, &[7, 6, 5, 4, 3, 2], Some(3)),
+            (1, &[5, 3, 2], Some(1)),
+            (1, &[6, 5, 2], Some(2)),
+            // Nothing after it is left.
+            (2, &[5, 4], Some(1)),
+            (0, &[], None),
+            // Nothing was selected.
+            (9, &[5], None),
+        ] {
+            assert_eq!(follow(&old, at, new), expected, "{at} {new:?}");
+        }
+    }
 
     #[test]
     fn only_the_difference_is_reported() {

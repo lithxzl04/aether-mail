@@ -1,8 +1,8 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, Position,
-    Refusal, Written, label,
+    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Move, Mutation,
+    Place, Position, Refusal, Written, label, recognize, target,
 };
 use crate::{
     outbox::since_1970,
@@ -17,7 +17,10 @@ use imap_next::{
         auth::{AuthMechanism, AuthenticateData},
         command::{Command, CommandBody, FetchModifier, SelectParameter},
         core::{AString, Atom, Vec1},
-        extensions::enable::CapabilityEnable,
+        extensions::{
+            enable::CapabilityEnable,
+            uidplus::{UidElement, UidSet},
+        },
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
         flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreResponse, StoreType},
         mailbox::Mailbox as Name,
@@ -53,6 +56,7 @@ const HELD: usize = if cfg!(test) { 100 } else { 10_000 };
 const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// The same where the server says so itself, in case it leaves something out.
 const COMPARE_ANYWAY: Duration = Duration::from_secs(24 * 60 * 60);
+const INBOX: &str = "INBOX";
 /// Longer subjects are cut, so that a full page stays under the page cap.
 const SUBJECT: u32 = 4096;
 /// The subject of a message whose own one cannot be read, so that it does not go missing.
@@ -74,6 +78,9 @@ pub struct Imap {
     /// Every new connection needs it.
     password: Zeroizing<String>,
     connection: Option<Connection>,
+    /// The folders as they were last listed, and what the names of new ones start with.
+    places: Vec<Place>,
+    root: String,
     pub(super) compare_every: Duration,
 }
 
@@ -174,6 +181,8 @@ struct Connection {
     qresync: bool,
     /// It has CONDSTORE, so it reports changed flags, but no deletions.
     condstore: bool,
+    /// The server has MOVE (RFC 6851).
+    moves: bool,
     selected: Option<Selected>,
     ahead: Option<Ahead>,
 }
@@ -509,6 +518,7 @@ impl Connection {
             busy: false,
             qresync: false,
             condstore: false,
+            moves: false,
             selected: None,
             ahead: None,
         };
@@ -525,6 +535,7 @@ impl Connection {
         // The list changes with the login.
         let offered = this.capabilities().await?;
         this.condstore = offered.contains(&Capability::CondStore);
+        this.moves = offered.contains(&Capability::Move);
         if offered.contains(&Capability::QResync) {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
@@ -1232,6 +1243,112 @@ impl Connection {
             }
         }
     }
+
+    /// Makes the archive. The move itself was not sent yet, so any error leaves it as it was.
+    async fn create(&mut self, folder: &str) -> std::result::Result<(), Written> {
+        let refused = Err(Written::Refused(Refusal::Unsupported));
+        let Ok(mailbox) = Name::try_from(folder.to_owned()) else {
+            return refused;
+        };
+        let end = |end: Result<StatusBody<'static>>| end.map_err(Written::NotSent);
+        let body = CommandBody::Create {
+            mailbox: mailbox.clone(),
+        };
+        let created = end(self.end(body).await)?;
+        let there = code_name(created.code.as_ref()) == "ALREADYEXISTS";
+        if created.kind != StatusKind::Ok && !there {
+            return refused;
+        }
+        // Many programs show only these folders. If the server refuses that, moving still works.
+        end(self.end(CommandBody::Subscribe { mailbox }).await)?;
+        Ok(())
+    }
+
+    /// Runs a command of which only the outcome matters.
+    async fn end(&mut self, body: CommandBody<'static>) -> Result<StatusBody<'static>> {
+        let tag = self.send(body)?;
+        loop {
+            if let Reply::End(end) = self.reply(&tag).await? {
+                return Ok(end);
+            }
+        }
+    }
+
+    async fn transfer(&mut self, folder: &str, uid: [u32; 2], to: &str) -> Written {
+        let [epoch, uid] = uid;
+        match self.ensure(folder, epoch).await {
+            Err(failure) => return Written::NotSent(failure),
+            Ok(selected) if !selected.writable => return Written::Refused(Refusal::Forbidden),
+            Ok(_) => {}
+        }
+        let (Ok(sequence_set), Ok(mailbox)) =
+            (SequenceSet::try_from(uid), Name::try_from(to.to_owned()))
+        else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        let sent = self.send(CommandBody::Move {
+            sequence_set,
+            mailbox,
+            uid: true,
+        });
+        let tag = match sent {
+            Ok(tag) => tag,
+            Err(failure) => return Written::NotSent(failure),
+        };
+        let mut done = false;
+        loop {
+            match self.reply(&tag).await {
+                Err(_) => return Written::Unknown,
+                Ok(Reply::Code(code)) => done |= copied(Some(&code), uid),
+                Ok(Reply::End(end)) => {
+                    done |= copied(end.code.as_ref(), uid);
+                    return match (end.kind, &end.code) {
+                        // OK alone also comes if the message was not there any more.
+                        (StatusKind::Ok, _) if done => Written::Done,
+                        (StatusKind::Bad, _) => Written::Refused(Refusal::Invalid),
+                        (StatusKind::No, Some(Code::TryCreate | Code::OverQuota)) => {
+                            Written::Refused(Refusal::Unsupported)
+                        }
+                        (StatusKind::No, code) if code_name(code.as_ref()) == "NOPERM" => {
+                            Written::Refused(Refusal::Forbidden)
+                        }
+                        // The message can have been moved in spite of a NO (RFC 6851 §3.3).
+                        _ => Written::Unknown,
+                    };
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+/// Whether the answer to a move says that this message is in the other folder now.
+fn copied(code: Option<&Code<'_>>, uid: u32) -> bool {
+    let Some(Code::CopyUid {
+        source: UidSet(source),
+        ..
+    }) = code
+    else {
+        return false;
+    };
+    source.as_ref().iter().any(|range| match range {
+        UidElement::Single(n) => n.get() == uid,
+        // In any order (RFC 4315 §3).
+        UidElement::Range(a, b) => {
+            let (a, b) = (a.get(), b.get());
+            (a.min(b)..=a.max(b)).contains(&uid)
+        }
+    })
+}
+
+/// What the server says a folder is for (RFC 6154), named as in JMAP.
+fn role(attribute: &FlagNameAttribute<'_>) -> Option<String> {
+    let name = attribute.to_string().to_ascii_lowercase();
+    let name = name.strip_prefix('\\')?;
+    let known = [
+        "all", "archive", "drafts", "flagged", "junk", "sent", "trash",
+    ];
+    known.contains(&name).then(|| name.to_owned())
 }
 
 fn uid(id: &str) -> Option<[u32; 2]> {
@@ -1248,6 +1365,8 @@ impl Imap {
             server,
             password,
             connection: None,
+            places: Vec::new(),
+            root: String::new(),
             compare_every: COMPARE_EVERY,
         }
     }
@@ -1267,9 +1386,15 @@ impl Mailbox for Imap {
             reference: "".try_into().map_err(|_| Protocol)?,
             mailbox_wildcard: "*".try_into().map_err(|_| Protocol)?,
         };
-        let mut folders = BTreeSet::new();
+        // By name, with the role and what separates it from a folder inside.
+        let mut found = BTreeMap::new();
         let each = |reply| {
-            let Reply::Data(Data::List { items, mailbox, .. }) = reply else {
+            let Reply::Data(Data::List {
+                items,
+                mailbox,
+                delimiter,
+            }) = reply
+            else {
                 return Ok(());
             };
             let closed = |item: &FlagNameAttribute<'_>| {
@@ -1280,15 +1405,16 @@ impl Mailbox for Imap {
             };
             if !items.iter().any(closed) {
                 // The name as the server writes it, still in modified UTF-7.
-                let name = match mailbox {
-                    Name::Inbox => "INBOX".to_owned(),
+                let (name, role) = match mailbox {
+                    Name::Inbox => (INBOX.to_owned(), Some("inbox".to_owned())),
                     Name::Other(name) => {
-                        String::from_utf8(name.as_ref().to_vec()).map_err(|_| Protocol)?
+                        let name = String::from_utf8(name.as_ref().to_vec());
+                        (name.map_err(|_| Protocol)?, items.iter().find_map(role))
                     }
                 };
-                folders.insert(name);
+                found.insert(name, (role, delimiter.map(|d| d.inner())));
             }
-            (folders.len() <= HELD).then_some(()).ok_or(Protocol)
+            (found.len() <= HELD).then_some(()).ok_or(Protocol)
         };
         // Every round starts here. A connection that died while the computer slept gives no
         // other sign than silence.
@@ -1296,7 +1422,28 @@ impl Mailbox for Imap {
         let limit = if kept { CONNECT_LIMIT } else { CALL_LIMIT };
         let listed = timeout(limit, self.connect().await?.run(list, each)).await;
         listed.map_err(|_| Interrupted)??;
-        Ok(folders.into_iter().collect())
+        // On some servers every folder is inside the inbox, and a new one has to be too.
+        let inside = found.get(INBOX).and_then(|(_, delimiter)| *delimiter);
+        let inside = inside.map(|delimiter| format!("{INBOX}{delimiter}"));
+        let mut others = found.keys().filter(|name| *name != INBOX).peekable();
+        self.root = inside
+            .filter(|root| others.peek().is_some() && others.all(|name| name.starts_with(root)))
+            .unwrap_or_default();
+        let places = found.iter().map(|(name, (role, _))| {
+            let place = Place {
+                remote: String::new(),
+                name: name.clone(),
+                role: role.clone(),
+            };
+            (name.strip_prefix(&*self.root).map(str::to_owned), place)
+        });
+        self.places = recognize(places.collect());
+        Ok(found.into_keys().collect())
+    }
+
+    async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>> {
+        let own = self.places.iter().filter(|place| place.name == folder);
+        Ok(own.cloned().collect())
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize) -> Result<Batch> {
@@ -1324,6 +1471,38 @@ impl Mailbox for Imap {
             Ok(connection) => connection.store(folder, uid, change).await,
             Err(failure) => Written::NotSent(failure),
         }
+    }
+
+    async fn relocate(&mut self, folder: &str, wish: &Move) -> Written {
+        let Some(uid) = uid(&wish.id) else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        let to = match target(&self.places, wish.to) {
+            Ok(place) => place.map(|place| place.name.clone()),
+            Err(unclear) => return unclear,
+        };
+        let archive = format!("{}{ARCHIVE}", self.root);
+        let connection = match self.connect().await {
+            Ok(connection) => connection,
+            Err(failure) => return Written::NotSent(failure),
+        };
+        if !connection.moves || to.as_deref() == Some(folder) {
+            return Written::Refused(Refusal::Unsupported);
+        }
+        if let Some(to) = to {
+            return connection.transfer(folder, uid, &to).await;
+        }
+        if let Err(written) = connection.create(&archive).await {
+            return written;
+        }
+        let written = connection.transfer(folder, uid, &archive).await;
+        // Until the folders are listed again.
+        self.places.push(Place {
+            remote: String::new(),
+            name: archive,
+            role: Some(wish.to.role().to_owned()),
+        });
+        written
     }
 
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>> {

@@ -4,6 +4,7 @@
 
 mod account;
 mod flag;
+mod moving;
 mod outbox;
 mod profile;
 mod read;
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 
 pub use account::{Account, Server, Servers};
 pub use flag::Mutation;
+pub use moving::{Asked, Goal, Move, Wish};
 pub use outbox::{
     Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
     Resolution, Submission,

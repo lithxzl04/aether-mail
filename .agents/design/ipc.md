@@ -41,7 +41,7 @@ A killed process can leave a socket, handled at next startup.
 
 ## mail.sock
 
-Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
+Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md) and [moves to the archive or the trash](moving-mail.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
 
 Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 64 KiB, begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
 
@@ -53,12 +53,15 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"text","message":5}`|`text`, or null if it is gone|
 |`{"ask":"change","since":7}`|`revision`, as soon as it is not 7, at most twice a second|
 |`{"ask":"flag","account":1,"folder":2,"remote":"…","flag":"$seen","on":true}`|`stored`, once the change cannot get lost any more. False if the message is gone. Only `$seen` and `$flagged`|
+|`{"ask":"move","account":1,"folder":2,"remote":"…","to":"trash"}`|`stored`, once the move cannot get lost any more. It is sent 10 seconds later. False if the message is gone. Also false, with the number of `folders`, if the account has no trash or more than one folder for it. `to` is `archive` or `trash`|
+|`{"ask":"undo","account":1,"folder":2,"remote":"…"}`|`undone`. False if the move was sent already|
 |`{"ask":"dismiss","last":9}`|`{}`. Forgets the refused changes up to that `last`|
 
 - `received` is in seconds since 1970, by the server's clock. 0 means unknown.
 - `change` blocks its connection, so a window uses a second one for it. The revision starts again with every unlock.
 - A number can be used again for another message. Ask again after every change. To change a message, name it with the `account`, `folder` and `remote` of its row.
-- `flags` contains changes that the server does not have yet.
+- `flags` contains changes that the server does not have yet. `order` leaves out messages that are about to be moved.
+- While a move of a message waits, `flag` answers that it is gone.
 - Errors are `{"error":…}` with `locked` or `busy` (more than 4 connections) before the first question, and `invalid` or `storage` as an answer.
 
 A lock interrupts a running question, closes the second connection to the profile and ends every client's connection before it replies `locked`.

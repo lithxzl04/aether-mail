@@ -3,6 +3,7 @@
 use crate::{
     Envelope, Error, Interrupter, Result,
     flag::{overlay, waiting},
+    moving::hidden,
     sync::split,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
@@ -83,8 +84,9 @@ impl Reader {
         Ok(mailboxes.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The messages of some mailboxes, newest first and each once. Starts after `after`, and says
-    /// where to go on if there may be more than `limit`. Unknown mailboxes are empty.
+    /// The messages of some mailboxes, newest first and each once, without those that are about to
+    /// be moved. Starts after `after`, and says where to go on if there may be more than `limit`.
+    /// Unknown mailboxes are empty.
     pub fn order(
         &mut self,
         mailboxes: &[i64],
@@ -131,6 +133,8 @@ impl Reader {
         let next = spots.last().copied().filter(|_| spots.len() == limit);
         // One that is in several of the mailboxes.
         spots.dedup();
+        let hidden = hidden(&tx)?;
+        spots.retain(|(_, id)| !hidden.contains(id));
         Ok((spots, next))
     }
 

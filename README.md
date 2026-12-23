@@ -65,7 +65,7 @@ nix build
 )
 ```
 
-The bottom line shows the keys. Marking as read and starring work on the invented mail too. The message "synthetic beta" refuses every change, so that you can see what the window says then. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+The bottom line shows the keys. Marking as read, starring, archiving and deleting work on the invented mail too. The message "synthetic beta" refuses every change, so that you can see what the window says then. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
 
 ## Storage tests
 

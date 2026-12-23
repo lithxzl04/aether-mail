@@ -3,7 +3,7 @@
 use super::{Bench, round, run};
 use crate::{
     mailbox::{
-        Failure, Item, LABEL, Mailbox, Mutation, Position, Refusal, Stop, Written,
+        Failure, Goal, Item, LABEL, Mailbox, Move, Mutation, Position, Refusal, Stop, Written,
         jmap::{Jmap, endpoint, unix},
     },
     tls::{
@@ -944,6 +944,145 @@ fn a_session_kept_from_the_last_round_is_not_trusted_to_be_alive() {
         jmap.folders().await.unwrap();
         jmap.folders().await.unwrap();
         assert_eq!(jmap.write("a", &change).await, Written::Done);
+        server.await.unwrap();
+    });
+}
+
+/// The mailboxes `inbox`, `l` and `bin`, and these.
+fn boxes(more: &Value) -> Value {
+    let mut list = json!([{"id":"inbox","name":"Inbox","role":"inbox","parentId":null},
+        {"id":"l","name":"Label","role":null,"parentId":null},
+        // Not at the top.
+        {"id":"old","name":"Archive","role":null,"parentId":"l"},
+        {"id":"bin","name":"Papierkorb","role":"trash","parentId":null}]);
+    let all = list.as_array_mut().unwrap();
+    all.extend(more.as_array().unwrap().iter().cloned());
+    reply(
+        "Mailbox/get",
+        json!({"state":"m","notFound":[],"list":list}),
+    )
+}
+
+#[test]
+fn a_moved_message_leaves_the_inbox_and_a_missing_archive_is_made() {
+    let moved = || reply("Email/set", json!({"newState":"t","updated":{"A":null}}));
+    let archive = json!([{"id":"arch","name":"Archive","role":null,"parentId":null}]);
+    let made = |answer: Value| reply("Mailbox/set", answer);
+    let unsupported = Written::Refused(Refusal::Unsupported);
+    let to_archive = |id: &str| json!({"mailboxIds/inbox":null,(format!("mailboxIds/{id}")):true});
+    // Where to, the answers after the first list, the outcome, and the patch that was sent.
+    let cases = [
+        (
+            Goal::Trash,
+            archive.clone(),
+            vec![moved()],
+            Written::Done,
+            Some(json!({"mailboxIds":{"bin":true}})),
+        ),
+        (
+            Goal::Archive,
+            archive.clone(),
+            vec![moved()],
+            Written::Done,
+            Some(to_archive("arch")),
+        ),
+        // Made elsewhere since the names were read.
+        (
+            Goal::Archive,
+            json!([]),
+            vec![boxes(&archive), moved()],
+            Written::Done,
+            Some(to_archive("arch")),
+        ),
+        (
+            Goal::Archive,
+            json!([]),
+            vec![
+                boxes(&json!([])),
+                made(json!({"newState":"n","created":{"new":{"id":"made"}}})),
+                moved(),
+            ],
+            Written::Done,
+            Some(to_archive("made")),
+        ),
+        (
+            Goal::Archive,
+            json!([]),
+            vec![
+                boxes(&json!([])),
+                made(json!({"newState":"n","notCreated":{"new":{"type":"forbidden"}}})),
+            ],
+            unsupported,
+            None,
+        ),
+        // The move was not sent, so it is tried again later.
+        (
+            Goal::Archive,
+            json!([]),
+            vec![
+                boxes(&json!([])),
+                json!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{"),
+            ],
+            Written::NotSent(Failure::Interrupted),
+            None,
+        ),
+    ];
+    run(async {
+        for (n, (to, more, answers, expected, patch)) in cases.into_iter().enumerate() {
+            let mut responses = vec![session(3), boxes(&more)];
+            responses.extend(answers);
+            let (mut jmap, server) = peer(responses).await;
+            assert_eq!(jmap.folders().await.unwrap(), ["a"]);
+            jmap.mailboxes("a").await.unwrap();
+            let id = "a/A".into();
+            let written = jmap.relocate("a", &Move { id, to }).await;
+            assert_eq!(written, expected, "{n}");
+            let calls = server.await.unwrap();
+            let last = calls.last().unwrap();
+            match patch {
+                Some(patch) => assert_eq!(last[1]["update"], json!({"A":patch}), "{n}"),
+                None => assert_eq!(last[0], "Mailbox/set", "{n}"),
+            }
+            for call in calls.iter().filter(|call| call[0] == "Mailbox/set") {
+                let new = json!({"new":{"name":"Archive","role":"archive"}});
+                assert_eq!(call[1]["create"], new);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_lost_move_is_looked_up_by_its_mailboxes() {
+    let archive = json!([{"id":"arch","name":"Old","role":"archive","parentId":null}]);
+    let cases = [
+        (Goal::Archive, json!({"arch":true,"l":true}), true),
+        (Goal::Archive, json!({"inbox":true,"arch":true}), false),
+        (Goal::Trash, json!({"bin":true}), true),
+        (Goal::Trash, json!({"bin":true,"l":true}), false),
+        (Goal::Trash, json!({"inbox":true}), false),
+    ];
+    run(async {
+        let mut responses = vec![session(3), boxes(&archive)];
+        for (_, mailboxes, _) in &cases {
+            responses.push(get(
+                json!([{"id":"A","keywords":{},"mailboxIds":mailboxes}]),
+            ));
+        }
+        let mut gone = get(json!([]));
+        gone["methodResponses"][0][1]["notFound"] = json!(["A"]);
+        responses.push(gone);
+        let (mut jmap, server) = peer(responses).await;
+        jmap.folders().await.unwrap();
+        jmap.mailboxes("a").await.unwrap();
+        let wish = |to| Move {
+            id: "a/A".into(),
+            to,
+        };
+        for (to, mailboxes, moved) in cases {
+            let found = jmap.relocated("a", &wish(to)).await;
+            assert_eq!(found, Ok(moved), "{to:?} {mailboxes}");
+        }
+        assert_eq!(jmap.relocated("a", &wish(Goal::Trash)).await, Ok(true));
         server.await.unwrap();
     });
 }

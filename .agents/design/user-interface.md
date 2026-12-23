@@ -66,12 +66,13 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has three
 - **Every key is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line is made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
 - **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
+- **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. The bottom line says for 10 seconds what happened, and a screen reader is told too.
 - **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
 - **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
 
-Not built yet: choosing a mailbox or an account, search, archiving and deleting, themes, own key bindings, the command palette and the menu entry for the desktop.
+Not built yet: choosing a mailbox or an account, search, deleting for good, themes, own key bindings, the command palette and the menu entry for the desktop.
 
 ## Known limits
 
@@ -80,6 +81,7 @@ Not built yet: choosing a mailbox or an account, search, archiving and deleting,
 
 - **The slow start comes mostly from the icon theme.** With Papirus, which is set on the development laptop, GTK needs 0.8 s. With Adwaita it needs 0.3 s. Every GTK program there pays this. Choosing another theme inside the program did not help, at two different places. This needs another idea.
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
+- **A screen reader can be told an old row number** for the selected message after another one appeared above it, for example after `z`. The name and the total are right. Seen on the accessibility bus, cause not examined.
 - **Vulkan:** the driver for this graphics chip says that it is incomplete. In the trial both renderers drew exactly the same picture.
 
 ## Not tested

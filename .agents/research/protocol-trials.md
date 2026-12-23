@@ -662,3 +662,27 @@ Dovecot reports a role only for folders whose role is in its configuration. `CRE
 **Other programs**, from the same summary: without `MOVE`, Thunderbird, K-9 and Geary copy, mark and expunge. [K-9](https://github.com/thunderbird/thunderbird-android/blob/main/mail/protocols/imap/src/main/java/com/fsck/k9/mail/store/imap/RealImapFolder.kt) and [Geary](https://github.com/GNOME/geary/blob/main/src/engine/imap/api/imap-folder-session.vala) can fall back to a plain `EXPUNGE`. Without an archive folder, Thunderbird and Geary create one, and K-9 does not. Thunderbird has a report of [duplicates after an interrupted move](https://bugzilla.mozilla.org/show_bug.cgi?id=610131).
 
 **Not covered:** Gmail's `All Mail` as a target, a server without `MOVE`, a slow server, and any hosted provider.
+
+## D42 • Moves at Dovecot and Stalwart through mail.sock
+
+2026-12-23 • The release build of `aetherd serve --sync` with invented mail in a network namespace with nothing but loopback, as in D40. A second client listed every folder of the server afterwards. A small proxy stood between Aether and Dovecot and closed the connection right after it had passed on a `UID MOVE`, before the answer. High confidence for this setup, none for other servers. The scripts are not kept.
+
+Two setups, one run each: Dovecot 2.4.5 with CONDSTORE and QRESYNC together with Stalwart 0.15.5, and Dovecot with neither extension, whose trash is called `Bin`, has the role, and stands beside a folder `Trash` without one.
+
+|Case|Result|
+|---|---|
+|Three seconds after asking|gone from Aether's list, still in the inbox on the server|
+|One to the trash, two to an archive that did not exist|there 11.0 and 11.3 s after asking. `Archive` was made and subscribed|
+|Trash with a role beside one that only has the name|the one with the role was used|
+|Undo within the 10 seconds|the message never left the inbox|
+|Undo after the move|answered as too late|
+|A message that another client deleted meanwhile|not counted as refused|
+|Three moves whose connection broke after sending|all moved, one copy of each, none refused|
+|Dovecot stopped while a move was waiting|stayed hidden, not given up, moved 0.8 and 2.1 s after the restart|
+|Everything at the end|every message in exactly one folder, the same inbox on both sides|
+|Stalwart, archive a message that also has a label|the label stays, the inbox is replaced by a new mailbox with the role archive|
+|Stalwart, to the trash|the trash is its only mailbox|
+
+The broken connections are the case that made two copies of every message in [D41](#d41--moving-mail), where the move was sent again.
+
+Not covered: a server that answers only after a long time, a server without `MOVE` (scripted in the daemon's tests), Gmail's labels, and any hosted provider.

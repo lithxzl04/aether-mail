@@ -76,3 +76,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [D38 The subject header against Dovecot](protocol-trials.md#d38--the-subject-header-against-dovecot) repeats the D36 trial with the new request, odd subjects and QRESYNC.
 
 [D41 Moving mail](protocol-trials.md#d41--moving-mail) shows that a move sent again after a broken connection can leave two copies, and which providers have a move command.
+
+[D42 Moves through mail.sock](protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock) runs the finished feature against both servers, with connections cut right after the move was sent.

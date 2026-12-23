@@ -25,6 +25,8 @@ trait Mailbox: Send + 'static {
     async fn page(&mut self, folder: &str, from: Position<'_>, limit: usize)
         -> Result<Batch, Failure>;
     async fn write(&mut self, folder: &str, change: &Mutation) -> Written;
+    async fn relocate(&mut self, folder: &str, wish: &Move) -> Written;
+    async fn relocated(&mut self, folder: &str, wish: &Move) -> Result<bool, Failure>;
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure>;
     fn disconnect(&mut self);
 }
@@ -67,6 +69,7 @@ enum Written {
 - `write` has no `Result`. A plain error would not say whether the change may have happened, and that is the only question that matters here.
 - The intent is claimed durably before the call (D23). `Unknown` is never sent again automatically. The daemon calls `observe` and compares the result with the exact revision it sent (D20), within the read budget of D21 to D24.
 - One change per call. Batches (D19) can come later without changing the outcomes.
+- `relocate` and `relocated` are the same pair for a move to the archive or the trash ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). `relocate` is never `Done` without a sign that this message moved. It may make a missing archive first, and an error there is `NotSent`, because the move itself did not leave.
 - An `observe` result never moves a sync cursor.
 
 ## Failures

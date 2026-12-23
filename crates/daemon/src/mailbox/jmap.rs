@@ -1,8 +1,8 @@
 //! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    Batch, CALL_LIMIT, Coverage, Envelope, Failure, Item, Mailbox, Marks, Mutation, PAGE_BYTES,
-    Place, Position, Refusal, Written, label,
+    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
+    Mutation, PAGE_BYTES, Place, Position, Refusal, Written, label, recognize, target,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
@@ -38,7 +38,7 @@ pub struct Jmap {
     pages_left: usize,
     failure: Option<Failure>,
     /// The mailboxes that have a name, and when the server was asked.
-    named: BTreeSet<String>,
+    places: Vec<Place>,
     asked: Option<Instant>,
 }
 
@@ -170,15 +170,18 @@ pub(super) fn unix(date: &str) -> Option<i64> {
 // window shows folders.
 fn places(reply: &Value) -> Vec<Place> {
     let list = reply["list"].as_array().into_iter().flatten();
-    let place = |mailbox: &Value| {
+    let place = |mailbox: &'_ Value| {
         let remote = mailbox["id"].as_str().filter(|key| id(key))?;
-        Some(Place {
+        let name = mailbox["name"].as_str()?;
+        let place = Place {
             remote: remote.to_owned(),
-            name: label(mailbox["name"].as_str()?),
+            name: label(name),
             role: mailbox["role"].as_str().map(label),
-        })
+        };
+        let top = mailbox["parentId"].is_null();
+        Some((top.then(|| name.to_owned()), place))
     };
-    list.filter_map(place).collect()
+    recognize(list.filter_map(place).collect())
 }
 
 /// A header that must not be ambiguous.
@@ -261,7 +264,7 @@ impl Jmap {
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,
-            named: BTreeSet::new(),
+            places: Vec::new(),
             asked: None,
         }
     }
@@ -274,7 +277,7 @@ impl Jmap {
             session: None,
             pages_left: PAGES_PER_ROUND,
             failure: None,
-            named: BTreeSet::new(),
+            places: Vec::new(),
             asked: None,
         }
     }
@@ -284,6 +287,21 @@ impl Jmap {
             self.session = Some(Session::discover(&self.tls, &self.login).await?);
         }
         self.session.as_mut().ok_or(Interrupted)
+    }
+
+    /// A change lost in a dead connection may have happened, and finding out costs checks. So it
+    /// never goes first on an old one.
+    async fn enter_to_write(&mut self, folder: &str) -> Result<&mut Session> {
+        if self.session.as_ref().is_some_and(|s| s.idle) {
+            self.session = None;
+        }
+        self.enter(folder).await
+    }
+
+    fn inbox(&self) -> Option<String> {
+        let mut inbox = self.places.iter();
+        let inbox = inbox.find(|place| place.role.as_deref() == Some("inbox"))?;
+        Some(inbox.remote.clone())
     }
 
     async fn enter(&mut self, folder: &str) -> Result<&mut Session> {
@@ -608,14 +626,11 @@ impl Session {
         })
     }
 
-    async fn set(&mut self, key: &str, change: &Mutation) -> Written {
+    async fn set(&mut self, key: &str, patch: Value) -> Written {
         if !self.writable {
             return Written::Refused(Refusal::Forbidden);
         }
-        let escaped = change.flag.replace('~', "~0").replace('/', "~1");
-        let path = format!("keywords/{escaped}");
-        // PatchObject removes a keyword with null. False is not a valid keyword value.
-        let args = json!({"update":{(key):{(path):change.on.then_some(true)}}});
+        let args = json!({"update":{(key):patch}});
         let Ok(request) = self.request("Email/set", args) else {
             return Written::Refused(Refusal::Invalid);
         };
@@ -642,6 +657,25 @@ impl Session {
             };
         }
         receipt(&reply, key)
+    }
+
+    /// Makes the archive and returns its ID. The move itself was not sent yet, so any error
+    /// leaves it as it was.
+    async fn create(&mut self) -> std::result::Result<String, Written> {
+        if !self.writable {
+            return Err(Written::Refused(Refusal::Forbidden));
+        }
+        let args = json!({"create":{"new":{"name":ARCHIVE,"role":Goal::Archive.role()}}});
+        match self.read("Mailbox/set", args).await {
+            Ok(reply) => {
+                let made = reply["created"]["new"]["id"].as_str().filter(|key| id(key));
+                let made = made.map(str::to_owned);
+                made.ok_or(Written::Refused(Refusal::Unsupported))
+            }
+            // Trying again would not help.
+            Err(Protocol) => Err(Written::Refused(Refusal::Unsupported)),
+            Err(failure) => Err(Written::NotSent(failure)),
+        }
     }
 }
 
@@ -692,7 +726,7 @@ impl Mailbox for Jmap {
             return Ok(Vec::new());
         }
         let session = self.enter(folder).await?;
-        let args = json!({"ids":null,"properties":["id","name","role"]});
+        let args = json!({"ids":null,"properties":["id","name","role","parentId"]});
         let places = match session.read("Mailbox/get", args).await {
             Ok(reply) => places(&reply),
             // Mail is worth more than names. A server may refuse to list very many mailboxes.
@@ -700,7 +734,7 @@ impl Mailbox for Jmap {
             Err(failure) => return Err(failure),
         };
         self.asked = Some(Instant::now());
-        self.named = places.iter().map(|place| place.remote.clone()).collect();
+        self.places.clone_from(&places);
         Ok(places)
     }
 
@@ -723,10 +757,11 @@ impl Mailbox for Jmap {
                 continue;
             }
             let mut batch = page?;
+            let named = |key: &str| self.places.iter().any(|place| place.remote == key);
             for (key, item) in &mut batch.changes {
                 *key = format!("{folder}/{key}");
                 if let Item::Put(_, _, marks) | Item::Mark(marks) = item
-                    && !marks.mailboxes.is_subset(&self.named)
+                    && !marks.mailboxes.iter().all(|key| named(key))
                 {
                     self.asked = None;
                 }
@@ -740,15 +775,81 @@ impl Mailbox for Jmap {
         let Some(key) = email_id(folder, &change.id).filter(|_| keyword(&change.flag)) else {
             return Written::Refused(Refusal::Invalid);
         };
-        // A change lost in a dead connection may have happened, and finding out costs checks. So
-        // it never goes first on an old one.
-        if self.session.as_ref().is_some_and(|s| s.idle) {
-            self.session = None;
-        }
-        match self.enter(folder).await {
-            Ok(session) => session.set(key, change).await,
+        let escaped = change.flag.replace('~', "~0").replace('/', "~1");
+        let path = format!("keywords/{escaped}");
+        match self.enter_to_write(folder).await {
+            // PatchObject removes a keyword with null. False is not a valid keyword value.
+            Ok(session) => {
+                let patch = json!({(path):change.on.then_some(true)});
+                session.set(key, patch).await
+            }
             Err(error) => Written::NotSent(error),
         }
+    }
+
+    async fn relocate(&mut self, folder: &str, wish: &Move) -> Written {
+        let Some(key) = email_id(folder, &wish.id) else {
+            return Written::Refused(Refusal::Invalid);
+        };
+        let mut to = target(&self.places, wish.to).map(|place| place.cloned());
+        if let Ok(None) = to {
+            // Somebody may have made one since the names were read. The next round stores them.
+            self.asked = None;
+            if let Err(error) = self.mailboxes(folder).await {
+                return Written::NotSent(error);
+            }
+            self.asked = None;
+            to = target(&self.places, wish.to).map(|place| place.cloned());
+        }
+        let to = match to {
+            Ok(place) => place.map(|place| place.remote),
+            Err(unclear) => return unclear,
+        };
+        // Every account has one. Without it the names are not known.
+        let Some(inbox) = self.inbox() else {
+            return Written::Refused(Refusal::Unsupported);
+        };
+        let session = match self.enter_to_write(folder).await {
+            Ok(session) => session,
+            Err(error) => return Written::NotSent(error),
+        };
+        let to = match to {
+            Some(to) => to,
+            None => match session.create().await {
+                Ok(made) => {
+                    self.places.push(Place {
+                        remote: made.clone(),
+                        name: ARCHIVE.into(),
+                        role: Some(wish.to.role().into()),
+                    });
+                    made
+                }
+                Err(written) => return written,
+            },
+        };
+        let patch = match wish.to {
+            Goal::Archive => json!({
+                (format!("mailboxIds/{inbox}")): null,
+                (format!("mailboxIds/{to}")): true,
+            }),
+            // Out of every other one (RFC 8621 §4.6).
+            Goal::Trash => json!({"mailboxIds":{(to):true}}),
+        };
+        match self.enter(folder).await {
+            Ok(session) => session.set(key, patch).await,
+            Err(error) => Written::NotSent(error),
+        }
+    }
+
+    async fn relocated(&mut self, folder: &str, wish: &Move) -> Result<bool> {
+        let Some(marks) = self.observe(folder, &wish.id).await? else {
+            return Ok(true);
+        };
+        Ok(match (wish.to, target(&self.places, wish.to)) {
+            (Goal::Archive, _) => !marks.mailboxes.contains(&self.inbox().ok_or(Protocol)?),
+            (Goal::Trash, Ok(Some(trash))) => marks.mailboxes.iter().eq([&trash.remote]),
+            (Goal::Trash, _) => return Err(Protocol),
+        })
     }
 
     async fn observe(&mut self, folder: &str, remote: &str) -> Result<Option<Marks>> {

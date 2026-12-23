@@ -1,6 +1,6 @@
 # Archiving and deleting mail • approved • 2026-12-23
 
-Approved in [ADR-0020](../decisions/ADR-0020-moving-mail.md). The user chose that Aether creates a missing archive folder, and that deleting for good gets a proposal of its own. The text below follows that. The tests behind it are in [D41](../research/protocol-trials.md#d41--moving-mail).
+Approved in [ADR-0020](../decisions/ADR-0020-moving-mail.md) and built in [T46](../logs/index.md), see [what differs](#built). The user chose that Aether creates a missing archive folder, and that deleting for good gets a proposal of its own. The text below follows that. The tests behind it are in [D41](../research/protocol-trials.md#d41--moving-mail).
 
 [ADR-0019](../decisions/ADR-0019-changing-flags.md) lets the window change two flags and leaves moving and deleting to a decision of their own. This is that decision. It needs no new package, no new table and no new profile version.
 
@@ -82,3 +82,21 @@ One new question to archive or delete, and one to take the last one back. Both n
 4. A check against Dovecot and Stalwart on this computer, with connections that break.
 
 **Way back:** remove the two questions. The profile keeps its version. An older Aether refuses a move that it finds in the queue, because it does not know the form.
+
+## Built
+
+The queue and what lists leave out are in [moving.rs](../../crates/storage/src/moving.rs), the waiting and the rules for a stuck move in [mailbox.rs](../../crates/daemon/src/mailbox.rs), and the servers' side in the [IMAP](../../crates/daemon/src/mailbox/imap.rs) and [JMAP](../../crates/daemon/src/mailbox/jmap.rs) adapters. Details that the proposal left open:
+
+- **`OK` alone does not settle an IMAP move.** The server also says that if the message was gone already. Without `COPYUID` for this message Aether looks at the inbox first. The same after most refusals, because a server may answer `NO` and still have moved the message.
+- **A new archive is subscribed** on IMAP, because many programs show only subscribed folders. If all folders of the account are inside the inbox, the new one is too.
+- **Before it makes an archive on JMAP,** Aether reads the mailboxes again. Their names can be ten minutes old, and somebody may have made one.
+- **A flag cannot be changed while a move waits.** The change would be sent after the move, when an IMAP message has another ID.
+- **If somebody else moved or deleted the message meanwhile,** that is no error. It is out of the inbox, which was the wish.
+- **The 10 seconds are stored as a time of day.** If the clock is set back meanwhile, the move is sent at once.
+
+Known limits:
+
+- An archived message is left out of all lists until the server has answered, also out of a JMAP label that it stays in. The window shows only the inbox, so this cannot be seen yet.
+- Each move is one command. A hundred archived messages are a hundred commands.
+- `z` goes back through everything archived or deleted since the window was unlocked, but only the last 10 seconds of it can still be undone.
+- In Gmail, archiving over IMAP would make a label `Archive`.

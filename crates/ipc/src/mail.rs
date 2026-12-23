@@ -12,6 +12,9 @@ use std::{
 /// The flags that a program may change.
 pub const SEEN: &str = "$seen";
 pub const STARRED: &str = "$flagged";
+/// Where a program may move a message.
+pub const ARCHIVE: &str = "archive";
+pub const TRASH: &str = "trash";
 
 /// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
 const ANSWER: usize = 8 * 1024 * 1024;
@@ -91,6 +94,17 @@ pub struct Row {
     /// Seconds since 1970 by the server's clock, or 0.
     pub received: i64,
     pub flags: Vec<String>,
+}
+
+/// What became of a request to move a message.
+#[derive(Debug, PartialEq)]
+pub enum Moved {
+    /// It is sent soon, and can be taken back until then.
+    Stored,
+    /// The message is not there any more.
+    Gone,
+    /// The account has this many folders for it, and not one.
+    NoFolder(u64),
 }
 
 impl Row {
@@ -226,6 +240,29 @@ impl Mail {
         number(answer["stored"].as_bool())
     }
 
+    /// Moves a message to [`ARCHIVE`] or [`TRASH`].
+    pub fn relocate(&mut self, row: &Row, to: &str) -> io::Result<Moved> {
+        let answer = self.get(
+            &json!({"ask":"move","account":row.account,"folder":row.folder,
+            "remote":row.remote,"to":to}),
+        )?;
+        Ok(match number(answer["stored"].as_bool())? {
+            true => Moved::Stored,
+            false => answer["folders"]
+                .as_u64()
+                .map_or(Moved::Gone, Moved::NoFolder),
+        })
+    }
+
+    /// Takes back a move. False if it was sent already.
+    pub fn take_back(&mut self, row: &Row) -> io::Result<bool> {
+        let answer = self.get(
+            &json!({"ask":"undo","account":row.account,"folder":row.folder,
+            "remote":row.remote}),
+        )?;
+        number(answer["undone"].as_bool())
+    }
+
     /// Forgets the refused changes, once the user knows about them.
     pub fn dismiss(&mut self, refused: Refused) -> io::Result<()> {
         self.get(&json!({"ask":"dismiss","last":refused.last}))?;
@@ -287,6 +324,10 @@ mod tests {
             json!({"error":"busy"}),
             json!({"something":"else"}),
             json!({"stored":true}),
+            json!({"stored":true}),
+            json!({"stored":false}),
+            json!({"stored":false,"folders":0}),
+            json!({"undone":false}),
         ]);
         let rows = mail.rows(&[1]).unwrap();
         assert_eq!(
@@ -304,10 +345,18 @@ mod tests {
         assert!(rows[0].is(&other));
         other.remote = "s".into();
         assert!(!rows[0].is(&other));
-        let asked = server.join().unwrap().pop().unwrap();
+        for expected in [Moved::Stored, Moved::Gone, Moved::NoFolder(0)] {
+            assert_eq!(mail.relocate(&rows[0], TRASH).unwrap(), expected);
+        }
+        assert!(!mail.take_back(&rows[0]).unwrap());
+        let asked = server.join().unwrap().split_off(6);
+        let mut named = json!({"ask":"undo","account":2,"folder":3,"remote":"r"});
+        assert_eq!(asked[4], named);
+        (named["ask"], named["to"]) = (json!("move"), json!("trash"));
+        assert_eq!(asked[1], named);
         let expected = json!({"ask":"flag","account":2,"folder":3,"remote":"r",
             "flag":"$flagged","on":true});
-        assert_eq!(asked, expected);
+        assert_eq!(asked[0], expected);
         // The daemon is gone.
         assert!(mail.text(1).is_err());
     }

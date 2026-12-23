@@ -1,9 +1,16 @@
 //! Marking mail as read and starring it (ADR-0019). A change waits in its folder's queue, and
 //! readers see it at once. The stored flags stay the server's until it confirms the change.
-use crate::{Error, Result, Store, sync::split};
+use crate::{
+    Error, Result, Store, Wish,
+    moving::{arrived, leaving},
+    sync::{millis, split},
+};
 use aether_core::Scope;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 /// A change the user asked for. Doing it twice has the same effect as doing it once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +52,11 @@ impl Mutation {
 }
 
 /// The number and the stored flags of a visible message.
-fn find(tx: &Transaction, scope: Scope, id: &str) -> Result<Option<(i64, BTreeSet<String>)>> {
+pub(crate) fn find(
+    tx: &Transaction,
+    scope: Scope,
+    id: &str,
+) -> Result<Option<(i64, BTreeSet<String>)>> {
     let found = tx.query_row(
         "SELECT local_id,flags FROM message m JOIN scope s ON s.account=m.account AND s.id=m.scope
         WHERE m.account=? AND m.scope=? AND m.remote_id=?
@@ -57,7 +68,7 @@ fn find(tx: &Transaction, scope: Scope, id: &str) -> Result<Option<(i64, BTreeSe
 }
 
 /// Lets the changes that a new scan held up go on, once it is published. An ID names the same
-/// message as before, but a change for one that is gone could never be sent.
+/// message as before, but a change for one that is gone could never be sent. A move is done then.
 pub(crate) fn resume(tx: &Transaction, scope: Scope) -> Result<()> {
     let key = [scope.account.to_be_bytes(), scope.id.to_be_bytes()];
     let mut held = tx.prepare(
@@ -65,15 +76,17 @@ pub(crate) fn resume(tx: &Transaction, scope: Scope) -> Result<()> {
     )?;
     let held = held.query_map(key, |r| Ok((r.get(0)?, r.get(1)?)))?;
     for (seq, payload) in held.collect::<rusqlite::Result<Vec<(i64, Vec<u8>)>>>()? {
-        let gone = match Mutation::decode(&payload) {
-            Some(change) => find(tx, scope, &change.id)?.is_none(),
+        let wish = Wish::decode(&payload);
+        let gone = match &wish {
+            Some(wish) => find(tx, scope, wish.id())?.is_none(),
             // Whoever sends it refuses it.
             None => false,
         };
         tx.execute(
-            match gone {
-                true => "UPDATE intent SET state='refused',refusal='gone' WHERE seq=?",
-                false => {
+            match (gone, wish) {
+                (true, Some(Wish::Move(_))) => "DELETE FROM intent WHERE seq=?",
+                (true, _) => "UPDATE intent SET state='refused',refusal='gone' WHERE seq=?",
+                (false, _) => {
                     "UPDATE intent SET state='pending',generation=(SELECT generation FROM scope s
                     WHERE s.account=intent.account AND s.id=intent.scope) WHERE seq=?"
                 }
@@ -110,16 +123,38 @@ pub(crate) fn overlay(flags: &mut BTreeSet<String>, changes: Option<&Vec<Mutatio
     changes.into_iter().flatten().for_each(|c| c.apply(flags));
 }
 
+/// Adds to the end of a folder's queue. A position that is void or not there yet holds it.
+pub(crate) fn queue(
+    tx: &Transaction,
+    scope: Scope,
+    payload: &[u8],
+    not_before: Duration,
+) -> Result<()> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Io(std::io::ErrorKind::Other))?;
+    tx.execute(
+        "INSERT INTO intent(account,scope,id,payload,state,generation,wait)
+        SELECT account,id,?3,?4,iif(cursor IS NULL,'blocked','pending'),generation,?5
+        FROM scope WHERE account=?1 AND id=?2",
+        params![
+            scope.account.to_be_bytes(),
+            scope.id.to_be_bytes(),
+            id,
+            payload,
+            millis(not_before)
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Queues a change unless it would change nothing. Replaces what was asked for before and has
-    /// not been sent. Returns false if the message is gone.
+    /// not been sent. Returns false if the message is gone or about to be moved.
     pub fn set_flag(&mut self, scope: Scope, change: &Mutation) -> Result<bool> {
         let bad = |c: char| c.is_whitespace() || c.is_control();
         if change.flag.is_empty() || change.flag.contains(bad) || change.id.is_empty() {
             return Err(Error::InvalidInput);
         }
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).map_err(|_| Error::Io(std::io::ErrorKind::Other))?;
         let (account, folder) = (scope.account.to_be_bytes(), scope.id.to_be_bytes());
         let payload = change.encode();
         let opposite = Mutation {
@@ -130,6 +165,10 @@ impl Store {
         let Some((_, mut flags)) = find(&tx, scope, &change.id)? else {
             return Ok(false);
         };
+        // It would be sent after the move, when the message has another ID.
+        if leaving(&tx, scope, &change.id)? {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM intent WHERE account=? AND scope=? AND state IN ('pending','blocked')
             AND payload IN (?,?)",
@@ -139,19 +178,14 @@ impl Store {
         let key = (account, folder, change.id.clone());
         overlay(&mut flags, waiting(&tx)?.get(&key));
         if flags.contains(&change.flag) != change.on {
-            tx.execute(
-                "INSERT INTO intent(account,scope,id,payload,state,generation)
-                SELECT account,id,?3,?4,iif(cursor IS NULL,'blocked','pending'),generation
-                FROM scope WHERE account=?1 AND id=?2",
-                params![account, folder, id, payload],
-            )?;
+            queue(&tx, scope, &payload, Duration::ZERO)?;
         }
         tx.commit()?;
         Ok(true)
     }
 
-    /// Ends a claimed change that the server confirmed. Its flag becomes the stored one in the
-    /// same step, so a reader never sees the old one again.
+    /// Ends a claimed change that the server confirmed. What it did is stored in the same step,
+    /// so a reader never sees the old state again.
     pub fn resolve(&mut self, scope: Scope, id: [u8; 16]) -> Result<()> {
         let tx = self.db.transaction()?;
         let payload: Option<Vec<u8>> = tx
@@ -162,16 +196,21 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let change = Mutation::decode(&payload.ok_or(Error::Conflict)?);
-        if let Some(change) = change
-            && let Some((message, mut flags)) = find(&tx, scope, &change.id)?
+        let wish = Wish::decode(&payload.ok_or(Error::Conflict)?);
+        if let Some(wish) = wish
+            && let Some((message, mut flags)) = find(&tx, scope, wish.id())?
         {
-            change.apply(&mut flags);
-            let flags: Vec<_> = flags.into_iter().collect();
-            tx.execute(
-                "UPDATE message SET flags=? WHERE local_id=?",
-                params![flags.join(" "), message],
-            )?;
+            match wish {
+                Wish::Flag(change) => {
+                    change.apply(&mut flags);
+                    let flags: Vec<_> = flags.into_iter().collect();
+                    tx.execute(
+                        "UPDATE message SET flags=? WHERE local_id=?",
+                        params![flags.join(" "), message],
+                    )?;
+                }
+                Wish::Move(wish) => arrived(&tx, scope, message, wish.to)?,
+            }
         }
         tx.commit()?;
         Ok(())
@@ -189,16 +228,18 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::{Change, Envelope, Marks, OperationState, Page, Reader, Refusal};
+    use crate::{
+        Asked, Change, Envelope, Goal, Marks, Move, OperationState, Page, Place, Reader, Refusal,
+    };
     use std::collections::BTreeMap;
 
     const PASS: &str = "synthetic flag test";
     const SEEN: &str = "$seen";
     const STAR: &str = "$flagged";
 
-    fn open() -> (tempfile::TempDir, Store, Reader, Scope) {
+    pub fn open() -> (tempfile::TempDir, Store, Reader, Scope) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("profile");
         Store::create(&dir, PASS).unwrap();
@@ -207,12 +248,25 @@ mod tests {
         (tmp, store, reader, scope)
     }
 
-    fn change(id: &str, flag: &str, on: bool) -> Mutation {
+    pub fn change(id: &str, flag: &str, on: bool) -> Mutation {
         Mutation {
             id: id.into(),
             flag: flag.into(),
             on,
         }
+    }
+
+    /// Names the mailboxes of a folder by what they are for.
+    pub fn places(store: &mut Store, folder: &str, roles: &[(&str, &str)]) -> Scope {
+        let scope = store.bind(7, folder).unwrap();
+        let place = |&(remote, role): &(&str, &str)| Place {
+            remote: remote.into(),
+            name: folder.into(),
+            role: (!role.is_empty()).then(|| role.into()),
+        };
+        let places: Vec<_> = roles.iter().map(place).collect();
+        store.describe(scope, &places).unwrap();
+        scope
     }
 
     fn marks(flags: &BTreeSet<String>) -> Marks {
@@ -222,10 +276,10 @@ mod tests {
         }
     }
 
-    type Mail = BTreeMap<String, BTreeSet<String>>;
+    pub type Mail = BTreeMap<String, BTreeSet<String>>;
 
     /// Scans the folder again and stores what the server has.
-    fn scan(store: &mut Store, scope: Scope, server: &Mail) {
+    pub fn scan(store: &mut Store, scope: Scope, server: &Mail) {
         let base = store.checkpoint(scope).unwrap();
         let base = store.apply(&base, Page::Reset, &[]).unwrap();
         finish(store, server, base);
@@ -249,7 +303,7 @@ mod tests {
     }
 
     /// What a list shows.
-    fn shown(reader: &mut Reader) -> Mail {
+    pub fn shown(reader: &mut Reader) -> Mail {
         let inbox = reader.mailboxes().unwrap()[0].id;
         let (spots, _) = reader.order(&[inbox], None, 100).unwrap();
         let ids: Vec<_> = spots.into_iter().map(|(_, id)| id).collect();
@@ -257,7 +311,7 @@ mod tests {
         rows.map(|row| (row.remote, row.flags)).collect()
     }
 
-    fn mail(flags: &[(&str, &[&str])]) -> Mail {
+    pub fn mail(flags: &[(&str, &[&str])]) -> Mail {
         let set = |flags: &[&str]| flags.iter().map(|&f| f.to_owned()).collect();
         flags.iter().map(|(id, f)| ((*id).into(), set(f))).collect()
     }
@@ -356,9 +410,11 @@ mod tests {
         assert!(store.claim(scope).unwrap().is_none());
     }
 
-    /// The list always shows the last wish for each flag, and otherwise what the server said.
+    /// The list always shows the last wish for each flag, leaves out what is about to be moved,
+    /// and otherwise shows what the server said.
     #[test]
     fn random_changes_match_a_model() {
+        const IDS: [&str; 4] = ["a", "b", "c", "d"];
         let mut seed = 7u64;
         let mut below = |n: u64| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -367,30 +423,37 @@ mod tests {
         let (_tmp, mut store, mut reader, scope) = open();
         let mut server: Mail = mail(&[("a", &[]), ("b", &[SEEN]), ("c", &[STAR]), ("d", &[])]);
         scan(&mut store, scope, &server);
+        places(&mut store, "Trash", &[("", "trash")]);
         let mut stored = server.clone();
         // Wishes that are not settled yet, and the one that was sent.
-        let mut wishes: Vec<Mutation> = Vec::new();
-        let mut sent: Option<([u8; 16], Mutation)> = None;
-        for _ in 0..600 {
-            match below(8) {
+        let mut wishes: Vec<Wish> = Vec::new();
+        let mut sent: Option<([u8; 16], Wish)> = None;
+        // Each kind of outcome that is worth reaching.
+        let mut seen = [0; 6];
+        for _ in 0..1000 {
+            let first = usize::from(sent.is_some());
+            let id = IDS[below(4) as usize];
+            let moved = |w: &Wish| matches!(w, Wish::Move(w) if w.id == id);
+            match below(11) {
                 0..=2 => {
-                    let id = ["a", "b", "c", "d"][below(4) as usize];
                     let wish = change(id, [SEEN, STAR][below(2) as usize], below(2) == 0);
-                    assert_eq!(store.set_flag(scope, &wish), Ok(true));
-                    let first = usize::from(sent.is_some());
-                    let same = |w: &Mutation| (&w.id, &w.flag) == (&wish.id, &wish.flag);
-                    let mut n = 0;
-                    wishes.retain(|w| {
-                        n += 1;
-                        n <= first || !same(w)
-                    });
-                    let mut now = stored[id].clone();
-                    wishes
-                        .iter()
-                        .filter(|w| same(w))
-                        .for_each(|w| w.apply(&mut now));
-                    if now.contains(&wish.flag) != wish.on {
-                        wishes.push(wish);
+                    let stays = stored.contains_key(id) && !wishes.iter().any(moved);
+                    assert_eq!(store.set_flag(scope, &wish), Ok(stays));
+                    if stays {
+                        let same = |w: &Wish| {
+                            matches!(w, Wish::Flag(w)
+                            if (&w.id, &w.flag) == (&wish.id, &wish.flag))
+                        };
+                        unsent(&mut wishes, first, &|w| !same(w));
+                        let mut now = stored[id].clone();
+                        for w in wishes.iter().filter(|w| same(w)) {
+                            apply(w, &mut now);
+                        }
+                        if now.contains(&wish.flag) != wish.on {
+                            wishes.push(Wish::Flag(wish));
+                        }
+                    } else {
+                        seen[0] += 1;
                     }
                 }
                 3 | 4 if sent.is_none() => {
@@ -399,45 +462,107 @@ mod tests {
                     sent = next.map(|op| (op.id, wishes[0].clone()));
                 }
                 3 | 4 => {
-                    let (id, wish) = sent.take().unwrap();
+                    let (sent, wish) = sent.take().unwrap();
                     wishes.remove(0);
                     if below(3) == 0 {
-                        store.refuse(scope, id, Refusal::Unconfirmed).unwrap();
+                        store.refuse(scope, sent, Refusal::Unconfirmed).unwrap();
+                        seen[1] += usize::from(matches!(wish, Wish::Move(_)));
                     } else {
                         for mail in [&mut server, &mut stored] {
-                            wish.apply(mail.get_mut(&wish.id).unwrap());
+                            if let Wish::Move(_) = wish {
+                                seen[2] += usize::from(mail.remove(wish.id()).is_some());
+                            } else if let Some(flags) = mail.get_mut(wish.id()) {
+                                apply(&wish, flags);
+                            }
                         }
-                        store.resolve(scope, id).unwrap();
+                        store.resolve(scope, sent).unwrap();
                     }
                 }
-                // Somebody else changes something, which the next sync reports.
-                5 => {
-                    let id = ["a", "b", "c", "d"][below(4) as usize];
-                    let flag = [SEEN, STAR][below(2) as usize];
-                    change(id, flag, below(2) == 0).apply(server.get_mut(id).unwrap());
-                }
-                6 => {
+                // Somebody else changes, deletes or brings back a message, which the next sync
+                // reports.
+                5 | 6 => match below(4) {
+                    0 => drop(server.remove(id)),
+                    n => {
+                        let flags = server.entry(id.to_owned()).or_default();
+                        change(id, [SEEN, STAR][below(2) as usize], n == 1).apply(flags);
+                    }
+                },
+                7 => {
                     let base = store.checkpoint(scope).unwrap();
+                    let envelope = Envelope::default();
                     let marks: Vec<_> = server.iter().map(|(id, f)| (id, marks(f))).collect();
+                    let gone = stored.keys().filter(|id| !server.contains_key(*id));
                     let changes: Vec<_> = marks
                         .iter()
-                        .map(|(id, marks)| Change::Mark { id, marks })
+                        .map(|(id, marks)| match stored.contains_key(*id) {
+                            true => Change::Mark { id, marks },
+                            false => Change::Put {
+                                id,
+                                body: id,
+                                envelope: &envelope,
+                                marks,
+                            },
+                        })
+                        .chain(gone.map(|id| Change::Delete { id }))
                         .collect();
                     store
                         .apply(&base, Page::Delta("s".into()), &changes)
                         .unwrap();
                     stored = server.clone();
                 }
-                _ => {
+                8 => {
                     scan(&mut store, scope, &server);
                     stored = server.clone();
+                    seen[3] +=
+                        usize::from(unsent(&mut wishes, first, &|w| stored.contains_key(w.id())));
+                }
+                9 => {
+                    let wish = Move {
+                        id: id.into(),
+                        to: Goal::Trash,
+                    };
+                    let asked = store.set_move(scope, &wish, Duration::ZERO).unwrap();
+                    let on_its_way = sent.as_ref().is_some_and(|(_, w)| moved(w));
+                    if stored.contains_key(id) && !on_its_way {
+                        assert_eq!(asked, Asked::Stored);
+                        unsent(&mut wishes, first, &|w| !moved(w));
+                        wishes.push(Wish::Move(wish));
+                    } else {
+                        assert_eq!(asked, Asked::Gone);
+                        seen[4] += usize::from(on_its_way);
+                    }
+                }
+                _ => {
+                    let taken = unsent(&mut wishes, first, &|w| !moved(w));
+                    assert_eq!(store.take_back(scope, id), Ok(taken));
+                    seen[5] += usize::from(taken);
                 }
             }
             let mut expected = stored.clone();
             for wish in &wishes {
-                wish.apply(expected.get_mut(&wish.id).unwrap());
+                match wish {
+                    Wish::Move(wish) => drop(expected.remove(&wish.id)),
+                    wish => drop(expected.get_mut(wish.id()).map(|flags| apply(wish, flags))),
+                }
             }
             assert_eq!(shown(&mut reader), expected);
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    }
+
+    /// Drops wishes that were not sent. Returns whether there were any.
+    fn unsent(wishes: &mut Vec<Wish>, sent: usize, keep: &dyn Fn(&Wish) -> bool) -> bool {
+        let before = wishes.len();
+        let mut rest = wishes.split_off(sent);
+        rest.retain(keep);
+        wishes.extend(rest);
+        wishes.len() < before
+    }
+
+    fn apply(wish: &Wish, flags: &mut BTreeSet<String>) {
+        match wish {
+            Wish::Flag(change) => change.apply(flags),
+            Wish::Move(_) => unreachable!(),
         }
     }
 }

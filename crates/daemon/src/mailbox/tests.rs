@@ -522,6 +522,12 @@ impl Mailbox for Script {
         }
     }
 
+    async fn relocate(&mut self, _: &str, wish: &Move) -> Written {
+        let call = format!("move {} {}", wish.id, wish.to.role());
+        self.calls.lock().unwrap().push(call);
+        self.writes.pop_front().unwrap().unwrap()
+    }
+
     async fn observe(&mut self, _: &str, id: &str) -> Result<Option<Marks>, Failure> {
         self.calls.lock().unwrap().push(format!("read {id}"));
         let set = self.observed.pop_front().unwrap()?;
@@ -536,7 +542,8 @@ impl Mailbox for Script {
 
 /// Looks at every folder.
 async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
-    super::round(db, mailbox, true).await.map(Option::unwrap)
+    let (state, _) = super::round(db, mailbox, true).await?;
+    Ok(state.unwrap())
 }
 
 /// Queues one change per payload, with IDs from 1.
@@ -676,6 +683,26 @@ fn what_is_known_about_a_write_decides_what_happens_to_it() {
             None,
             &[],
         ),
+        // A move is over once the message is not there any more.
+        (
+            &[">trash a", CLEAR],
+            vec![Some(Written::Unknown), Some(Written::Done)],
+            vec![Ok(Some(true)), Ok(None)],
+            &["move a trash", "read a", "read a", "write b"],
+            Ok("synced@1"),
+            None,
+            &[],
+        ),
+        // The server may still be working on the first one, so there is no second.
+        (
+            &[">archive a", CLEAR],
+            vec![Some(Written::Unknown), Some(Written::Done)],
+            vec![Ok(Some(true)), Ok(Some(true)), Ok(Some(true))],
+            &["move a archive", "read a", "read a", "read a", "write b"],
+            Ok("synced@1,refused-1"),
+            None,
+            &[(1, Refusal::Unconfirmed)],
+        ),
         (
             &["*$seen a", "+$seen", "+ a", SET],
             vec![Some(Written::Done)],
@@ -801,6 +828,123 @@ fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
 }
 
 #[test]
+fn a_move_waits_until_it_may_be_sent() {
+    let bench = Bench::new();
+    let (db, events) = (bench.db(1), bench.events());
+    let move_to_archive = |id: &str, wait| {
+        let (wish, until) = (id.to_owned(), since_1970() + wait);
+        db.ask(move |store| {
+            let scope = store.bind(1, "INBOX")?;
+            let to = Goal::Archive;
+            store.set_move(scope, &Move { id: wish, to }, until)
+        })
+    };
+    let all = ["a", "b", "c"].map(put).into();
+    let mut script = Script {
+        pages: [page(Coverage::Full("s1".into()), all)].into(),
+        writes: [Some(Written::Done), Some(Written::Done)].into(),
+        ..Script::default()
+    };
+    let calls = script.calls.clone();
+    let sent = || -> Vec<String> {
+        let calls = calls.lock().unwrap();
+        calls.iter().filter(|c| *c != "page").cloned().collect()
+    };
+    let queued = Arc::new(Notify::new());
+    let took = run(async {
+        round(&db, &mut script).await.unwrap();
+        assert_eq!(
+            move_to_archive("a", HOLD).await,
+            Ok(aether_storage::Asked::Stored)
+        );
+        let (_, held) = super::round(&db, &mut script, false).await.unwrap();
+        assert!((HOLD / 2..=HOLD).contains(&held.unwrap()), "{held:?}");
+        let undo = |store: &mut Store| {
+            let scope = store.bind(1, "INBOX")?;
+            store.take_back(scope, "a")
+        };
+        assert_eq!(db.ask(undo).await, Ok(true));
+        assert_eq!(
+            super::round(&db, &mut script, false).await,
+            Ok((None, None))
+        );
+        assert!(sent().is_empty());
+        // The clock was set back since.
+        move_to_archive("a", HOLD * 9).await.unwrap();
+        assert_eq!(
+            super::round(&db, &mut script, false).await,
+            Ok((None, None))
+        );
+        assert_eq!(sent(), ["move a archive"]);
+
+        // The task wakes up for it.
+        let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
+        let task = tokio::spawn(task);
+        while bench.states().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let start = Instant::now();
+        move_to_archive("b", SETTLE * 2).await.unwrap();
+        queued.notify_one();
+        while sent().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
+        start.elapsed()
+    });
+    assert!((SETTLE * 19 / 10..POLL / 2).contains(&took), "{took:?}");
+}
+
+#[test]
+fn a_mailbox_without_a_role_is_known_by_its_name() {
+    // The name at the top level or none, the role from the server, and the role it gets.
+    type Case = &'static [(
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    )];
+    let cases: [Case; 4] = [
+        &[
+            (Some("INBOX"), Some("inbox"), Some("inbox")),
+            (Some("ARCHIVES"), None, Some("archive")),
+            (Some("Trash"), None, Some("trash")),
+            (Some("Work"), None, None),
+            (None, None, None),
+        ],
+        // The server knows better.
+        &[
+            (Some("Deleted Messages"), Some("trash"), Some("trash")),
+            (Some("Trash"), None, None),
+        ],
+        &[(Some("Archive"), Some("junk"), Some("junk"))],
+        // It is not clear which one, so a move is refused.
+        &[
+            (Some("Archive"), None, Some("archive")),
+            (Some("archives"), None, Some("archive")),
+        ],
+    ];
+    for case in cases {
+        let found = case.iter().map(|(name, role, _)| {
+            let place = Place {
+                remote: String::new(),
+                name: "any".into(),
+                role: role.map(str::to_owned),
+            };
+            (name.map(str::to_owned), place)
+        });
+        let places = recognize(found.collect());
+        let roles: Vec<_> = places.iter().map(|place| place.role.as_deref()).collect();
+        let expected: Vec<_> = case.iter().map(|(_, _, role)| *role).collect();
+        assert_eq!(roles, expected);
+        let archives = roles.iter().filter(|r| **r == Some("archive")).count();
+        assert_eq!(target(&places, Goal::Archive).is_err(), archives > 1);
+        let trash = roles.contains(&Some("trash"));
+        assert_eq!(target(&places, Goal::Trash).is_ok(), trash);
+    }
+    assert!(NAMES[0].1.contains(&&*ARCHIVE.to_ascii_lowercase()));
+}
+
+#[test]
 fn a_round_for_a_change_leaves_the_other_folders_alone() {
     /// Two folders, and which of them were read.
     struct Two(Vec<String>);
@@ -830,11 +974,11 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
     let mut two = Two(Vec::new());
     run(async {
         queue(&db, &["+$seen a"]).await;
-        assert_eq!(super::round(&db, &mut two, false).await, Ok(None));
+        assert_eq!(super::round(&db, &mut two, false).await, Ok((None, None)));
         assert_eq!(two.0, ["INBOX"]);
-        assert_eq!(super::round(&db, &mut two, false).await, Ok(None));
+        assert_eq!(super::round(&db, &mut two, false).await, Ok((None, None)));
         assert_eq!(two.0, ["INBOX"]);
-        assert!(super::round(&db, &mut two, true).await.unwrap().is_some());
+        assert!(super::round(&db, &mut two, true).await.unwrap().0.is_some());
         assert!(two.0.contains(&"Other".to_owned()));
     });
 }

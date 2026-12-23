@@ -2,11 +2,12 @@
 //! thread, so a slow answer never holds up the window.
 use crate::{
     command::{COMMANDS, Place},
-    list::{Entry, Order},
+    list::{Entry, Order, follow},
     show,
 };
 use aether_ipc::{
-    LOCK, MAIL_SOCKET, Mail, Refused, Row, SEEN, STARRED, STATUS, UNLOCK, control, endpoint,
+    ARCHIVE, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED, STATUS, UNLOCK, control,
+    endpoint,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
@@ -23,6 +24,8 @@ use zeroize::Zeroizing;
 const ROWS: usize = 200;
 /// Mailboxes in one question.
 const MAILBOXES: usize = 100;
+/// How long a sentence stays in place of the key hints.
+const SAID: Duration = Duration::from_secs(10);
 
 type Shared = Arc<Mutex<Mail>>;
 
@@ -44,6 +47,8 @@ pub struct Window {
     text: gtk::TextView,
     scrolled: gtk::ScrolledWindow,
     hints: gtk::Label,
+    /// How many sentences were shown there.
+    said: Cell<u32>,
     /// Says how many changes were refused, and has a button to hide it.
     notice: gtk::Box,
     notice_text: gtk::Label,
@@ -61,6 +66,8 @@ pub struct Window {
     loading: Cell<bool>,
     /// The open message.
     open: Cell<Option<i64>>,
+    /// What was archived or deleted, the last one at the end.
+    moved: RefCell<Vec<Row>>,
 }
 
 async fn elsewhere<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -190,7 +197,7 @@ impl Window {
                 .build(),
             empty: gtk::Label::builder()
                 .css_classes(["quiet"])
-                .label("No mail yet")
+                .label("No mail here")
                 .build(),
             list: gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>),
             selection,
@@ -205,6 +212,7 @@ impl Window {
                 .build(),
             scrolled: gtk::ScrolledWindow::builder().vexpand(true).build(),
             hints: label("hints"),
+            said: Cell::new(0),
             notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             notice_text: label("notice-text"),
             hide: gtk::Button::with_label("Hide (x)"),
@@ -216,6 +224,7 @@ impl Window {
             wanted: RefCell::default(),
             loading: Cell::new(false),
             open: Cell::new(None),
+            moved: RefCell::default(),
         });
         this.arrange();
         this.connect();
@@ -369,6 +378,10 @@ impl Window {
 
     fn turn_to(&self, page: &str) {
         self.pages.set_visible_child_name(page);
+        self.show_hints();
+    }
+
+    fn show_hints(&self) {
         let place = self.place();
         let display = WidgetExt::display(&self.window);
         let hint = |command: &crate::command::Command| {
@@ -380,6 +393,7 @@ impl Window {
         let commands = commands.filter(|c| Some(c.place) == place && !c.label.is_empty());
         let hints: Vec<_> = commands.filter_map(hint).collect();
         self.hints.set_text(&hints.join("   "));
+        self.hints.remove_css_class("said");
         self.hints.set_visible(place.is_some());
     }
 
@@ -539,12 +553,17 @@ impl Window {
     }
 
     fn show_order(&self, ids: Vec<i64>) {
-        let selected = self.order.id(self.selection.selected());
+        let (old, at) = (self.order.ids(), self.selection.selected());
+        let selected = self.order.id(at);
+        let position = follow(&old, at as usize, &ids);
         self.empty.set_visible(ids.is_empty());
         self.order.set(ids);
-        let position = selected.and_then(|id| self.order.position(id));
         if let Some(position) = position {
             self.selection.set_selected(position);
+            // The line that had the focus is gone.
+            if self.order.id(position) != selected && self.place() == Some(Place::List) {
+                self.go(0);
+            }
         }
     }
 
@@ -553,6 +572,7 @@ impl Window {
         self.mail.take();
         self.wanted.take();
         self.shown.take();
+        self.moved.take();
         self.close();
         self.order.set(Vec::new());
         self.show_refused(Refused::default());
@@ -629,11 +649,7 @@ impl Window {
     /// Sets or clears a flag of the open or the selected message. Without `on` it becomes the
     /// opposite of what it is.
     pub fn mark(self: &Rc<Self>, flag: &'static str, on: Option<bool>) {
-        let mail = self.mail.borrow().clone();
-        let selected = || self.order.id(self.selection.selected());
-        let id = self.open.get().or_else(selected);
-        let shown = id.and_then(|id| self.shown.borrow().get(&id).cloned());
-        let (Some(shown), Some(mail)) = (shown, mail) else {
+        let Some((shown, mail)) = self.current() else {
             return;
         };
         let this = self.clone();
@@ -670,11 +686,101 @@ impl Window {
                 }
                 // It is gone, and the list will show that.
                 Ok(None) => {}
-                Err(error) => {
-                    let problem = format!("The change is not stored: {error}");
-                    this.hints.set_text(&problem);
-                    this.announce(&problem);
+                Err(error) => this.say(&format!("The change is not stored: {error}")),
+            }
+        });
+    }
+
+    /// The open or the selected message, as it is on the screen.
+    fn current(&self) -> Option<(Row, Shared)> {
+        let mail = self.mail.borrow().clone();
+        let selected = || self.order.id(self.selection.selected());
+        let id = self.open.get().or_else(selected)?;
+        let shown = self.shown.borrow().get(&id).cloned();
+        shown.zip(mail)
+    }
+
+    /// Archives or deletes the open or the selected message.
+    pub fn relocate(self: &Rc<Self>, to: &'static str) {
+        let Some((row, mail)) = self.current() else {
+            return;
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            // The daemon goes by the server's name of the message, so this one is meant even if
+            // another one has its number now.
+            let asked = row.clone();
+            let answer = ask(&mail, move |mail| mail.relocate(&asked, to)).await;
+            if !this.is_current(&mail) {
+                return;
+            }
+            let archive = to == ARCHIVE;
+            match answer {
+                Ok(Moved::Stored) => {
+                    // Not to the next message, because opening it would mark it as read.
+                    if this.open.get() == Some(row.id) {
+                        this.back();
+                    }
+                    let mut ids = this.order.ids();
+                    ids.retain(|id| *id != row.id);
+                    this.show_order(ids);
+                    this.moved.borrow_mut().push(row);
+                    this.say(match archive {
+                        true => "Archived. Press z to undo.",
+                        false => "Moved to the trash. Press z to undo.",
+                    });
                 }
+                // It is gone, and the list will show that.
+                Ok(Moved::Gone) => {}
+                Ok(Moved::NoFolder(0)) => {
+                    this.say(&format!("This account has no {to} folder"));
+                }
+                Ok(Moved::NoFolder(_)) => {
+                    let problem = format!("This account has more than one {to} folder");
+                    this.say(&problem);
+                }
+                Err(error) => this.say(&format!("The change is not stored: {error}")),
+            }
+        });
+    }
+
+    /// Takes back the last message that was archived or deleted, if it was not sent yet.
+    pub fn take_back(self: &Rc<Self>) {
+        let (last, mail) = (self.moved.borrow_mut().pop(), self.mail.borrow().clone());
+        let (Some(row), Some(mail)) = (last, mail) else {
+            return self.say("There is nothing to undo");
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let asked = row.clone();
+            let answer = ask(&mail, move |mail| mail.take_back(&asked)).await;
+            if !this.is_current(&mail) {
+                return;
+            }
+            match answer {
+                // The list will show it.
+                Ok(true) => this.say("The message is back in the inbox"),
+                Ok(false) => this.say("Too late to undo, the server has been told"),
+                Err(error) => {
+                    this.moved.borrow_mut().push(row);
+                    this.say(&format!("This cannot be undone now: {error}"));
+                }
+            }
+        });
+    }
+
+    /// Shows a sentence in place of the key hints for a while.
+    fn say(self: &Rc<Self>, text: &str) {
+        self.hints.set_text(text);
+        self.hints.add_css_class("said");
+        self.announce(text);
+        let said = self.said.get().wrapping_add(1);
+        self.said.set(said);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            glib::timeout_future(SAID).await;
+            if this.said.get() == said {
+                this.show_hints();
             }
         });
     }

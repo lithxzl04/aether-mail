@@ -3,8 +3,8 @@
 use super::{Bench, PAGE, Random, Server, converge, run};
 use crate::{
     mailbox::{
-        Batch, Coverage, Db, Failure, Item, Mailbox, Mutation, Position, Refusal, Stop, Written,
-        imap::Imap, pull, push,
+        Batch, Coverage, Db, Failure, Goal, Item, Mailbox, Move, Mutation, Place, Position,
+        Refusal, Stop, Written, imap::Imap, pull, push,
     },
     outbox::since_1970,
     tls::{
@@ -1478,4 +1478,226 @@ fn comparing_uids_converges_on_the_server_after_random_faults() {
 #[test]
 fn condstore_converges_on_the_server_after_random_faults() {
     converges([Offer::Condstore, Offer::Unconfirmed]);
+}
+
+/// A connection that has listed `folders`, to a server with MOVE.
+fn with_folders(folders: &str) -> Script {
+    let mut script = hello(false);
+    script.pop();
+    let offer = "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\nTAG OK done\r\n";
+    script.push(("CAPABILITY", offer.into()));
+    script.push(("LIST \"\" *", format!("{folders}TAG OK done\r\n")));
+    script
+}
+
+fn moving(id: &str, to: Goal) -> Move {
+    Move { id: id.into(), to }
+}
+
+const MOVED: &str = "* OK [COPYUID 5 7 1] moved\r\n* 3 EXPUNGE\r\nTAG OK done\r\n";
+
+#[test]
+fn a_message_goes_to_the_folder_that_the_server_marks_or_that_has_the_name() {
+    use Goal::{Archive, Trash};
+    const ONLY: &str = "* LIST () \"/\" INBOX\r\n";
+    let refused = || Written::Refused(Refusal::Unsupported);
+    // The other folders, where to, what the client sends besides opening the inbox, the answer.
+    type Case = (
+        &'static str,
+        Goal,
+        &'static [(&'static str, &'static str)],
+        Written,
+    );
+    let cases: [Case; 9] = [
+        // As at iCloud.
+        (
+            "* LIST (\\HasNoChildren \\Trash) \"/\" \"Deleted Messages\"\r\n* LIST () \"/\" Trash\r\n",
+            Trash,
+            &[("UID MOVE 7 \"Deleted Messages\"", MOVED)],
+            Written::Done,
+        ),
+        (
+            "* LIST () \"/\" Archive\r\n* LIST () \"/\" Work/Archives\r\n",
+            Archive,
+            &[("UID MOVE 7 Archive", MOVED)],
+            Written::Done,
+        ),
+        // On this server every folder is inside the inbox.
+        (
+            "* LIST () \".\" INBOX.Trash\r\n",
+            Trash,
+            &[("UID MOVE 7 INBOX.Trash", MOVED)],
+            Written::Done,
+        ),
+        (
+            "* LIST () \".\" INBOX.Trash\r\n",
+            Archive,
+            &[
+                ("CREATE INBOX.Archive", "TAG OK done\r\n"),
+                ("SUBSCRIBE INBOX.Archive", "TAG NO never\r\n"),
+                ("UID MOVE 7 INBOX.Archive", MOVED),
+            ],
+            Written::Done,
+        ),
+        (
+            "",
+            Archive,
+            &[
+                ("CREATE Archive", "TAG NO [ALREADYEXISTS] there\r\n"),
+                ("SUBSCRIBE Archive", "TAG OK done\r\n"),
+                ("UID MOVE 7 Archive", MOVED),
+            ],
+            Written::Done,
+        ),
+        (
+            "",
+            Archive,
+            &[("CREATE Archive", "TAG NO no\r\n")],
+            refused(),
+        ),
+        // Nothing was sent, so it is tried again later.
+        (
+            "",
+            Archive,
+            &[("CREATE Archive", "")],
+            Written::NotSent(Failure::Interrupted),
+        ),
+        ("* LIST () \"/\" Bin\r\n", Trash, &[], refused()),
+        (
+            "* LIST (\\Trash) \"/\" A\r\n* LIST (\\Trash) \"/\" B\r\n",
+            Trash,
+            &[],
+            refused(),
+        ),
+    ];
+    for (n, (others, to, commands, expected)) in cases.into_iter().enumerate() {
+        let inbox = match others.contains("\".\"") {
+            true => "* LIST () \".\" INBOX\r\n",
+            false => ONLY,
+        };
+        let mut script = with_folders(&format!("{inbox}{others}"));
+        for (command, answer) in commands {
+            if command.starts_with("UID") {
+                script.push((SELECT, selected(42, 10, None, "")));
+            }
+            script.push((command, (*answer).into()));
+        }
+        if !matches!(expected, Written::NotSent(_)) {
+            script.push((END, String::new()));
+        }
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            let written = imap.relocate("INBOX", &moving("42/7", to)).await;
+            assert_eq!(written, expected, "{n}");
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_new_archive_is_made_once_and_mailboxes_have_their_roles() {
+    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Sent) \"/\" Out\r\n";
+    let mut script = with_folders(list);
+    script.extend([
+        ("CREATE Archive", "TAG OK done\r\n".to_owned()),
+        ("SUBSCRIBE Archive", "TAG OK done\r\n".into()),
+        (SELECT, selected(42, 10, None, "")),
+        ("UID MOVE 7 Archive", MOVED.into()),
+        // Without a copy it is not certain.
+        ("UID MOVE 8 Archive", "TAG OK done\r\n".into()),
+        (END, String::new()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        imap.folders().await.unwrap();
+        for (folder, role) in [("INBOX", "inbox"), ("Out", "sent")] {
+            let place = Place {
+                remote: String::new(),
+                name: folder.into(),
+                role: Some(role.into()),
+            };
+            assert_eq!(imap.mailboxes(folder).await.unwrap(), [place]);
+        }
+        for (id, expected) in [("42/7", Written::Done), ("42/8", Written::Unknown)] {
+            let written = imap.relocate("INBOX", &moving(id, Goal::Archive)).await;
+            assert_eq!(written, expected);
+        }
+        // It would only get another number.
+        let same = imap
+            .relocate("Archive", &moving("1/1", Goal::Archive))
+            .await;
+        assert_eq!(same, Written::Refused(Refusal::Unsupported));
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn only_a_copy_of_this_message_settles_a_move() {
+    use Refusal::{Forbidden, Invalid, Unsupported};
+    const TRASH: &str = "* LIST () \"/\" INBOX\r\n* LIST (\\Trash) \"/\" T\r\n";
+    for (answer, expected) in [
+        ("TAG OK [COPYUID 5 9:5 1:5] done\r\n", Written::Done),
+        (
+            "* OK [COPYUID 5 1,7 1:2] a\r\nTAG OK done\r\n",
+            Written::Done,
+        ),
+        // It was gone, or the server says nothing about copies.
+        ("TAG OK done\r\n", Written::Unknown),
+        ("* 3 EXPUNGE\r\nTAG OK done\r\n", Written::Unknown),
+        ("TAG OK [COPYUID 5 8 1] done\r\n", Written::Unknown),
+        // It can have happened all the same.
+        ("* OK [COPYUID 5 7 1] a\r\nTAG NO no\r\n", Written::Unknown),
+        ("TAG NO [EXPUNGEISSUED] gone\r\n", Written::Unknown),
+        ("TAG NO [TRYCREATE] none\r\n", Written::Refused(Unsupported)),
+        ("TAG NO [OVERQUOTA] full\r\n", Written::Refused(Unsupported)),
+        ("TAG NO [NOPERM] no\r\n", Written::Refused(Forbidden)),
+        ("TAG BAD no\r\n", Written::Refused(Invalid)),
+        ("", Written::Unknown),
+    ] {
+        let mut script = with_folders(TRASH);
+        script.push((SELECT, selected(42, 10, None, "")));
+        script.push(("UID MOVE 7 T", answer.into()));
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            let written = imap.relocate("INBOX", &moving("42/7", Goal::Trash)).await;
+            assert_eq!(written, expected, "{answer}");
+        });
+        server.join().unwrap();
+    }
+    // Another epoch, a folder that may only be read, and a server without MOVE.
+    let read_only = selected(42, 10, None, "").replace("READ-WRITE", "READ-ONLY");
+    for (opened, expected) in [
+        (
+            Some(selected(43, 10, None, "")),
+            Written::NotSent(Failure::Expired),
+        ),
+        (Some(read_only), Written::Refused(Forbidden)),
+        (None, Written::Refused(Unsupported)),
+    ] {
+        let mut script = with_folders(TRASH);
+        match opened {
+            Some(opened) => script.push((SELECT, opened)),
+            None => {
+                let offer = script
+                    .iter_mut()
+                    .rev()
+                    .find(|(sent, _)| *sent == "CAPABILITY");
+                let (_, offer) = offer.unwrap();
+                *offer = offer.replace(" MOVE", "");
+            }
+        }
+        script.push((END, String::new()));
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            let written = imap.relocate("INBOX", &moving("42/7", Goal::Trash)).await;
+            assert_eq!(written, expected);
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
 }

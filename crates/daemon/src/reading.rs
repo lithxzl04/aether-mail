@@ -1,13 +1,20 @@
 //! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
-//! and queues changes of two flags (ADR-0019). Any program of the user may ask while Aether is
-//! unlocked. A lock closes all of it.
+//! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020).
+//! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
 //! has one question and one answer at a time.
-use crate::{hold, mailbox::Job, session::Event};
+use crate::{
+    hold,
+    mailbox::{HOLD, Job},
+    outbox::since_1970,
+    session::Event,
+};
 use aether_core::Scope;
 use aether_ipc::{SEEN, STARRED, invalid, receive, send};
-use aether_storage::{Error, Interrupter, Listed, Mutation, Reader, Row, Spot, Store};
+use aether_storage::{
+    Asked, Error, Goal, Interrupter, Listed, Move, Mutation, Reader, Row, Spot, Store,
+};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     io::Errno,
@@ -75,6 +82,17 @@ type Answer = Result<Value, Fault>;
 
 pub fn refuse(socket: &UnixStream, why: &str) -> io::Result<()> {
     send(socket, &json!({"error":why}))
+}
+
+/// Names a message as the server does, because a number can later be another message's.
+fn message(question: &Value) -> Result<(Scope, String), Fault> {
+    let number = |name: &str| question[name].as_u64().ok_or(Fault::Invalid);
+    let scope = Scope {
+        account: number("account")?,
+        id: number("folder")?,
+    };
+    let id = question["remote"].as_str().ok_or(Fault::Invalid)?;
+    Ok((scope, id.to_owned()))
 }
 
 fn numbers(value: &Value, most: usize) -> Result<Vec<i64>, Fault> {
@@ -195,6 +213,8 @@ impl Desk {
                     None => Err(Fault::Invalid),
                 },
                 Some("flag") => self.flag(&question),
+                Some("move") => self.relocate(&question),
+                Some("undo") => self.take_back(&question),
                 Some("dismiss") => self.dismiss(&question),
                 _ => self.answer(&question),
             };
@@ -250,24 +270,50 @@ impl Desk {
         Ok(answered.recv().map_err(|_| Fault::Storage)??)
     }
 
-    /// Names the message as the server does, because a number can later be another message's.
+    fn wake(&self, account: u64) {
+        if let Some(queued) = hold(&self.queued).get(&account) {
+            queued.notify_one();
+        }
+    }
+
     fn flag(&self, question: &Value) -> Answer {
-        let number = |name: &str| question[name].as_u64().ok_or(Fault::Invalid);
-        let text = |name: &str| question[name].as_str().ok_or(Fault::Invalid);
-        let (account, id) = (number("account")?, number("folder")?);
+        let (scope, id) = message(question)?;
         let change = Mutation {
-            id: text("remote")?.to_owned(),
-            flag: text("flag")?.to_owned(),
+            id,
+            flag: question["flag"].as_str().ok_or(Fault::Invalid)?.to_owned(),
             on: question["on"].as_bool().ok_or(Fault::Invalid)?,
         };
         if ![SEEN, STARRED].contains(&&*change.flag) {
             return Err(Fault::Invalid);
         }
-        let stored = self.store(move |store| store.set_flag(Scope { account, id }, &change))?;
-        if stored && let Some(queued) = hold(&self.queued).get(&account) {
-            queued.notify_one();
+        let stored = self.store(move |store| store.set_flag(scope, &change))?;
+        if stored {
+            self.wake(scope.account);
         }
         Ok(json!({"stored":stored}))
+    }
+
+    fn relocate(&self, question: &Value) -> Answer {
+        let (scope, id) = message(question)?;
+        let role = question["to"].as_str();
+        let to = Goal::ALL.into_iter().find(|to| Some(to.role()) == role);
+        let to = to.ok_or(Fault::Invalid)?;
+        let until = since_1970() + HOLD;
+        let asked = self.store(move |store| store.set_move(scope, &Move { id, to }, until))?;
+        Ok(match asked {
+            Asked::Stored => {
+                self.wake(scope.account);
+                json!({"stored":true})
+            }
+            Asked::Gone => json!({"stored":false}),
+            Asked::NoPlace(folders) => json!({"stored":false,"folders":folders}),
+        })
+    }
+
+    fn take_back(&self, question: &Value) -> Answer {
+        let (scope, id) = message(question)?;
+        let undone = self.store(move |store| store.take_back(scope, &id))?;
+        Ok(json!({"undone":undone}))
     }
 
     /// The user has seen that these changes were given up.
@@ -437,6 +483,9 @@ mod tests {
             wish("$seen $flagged", json!(true)),
             wish("$seen", json!(1)),
             json!({"ask":"dismiss"}),
+            relocation("inbox"),
+            json!({"ask":"move","to":"trash"}),
+            json!({"ask":"undo","account":7,"folder":1}),
         ] {
             assert_eq!(peer.get(nonsense), json!({"error":"invalid"}));
         }
@@ -488,6 +537,44 @@ mod tests {
         assert_eq!(peer.get(json!({"ask":"dismiss","last":last})), json!({}));
         let refused = peer.get(json!({"ask":"mailboxes"}))["refused"].clone();
         assert_eq!(refused["count"], 0);
+    }
+
+    /// Asks to move the older message.
+    fn relocation(to: &str) -> Value {
+        json!({"ask":"move","account":7,"folder":1,"remote":"1","to":to})
+    }
+
+    #[test]
+    fn a_move_hides_the_message_and_can_be_taken_back() {
+        let (_tmp, _writer, desk) = desk();
+        let mut peer = Peer::new(&desk);
+        let woken = || std::pin::pin!(desk.queued(7).notified()).enable();
+        let mailbox = peer.get(json!({"ask":"mailboxes"}))["mailboxes"][0]["id"].clone();
+        let order = json!({"ask":"order","mailboxes":[mailbox]});
+        let all = peer.get(order.clone())["messages"].clone();
+        assert!(!woken());
+        let none = json!({"stored":false,"folders":0});
+        assert_eq!(peer.get(relocation("trash")), none);
+        assert!(!woken());
+        assert_eq!(peer.get(relocation("archive")), json!({"stored":true}));
+        assert!(woken());
+        assert_eq!(peer.get(order.clone())["messages"], json!([all[0]]));
+        let state = desk.store(|store| {
+            let scope = store.bind(7, "INBOX")?;
+            Ok(store.outstanding(scope)?.unwrap().1)
+        });
+        let Ok(aether_storage::OperationState::Held(until)) = state else {
+            panic!("it is not held");
+        };
+        let left = until.saturating_sub(since_1970());
+        assert!((HOLD / 2..=HOLD).contains(&left), "{left:?}");
+        let undo = json!({"ask":"undo","account":7,"folder":1,"remote":"1"});
+        assert_eq!(peer.get(undo.clone()), json!({"undone":true}));
+        assert_eq!(peer.get(undo), json!({"undone":false}));
+        assert_eq!(peer.get(order)["messages"], all);
+        let mut gone = relocation("archive");
+        gone["remote"] = json!("3");
+        assert_eq!(peer.get(gone), json!({"stored":false}));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use aether_core::Scope;
-use aether_ipc::{Mail, Mailbox, SEEN, STARRED};
+use aether_ipc::{ARCHIVE, Mail, Mailbox, Moved, Row, SEEN, STARRED, TRASH};
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
@@ -216,14 +216,15 @@ fn mail_is_read_until_the_next_lock() {
     // The second account answers only on its third attempt. A window that asks after every
     // change sees its mail without asking in vain.
     let (mut mail, mut changes) = (connect(), connect());
+    let inboxes;
     let order = loop {
         let mailboxes = mail.mailboxes().unwrap().mailboxes;
-        let inbox = |b: &Mailbox| b.role.as_deref() == Some("inbox");
-        assert!(mailboxes.iter().all(inbox));
-        let ids: Vec<_> = mailboxes.iter().map(|b| b.id).collect();
+        let inbox = |b: &&Mailbox| b.role.as_deref() == Some("inbox");
+        let ids: Vec<_> = mailboxes.iter().filter(inbox).map(|b| b.id).collect();
         let order = mail.order(&ids).unwrap();
         // Both have 300 messages and send them in pages.
         if order.messages.len() == 600 {
+            inboxes = ids;
             break order;
         }
         changes.change(order.revision).unwrap();
@@ -256,6 +257,17 @@ fn mail_is_read_until_the_next_lock() {
     });
     assert_eq!(starred(&mut mail), [1]);
 
+    // A move hides the message at once, and is not sent for some seconds.
+    let listed = |mail: &mut Mail, row: &Row| {
+        let order = mail.order(&inboxes).unwrap();
+        order.messages.contains(&row.id)
+    };
+    assert_eq!(mail.relocate(&rows[7], TRASH).unwrap(), Moved::Stored);
+    assert!(!listed(&mut mail, &rows[7]));
+    assert!(mail.take_back(&rows[7]).unwrap());
+    assert!(listed(&mut mail, &rows[7]));
+    assert_eq!(mail.relocate(&rows[8], ARCHIVE).unwrap(), Moved::Stored);
+
     // A lock ends both, also the one that waits.
     let mut revision = order.revision;
     let waiting = std::thread::spawn(move || {
@@ -274,6 +286,7 @@ fn mail_is_read_until_the_next_lock() {
     let mut mail = connect();
     assert_eq!(starred(&mut mail), [1]);
     assert_eq!(refused(&mut mail), told);
+    assert!(listed(&mut mail, &rows[7]) && !listed(&mut mail, &rows[8]));
     mail.dismiss(told).unwrap();
     assert_eq!(refused(&mut mail).count, 0);
     assert!(command(root, "lock").output().unwrap().status.success());

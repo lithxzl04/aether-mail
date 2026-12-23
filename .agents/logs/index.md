@@ -352,3 +352,23 @@ T45 • 2026-12-23 • [Marking mail as read and starring it](../design/changing
 A change that can be sent during a new scan was not noticed at first, because an older one was always in front of it. The test now covers a scan that starts with an empty queue.
 
 Not covered by a test: the window's keys and its check that the message is still the same one.
+
+T46 • 2026-12-23 • [Archiving and deleting](../design/moving-mail.md#built), ADR-0020 at base ddf6b7a.
+
+- `nix flake check --builders '' --cores 2 --no-write-lock-file -L` passed on the development laptop with 166 tests. Its source equals the committed one.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 166 tests passed (8 core, 41 storage, 2 ipc, 5 window, 110 daemon, one storage measurement ignored).
+- `cargo audit --no-fetch` found no vulnerabilities, only the known chrono warning. No new package and no new feature. The schema is still v8.
+- Moves arrived at a local Dovecot and a local Stalwart, also after connections that broke right after the command was sent ([D42](../research/protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock)).
+
+**The real window** ran in sway without a screen, as in T44, at full and at half width. Archiving, deleting, several at once, undo in reverse order, undo when it was too late, a refused move that brings the message back, deleting from an open message, emptying the inbox, keys on the empty inbox and a lock showed what they should. The accessibility bus reported every effect. At half width the keys for scrolling and locking are cut off in the bottom line.
+
+**Two things that only the pictures showed,** both fixed: the sentence about undo was as dim as the keys it replaces, and an inbox that was just emptied said "No mail yet".
+
+**Two wrong assumptions on the way:**
+
+- The first draft of the proposal said that moving twice is harmless. A race against Dovecot made two copies of every message ([D41](../research/protocol-trials.md#d41--moving-mail)). That is why a move is never sent again by itself.
+- A test expected every invented mailbox to be an inbox. The invented accounts have a trash now.
+
+**Deliberate faults** in a scratch copy each failed a test, 39 in all: 14 in the queue and what lists leave out, 6 in the waiting and in finding the folders, 11 in the IMAP adapter, 5 in the JMAP adapter, 2 in `mail.sock` and 1 in the window's selection.
+
+Not covered by a test: the window's keys, and a server that takes long to answer a move.
