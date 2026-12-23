@@ -43,3 +43,5 @@
 [ADR-0021](ADR-0021-deleting-for-good.md) lets the same programs delete mail for good, only from the trash, and move it back from there to the inbox.
 
 [ADR-0022](ADR-0022-message-text.md) has `mail-parser` read the text of messages, keeps the text of all mail and the HTML of the last 90 days, and changes the profile to v9.
+
+[ADR-0023](ADR-0023-saving-attachments.md) has the window save attachments into the download folder, fetched by the daemon in pieces, and lets the login of a Fastmail account go to Fastmail's download domain.

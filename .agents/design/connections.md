@@ -59,7 +59,7 @@ Built in step 4 ([jmap.rs](../../crates/daemon/src/mailbox/jmap.rs)).
 
 A token is sent as `Bearer` and a password as `Basic`. Which one it is comes from the account, since Fastmail takes only tokens and self-hosted servers often take passwords.
 
-**Where the secret may go.** A redirect, `apiUrl` or `uploadUrl` must be HTTPS, without user info, on the account's port, and on its host or a subdomain. Anything else is `Protocol` and nothing is sent. The same origin would be too strict: a Fastmail account was reported with its API on `phl.api.fastmail.com`. Downloads come from another domain there and need their own rule when message bodies are designed.
+**Where the secret may go.** A redirect, `apiUrl` or `uploadUrl` must be HTTPS, without user info, on the account's port, and on its host or a subdomain. Anything else is `Protocol` and nothing is sent. The same origin would be too strict: a Fastmail account was reported with its API on `phl.api.fastmail.com`. Downloads come from another domain there. So `downloadUrl` may also be on `fastmailusercontent.com` or below it, on port 443, if the account is at `fastmail.com` ([ADR-0023](../decisions/ADR-0023-saving-attachments.md)). Nothing else gets this exception.
 
 The HTTP client allows HTTPS only and has no proxy, cookies, automatic redirects or retries. A user who needs a proxy cannot connect yet.
 
