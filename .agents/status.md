@@ -82,4 +82,6 @@ The window can show every mailbox of every account, move a message from the tras
 
 ## HTML mail • 2026-12-24
 
-The window shows HTML mail with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail), [measurements](research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)). A mail cannot run, load or open anything, and no name is looked up for it. `v` changes between HTML and text. **WebKitGTK 2.54.3 has known faults, so no real account may be connected before nixpkgs has 2.54.4 or newer.**
+The window shows HTML mail with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail), [measurements](research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)). A mail cannot run, load or open anything, and no name is looked up for it. `v` changes between HTML and text. WebKitGTK is 2.54.5, without the known faults of 2.54.3 ([T56](logs/index.md)). The trials with it also found that WebKit could live up to 5 seconds longer than the lock, which is corrected.
+
+Nothing is left to build before a first test account at a hosted provider. Connecting one needs the user's approval.

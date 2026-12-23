@@ -6,7 +6,18 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      libraries = [ pkgs.sqlcipher pkgs.dbus pkgs.gtk4 pkgs.webkitgtk_6_0 ];
+      # 2.54.3 has holes that a crafted mail can use (WSA-2026-0008). The same change waits in
+      # https://github.com/NixOS/nixpkgs/pull/596781. Until it is merged, WebKit is compiled here.
+      webkit = if pkgs.lib.versionAtLeast pkgs.webkitgtk_6_0.version "2.54.5" then pkgs.webkitgtk_6_0
+        else pkgs.webkitgtk_6_0.overrideAttrs (final: old: {
+          version = "2.54.5";
+          src = pkgs.fetchurl {
+            url = "https://webkitgtk.org/releases/webkitgtk-${final.version}.tar.xz";
+            hash = "sha256-AGqEySxxp/Fo1Nzn24s8vnvZL+bLXIdWXNv9Vq7b17E=";
+          };
+          separateDebugInfo = false;
+        });
+      libraries = [ pkgs.sqlcipher pkgs.dbus pkgs.gtk4 webkit ];
       # The tests start a private dbus-daemon.
       toolchain = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus.out ];
     in {

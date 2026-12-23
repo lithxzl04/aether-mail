@@ -103,4 +103,10 @@ webkit6 0.6.1 with WebKitGTK 2.54.3 on the development laptop, in an invisible s
 
 **Security notices:** [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html) of 2026-12-18 names five faults that 2.54.3 still has. Two are memory corruption by crafted content. 2.54.4 corrects them. All branches of nixpkgs had 2.54.3 on 2026-12-24.
 
+**Again with 2.54.5** ([T56](../logs/index.md)), the version that Aether uses now:
+
+- As built, the window asked for no name and sent no request, with all 45 kinds of addresses.
+- With the empty folders taken away, the rule and the policy alone also let no name through. Without all three, `css` was asked for. So both still work in this version.
+- 224 MB with the mail open and 282 MB after five of them. The pictures reached 1.8 to 2.0 GB in three runs, the grid 1.1 GB, and the nested tables 210 MB.
+
 Not covered: the mouse, a real newsletter, a faulty WebKit that breaks out of its sandbox, and other graphics drivers.

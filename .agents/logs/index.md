@@ -499,3 +499,16 @@ T55 • 2026-12-24 • [HTML mail](../design/user-interface.md#html-mail) in Web
 **Mistakes of the trial:** at first WebKit crashed in every mode, because the script passed on rights that its sandbox refuses, and all counts were zero. The next counts were too low, because the fake name service gave no proper answer. One comparison ran before the mail was open. None of these counts was used.
 
 Open: [WebKitGTK is too old for real mail](../design/connections.md#still-open-before-a-real-account).
+
+T56 • 2026-12-24 • WebKitGTK 2.54.5 and WebKit's end at a lock, at base 5dc3c77.
+
+- **The version.** `flake.nix` compiles 2.54.5, because the pinned nixpkgs has 2.54.3. Its hash is the one that webkitgtk.org publishes. The window and WebKit's own processes were seen to run from this build. All seven faults of [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html), the newest advisory, are corrected before 2.54.5.
+- `nix flake check` passed with 188 tests. The source it built is the same as the committed one.
+- In `nix develop`, all 188 tests passed before the window was corrected. After that fmt, clippy and the window's 7 tests passed again there. `cargo audit` found no vulnerability, and only the known warning about chrono.
+- **The trials of T55 with the real window** were repeated on the corrected build: remote addresses, links inside the mail and out of it, damaged and old HTML, quick paging, WebKit killed, a lock while it starts, and mail that needs too much memory. Nothing was asked for. The barriers were compared again too ([G4](../research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24)).
+
+**Found by the trial and corrected:** WebKit stayed for up to 5 seconds after a lock, with the mail in its memory. The timer that ends a mail which never finishes also kept WebKit alive. It was measured at 3.8 s, and came from the window's own code, not from the new version. Now all processes were gone 0.15 to 0.53 s after the lock, in seven cases.
+
+**Mistakes of the trial:** the first correction covered only the first mail after an unlock, which the crash trial showed. In one run most scripts did not start and the old logs were read. It was repeated with new logs that name the program they tested.
+
+Not covered: the mouse, and 2.54.6. That one appeared on the server on 2026-12-23. Its notes name several crashes, and no advisory.

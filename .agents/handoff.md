@@ -6,27 +6,15 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 
 **Pushed:** everything up to `626b4aa` (HTML mail). Later commits are local. Ask before pushing. A normal push is enough.
 
-**In the working tree, not committed:**
-- `flake.nix`: the [WebKit update](#first-finish-the-webkit-update). Compiled, not tried.
-- `research/`: notes D46 (one attachment over IMAP), G5 (links, saving and the desktop portal) and V5 (first account and OAuth). Another session wrote them on 2026-12-24. The session that wrote this handoff has not checked them. Read them before saving attachments, and commit them on their own.
+**In the working tree, not committed:** `research/` has the notes D46 (one attachment over IMAP), G5 (links, saving and the desktop portal) and V5 (first account and OAuth). Another session wrote them on 2026-12-24, and nobody has checked them since. Read them before saving attachments, and commit them on their own.
 
-## First: finish the WebKit update
+## WebKit is compiled here
 
-The pinned nixpkgs has WebKitGTK 2.54.3 with known holes ([why it matters](design/connections.md#still-open-before-a-real-account)). The change to 2.54.5 waits in [nixpkgs 596781](https://github.com/NixOS/nixpkgs/pull/596781), so the user chose to compile it on the laptop. `flake.nix` makes the same change and leaves out the debug information. It uses the package of nixpkgs again as soon as that has 2.54.5 or newer.
-
-**Done:** compiled without errors on 2026-12-24, in 4 hours. `nix develop` and the Nix check find this build.
+The pinned nixpkgs has WebKitGTK 2.54.3 with known holes ([why it matters](design/connections.md#still-open-before-a-real-account)). The change to 2.54.5 waits in [nixpkgs 596781](https://github.com/NixOS/nixpkgs/pull/596781), so `flake.nix` makes the same change, without the debug information. It uses the package of nixpkgs again as soon as that has 2.54.5 or newer. The window was tried with it ([T56](logs/index.md)).
 
 **Do not cause a second build.** Any change to the WebKit part of `flake.nix`, or a new nixpkgs without 2.54.5, compiles for 4 hours again. Check first with `nix build --no-link --dry-run .#devShells.x86_64-linux.default`: no `webkitgtk` may be in the list. A link in `.cargo/webkit-update/` protects the build from the weekly clean-up. That folder is local and also has the trial scripts, with a README.
 
-**Left to do:**
-1. In `nix develop`, build with `cargo build --release --locked --offline`. Confirm with `ldd` that `aether` uses 2.54.5.
-2. Repeat the window trials of [T55](logs/index.md) as the README describes: remote addresses, name lookups, memory, a crash, a lock.
-3. Run fmt, clippy, all 188 tests and `nix flake check` on the staged `flake.nix`.
-4. Correct what says that the version is too old: [connections](design/connections.md#still-open-before-a-real-account), [user interface](design/user-interface.md#html-mail), [status](status.md), [G4](research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24) and this file. Add a log entry and commit it with `flake.nix`.
-
-Until then no real account may be connected. Connecting one stays the user's decision afterwards too.
-
-**Is the update needed although scripts are off?** Yes. The sources of 2.54.3 and 2.54.4 were compared. Two of the faults need JavaScript, which a mail cannot run here. A third could not be found in the changes. Other corrections are in code that plain HTML reaches.
+**For the user to decide:** 2.54.6 appeared on 2026-12-23. Its notes name several crashes, and no advisory. Taking it means another 4 hours, or waiting for nixpkgs.
 
 ## State
 
@@ -35,8 +23,8 @@ Until then no real account may be connected. Connecting one stays the user's dec
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). **Next is the text of a message,** which real servers' mail does not have yet. It is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). **After the WebKit update, saving attachments is next,** which also brings the pictures that a mail carries with it.
-2. The user's decision about a first test account at a hosted provider (backlog I). [Before that](design/connections.md#still-open-before-a-real-account) the [WebKit update](#first-finish-the-webkit-update) has to be finished.
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). **Next is the text of a message,** which real servers' mail does not have yet. It is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). **Saving attachments is next,** which also brings the pictures that a mail carries with it.
+2. The user's decision about a first test account at a hosted provider (backlog I). [Nothing is left to build](design/connections.md#still-open-before-a-real-account) before that.
 
 Do not lock the user's screen or suspend the laptop without asking.
 

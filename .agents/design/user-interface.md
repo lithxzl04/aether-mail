@@ -85,15 +85,15 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has four 
 - **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
 - **Links are not opened.** The bottom line shows the address. Those to another place in the same mail work.
 - **A mail that needs too much ends.** After 5 seconds without a finished picture, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
-- **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end.
+- **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end, within about half a second ([T56](../logs/index.md)).
 
 Limits:
 
-- **Up to about 1.8 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
+- **Up to about 2 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
 - **Pictures that a mail brings as attachments** (`cid:`) are not shown yet. That needs fetching attachments.
 - **Nothing says that pictures were left out.**
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
-- **WebKit's own faults.** `cargo audit` does not see them. [The version is too old for real mail](connections.md#still-open-before-a-real-account).
+- **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 
 Not built yet: search, themes, own key bindings, the command palette and the menu entry for the desktop.
 

@@ -167,6 +167,6 @@ iCloud lists QRESYNC after login but does not confirm it, so the adapter works w
 
 ## Still open before a real account
 
-**WebKitGTK has to be 2.54.4 or newer.** The pinned nixpkgs has 2.54.3, and [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html) lists memory corruption by crafted content in it. On 2026-12-24 no branch of nixpkgs had a newer one. Until then only invented mail and local test servers may be shown.
+**WebKitGTK has to be 2.54.4 or newer,** because [WSA-2026-0008](https://webkitgtk.org/security/WSA-2026-0008.html) lists memory corruption by crafted content in 2.54.3. Aether uses 2.54.5 since [T56](../logs/index.md). The pinned nixpkgs still has 2.54.3, so `flake.nix` compiles the newer one. Look for new [advisories](https://webkitgtk.org/security.html) before connecting a real account, because nothing here reports them.
 
-Nothing else is left to build. The user decides about the first test account at a hosted provider.
+Nothing is left to build. The user decides about the first test account at a hosted provider.
