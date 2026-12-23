@@ -436,3 +436,17 @@ Removing 25 messages in one turn takes 3 ms without texts, and about 2 s if each
 **Decided while building:** in the copy of the old profile, moves and deletions that wait are given up. ADR-0014 did not speak about them, because v6 and v7 had none.
 
 Not covered: the upgrade of a large profile, and how much a profile grows with real mail.
+
+T52 • 2026-12-23 • [Fetching and reading texts](../design/message-text.md#fetching-in-detail), step 3 of ADR-0022 at base 6e71dc7.
+
+- `nix flake check` passed on the same source, with 186 tests.
+- In `nix develop`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and 186 tests passed. No new package.
+- 18 of 19 planted faults were noticed. The other one tells the window about every fetched text. That only costs time, and step 4 changes that place and gets a test for it.
+- **Local Dovecot 2.4.5,** 1,007 messages, with a program in between that hung up right after the first three requests for texts: all texts were there 5.9 seconds after the first sync, 136 requests, 1,067 KiB received. Nothing was marked as read. Among them were text with HTML and a 2 MiB attachment, the same attachment before the text, only HTML, Japanese, a broken structure, an empty message and 780 kB of plain text.
+- **Local Stalwart 0.15.5** over JMAP: the texts of the three messages in the inbox.
+
+**Changed after the first trial:** a message was given up for the session after two failures. Two dropped connections in a row did that to a good message, so it is four now.
+
+**What did not become readable:** a text behind an attachment of more than 256 KiB, and the message with the broken structure. Both show an empty text.
+
+Not covered: a slow or metered connection, a mailbox with many large attachments ([limit](../design/message-text.md#fetching-in-detail)), and any hosted provider.

@@ -1,8 +1,14 @@
 //! Reads mail with `mail-parser` (ADR-0022). Nothing else uses the library, so it can be replaced
 //! here. `cargo audit` does not know its security notices, see the decision.
-use super::{label, sender};
-use mail_parser::MessageParser;
+use super::{Body, Parts, label, sender};
+use aether_storage::{Attachment, Text};
+use mail_parser::{MessageParser, PartKind, decoders::html::html_to_text};
 use std::panic::catch_unwind;
+
+/// Longest text and HTML of a message that is kept.
+const LONGEST: usize = 1 << 20;
+/// Most attachments of a message that are listed.
+const ATTACHMENTS: usize = 100;
 
 /// What a list shows of a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +32,74 @@ pub fn header(lines: &[u8]) -> Option<Header> {
         }
     })
     .ok()
+}
+
+/// Reads the text and the list of attachments. `None` if that fails. It can take a while.
+pub fn message(body: Body) -> Option<Text> {
+    catch_unwind(|| {
+        let parts = match body {
+            Body::Parts(parts) => parts,
+            Body::Raw(bytes, cut) => take_apart(&bytes, cut)?,
+        };
+        let text = parts.text.into_iter().map(|(text, html)| match html {
+            true => html_to_text(&text),
+            false => text,
+        });
+        let text = text.collect::<Vec<_>>().join("\n").replace("\r\n", "\n");
+        let odd = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+        let body = text.replace(odd, " ");
+        let html = parts.html.join("\n").replace('\0', "\u{fffd}");
+        let cut = parts.cut
+            || body.len().max(html.len()) > LONGEST
+            || parts.attachments.len() > ATTACHMENTS;
+        let attachments = parts.attachments.into_iter().take(ATTACHMENTS);
+        let attachments = attachments.map(|one| Attachment {
+            name: line(&label(&one.name)),
+            kind: line(&label(&one.kind)),
+            ..one
+        });
+        Some(Text {
+            body: shorten(body),
+            html: (!html.is_empty()).then(|| shorten(html)),
+            cut,
+            attachments: attachments.collect(),
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+fn take_apart(bytes: &[u8], cut: bool) -> Option<Parts> {
+    let mail = MessageParser::default().parse(bytes)?;
+    let text = mail.text_body().filter_map(|part| {
+        let html = matches!(part.kind(), PartKind::Html);
+        Some((part.text()?.into_owned(), html))
+    });
+    let html = mail
+        .html_body()
+        .filter(|part| matches!(part.kind(), PartKind::Html));
+    let attachments = mail.attachments().map(|part| Attachment {
+        name: part.attachment_name().unwrap_or("").to_owned(),
+        kind: part.content_type().map_or_else(
+            || "text/plain".to_owned(),
+            |kind| format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or("")),
+        ),
+        size: part.decoded_len() as u64,
+    });
+    Some(Parts {
+        text: text.collect(),
+        html: html
+            .filter_map(|part| Some(part.text()?.into_owned()))
+            .collect(),
+        // One more than are kept, to tell that there are more.
+        attachments: attachments.take(ATTACHMENTS + 1).collect(),
+        cut,
+    })
+}
+
+fn shorten(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(LONGEST));
+    text
 }
 
 /// An encoded name can hold line breaks and other signs that have no place in a list.
@@ -110,5 +184,125 @@ mod tests {
         for wrong in ["", "yesterday", "NIL"] {
             assert_eq!(time(wrong), None, "{wrong}");
         }
+    }
+
+    fn raw(mail: &str) -> Option<Text> {
+        message(Body::Raw(mail.replace('\n', "\r\n").into(), false))
+    }
+
+    #[test]
+    fn a_message_is_taken_apart() {
+        let mail = "From: a@example.test
+Content-Type: multipart/mixed; boundary=m
+
+--m
+Content-Type: multipart/alternative; boundary=a
+
+--a
+Content-Type: text/plain; charset=iso-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+Gr=FC=DFe=07
+=00 two
+--a
+Content-Type: text/html; charset=utf-8
+
+<p>Grüße</p>
+--a--
+--m
+Content-Type: application/pdf
+Content-Disposition: attachment; filename*=utf-8''R%C3%BCck%0Ablick.pdf
+Content-Transfer-Encoding: base64
+
+QUJDREVG
+--m
+Content-Type: text/plain
+
+The end.
+--m--
+";
+        let found = raw(mail).unwrap();
+        assert_eq!(found.body, "Grüße \n  two\nThe end.");
+        assert_eq!(found.html.as_deref(), Some("<p>Grüße</p>"));
+        let pdf = Attachment {
+            name: "Rück blick.pdf".into(),
+            kind: "application/pdf".into(),
+            size: 6,
+        };
+        assert_eq!((found.attachments, found.cut), (vec![pdf], false));
+
+        // Cut off inside the first part, as when it is long.
+        let half = mail.find("=DF").unwrap();
+        let cut = message(Body::Raw(mail[..half].into(), true)).unwrap();
+        assert_eq!((&*cut.body, cut.html, cut.cut), ("Grü", None, true));
+
+        // Only HTML. Its text is shown, without scripts.
+        let found = raw("Content-Type: text/html\n\n<script>x()</script><b>one</b><p>two").unwrap();
+        assert_eq!(
+            found.body.split_whitespace().collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        assert!(found.html.is_some());
+        let plain = raw("Subject: x\n\nonly text\n").unwrap();
+        assert_eq!((plain.body.trim(), plain.html), ("only text", None));
+        assert_eq!(raw(""), None);
+    }
+
+    #[test]
+    fn what_the_server_took_apart_is_treated_alike() {
+        let parts = Parts {
+            text: vec![("a\r\nb\0".into(), false), ("<p>c</p>".into(), true)],
+            html: vec!["<p>\0</p>".into()],
+            attachments: Vec::new(),
+            cut: true,
+        };
+        let found = message(Body::Parts(parts)).unwrap();
+        assert_eq!(found.body.trim_end(), "a\nb \nc");
+        assert_eq!(found.html.as_deref(), Some("<p>\u{fffd}</p>"));
+        assert!(found.cut);
+        assert_eq!(
+            message(Body::Parts(Parts::default())),
+            Some(Text::default())
+        );
+    }
+
+    #[test]
+    fn a_huge_message_is_kept_in_part() {
+        let long = "ü".repeat(LONGEST);
+        let one = Attachment {
+            name: long.clone(),
+            kind: "a/b".into(),
+            size: 1,
+        };
+        for (parts, body, files) in [
+            (
+                Parts {
+                    text: vec![(format!("x{long}"), false)],
+                    ..Parts::default()
+                },
+                LONGEST - 1,
+                0,
+            ),
+            (
+                Parts {
+                    attachments: vec![one; ATTACHMENTS + 1],
+                    ..Parts::default()
+                },
+                0,
+                ATTACHMENTS,
+            ),
+        ] {
+            let found = message(Body::Parts(parts)).unwrap();
+            assert_eq!((found.body.len(), found.attachments.len()), (body, files));
+            assert!(found.cut && found.attachments.iter().all(|a| a.name.len() == 1024));
+        }
+        // Nested as deep as fits, on the small stack of a thread.
+        let mut deep = String::new();
+        for n in 0..5000 {
+            deep += &format!("Content-Type: multipart/mixed; boundary=b{n}\r\n\r\n--b{n}\r\n");
+        }
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        let read = thread.spawn(move || message(Body::Raw(deep.into(), true)));
+        assert!(read.unwrap().join().unwrap().is_some());
     }
 }

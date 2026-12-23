@@ -1,6 +1,6 @@
 # The text of a message • approved • 2026-12-23
 
-Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Steps 1 and 2 of the [order of work](#order-of-work) are built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
+Approved in [ADR-0022](../decisions/ADR-0022-message-text.md) as recommended. Steps 1 to 3 of the [order of work](#order-of-work) are built. It comes before [HTML mail](user-interface.md#2-html-mail-in-webkitgtk-and-a-window-without-a-network), which needs the same data. It adds a package, changes the profile (schema v9) and the [adapter contract](provider-interface.md), and adds to [mail.sock](ipc.md#mailsock).
 
 ## Problem
 
@@ -30,6 +30,22 @@ Changes of the user go before both, so a long download never holds back an archi
 If the text itself was cut, the window says so, and opening the message fetches more. The other way is to ask the server for the structure first and then for the right piece. That downloads less, but it needs two requests for each message, and the structure carries file names in the same form as `ENVELOPE`, whose answers our IMAP library rejects when a server gets them wrong ([D37](../research/protocol-trials.md#d37--answers-the-parser-rejects)). Structure answers themselves were not tried.
 
 Attachments are listed with name, type and size. Saving them comes later.
+
+#### Fetching in detail
+
+Built in step 3 ([mailbox.rs](../../crates/daemon/src/mailbox.rs), [text.rs](../../crates/daemon/src/mailbox/text.rs)).
+
+- **When:** after a round has brought all lists up to date, until the next round is due. Eight messages at a time, newest first, one folder after the other. Before each eight, a change of the user goes first.
+- **A message that the server fails at** must not block the others. If a request for eight fails, each of them is asked for alone. After four failures a message waits for the next unlock, and after 20 such messages the whole folder does. Only this session remembers that, because a bad connection can look the same.
+- **A message that the parser fails at,** or of which the server has nothing, is marked in the profile and not fetched again by itself.
+- **What is stored:** at most 1 MiB of text, 1 MiB of HTML and 100 attachments of a message. If there was more, it counts as cut off. Signs that have no place in a text, such as NUL, become spaces.
+- **The window is not told** about each text, because no list shows them.
+
+**Limits:**
+
+- **Traffic over IMAP.** A message with a large attachment costs 256 KiB, even if its text is one line. A mailbox with 10,000 of them would download 2.5 GB once. Asking for less first, or for the structure, would save most of it. To be decided with numbers from the first test account.
+- **An attachment before the text** hides the text if it is longer than 256 KiB.
+- **Nothing says how much is left to fetch,** and no setting turns it off, for example on a phone's connection.
 
 ### 3. How much is kept
 
@@ -96,6 +112,6 @@ Showing HTML, saving attachments, and conversations. HTML is next and needs WebK
 
 1. IMAP: sender, decoded subject and time in the list. Done ([T50](../logs/index.md)).
 2. Schema v9 with the migration, and the queue for texts. Done ([T51](../logs/index.md)).
-3. Fetching and parsing with both adapters, and search over the text.
+3. Fetching and parsing with both adapters, and search over the text. Done ([T52](../logs/index.md)).
 4. `mail.sock` and the window: the text, "cut off", "not here yet" and the list of attachments.
 5. A check against Dovecot and Stalwart, with damaged mail and broken connections.

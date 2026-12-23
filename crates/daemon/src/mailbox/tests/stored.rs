@@ -52,6 +52,7 @@ fn one_session_holds_every_kind_of_account() {
     let folder = || (SELECT, selected(42, 3, None, "* 1 EXISTS\r\n"));
     let one = message(2, "", "over imap") + "TAG OK done\r\n";
     let flags = "* 1 FETCH (UID 2 FLAGS ())\r\nTAG OK done\r\n";
+    let text = "* 1 FETCH (UID 2 BODY[]<0> {17}\r\nA: b\r\n\r\na walrus)\r\nTAG OK done\r\n";
     script.extend([
         ("LIST \"\" *", list.into()),
         folder(),
@@ -61,6 +62,7 @@ fn one_session_holds_every_kind_of_account() {
         ),
         folder(),
         ("UID FETCH 1:2 (UID FLAGS)", flags.into()),
+        ("UID FETCH 2 (UID BODY.PEEK[]<0.262144>)", text.into()),
         (END, String::new()),
     ]);
     let (imap, imap_server) = serve_text(vec![script]);
@@ -78,6 +80,8 @@ fn one_session_holds_every_kind_of_account() {
                 reply("Email/query", json!({"ids":["A"],"position":0})),
                 get(json!([mail("A")])),
                 delta("s", "s", &[], &[], &[]),
+                get(json!([{"id":"A", "bodyValues":{"1":{"value":"a walrus"}},
+                    "textBody":[{"partId":"1", "type":"text/plain"}]}])),
             ],
         )
         .await;
@@ -150,6 +154,7 @@ fn one_session_holds_every_kind_of_account() {
             ] {
                 let scope = store.bind(id, folder).unwrap();
                 assert_eq!(store.search(scope, word).unwrap(), [found]);
+                assert_eq!(store.search(scope, "walrus").unwrap(), [found]);
             }
             for id in [3, 5, 6] {
                 let recipient = store.outbox(id).unwrap().remove(0).recipients.remove(0);

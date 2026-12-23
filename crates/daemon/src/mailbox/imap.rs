@@ -1,8 +1,8 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
-    Mutation, Place, Position, Refusal, Written, label, recognize, target,
+    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks,
+    Move, Mutation, Place, Position, Refusal, Written, label, recognize, target,
     text::{self, Header, time},
 };
 use crate::{
@@ -31,6 +31,7 @@ use imap_next::{
     },
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
@@ -278,6 +279,8 @@ struct Message {
     uid: Option<u32>,
     flags: Option<BTreeSet<String>>,
     header: Option<Header>,
+    /// The message itself, or its beginning.
+    body: Option<Vec<u8>>,
     /// When the server received it, in seconds since 1970.
     received: Option<i64>,
     /// The answer could only be read in part.
@@ -310,6 +313,7 @@ impl Message {
 
     fn new(items: Vec1<MessageDataItem<'static>>) -> Self {
         let (mut uid, mut flags, mut header, mut received) = (None, None, None, None);
+        let mut body = None;
         for item in items {
             match item {
                 MessageDataItem::Uid(n) => uid = Some(n.get()),
@@ -321,7 +325,12 @@ impl Message {
                     })));
                 }
                 MessageDataItem::InternalDate(time) => received = Some(time.as_ref().timestamp()),
-                // Only the header is ever asked for.
+                MessageDataItem::BodyExt {
+                    section: None,
+                    data,
+                    ..
+                } => body = data.into_option().map(Cow::into_owned),
+                // No other section is ever asked for.
                 MessageDataItem::BodyExt { data, .. } => {
                     header = Some(read(&data.into_option().unwrap_or_default()));
                 }
@@ -332,6 +341,7 @@ impl Message {
             uid,
             flags,
             header,
+            body,
             received,
             cut: false,
         }
@@ -348,6 +358,7 @@ impl Message {
             uid: None,
             flags: None,
             header: None,
+            body: None,
             received: None,
             cut: true,
         };
@@ -387,9 +398,13 @@ impl Message {
                 this.received = str::from_utf8(&text[..end]).ok().and_then(time);
                 Some(&text[end + 1..])
             } else if let Some(text) = after(rest, "BODY[") {
+                let whole = text.starts_with(b"]");
                 let (length, text) = length(text)?;
-                text.split_at_checked(length).map(|(header, text)| {
-                    this.header = Some(read(header));
+                text.split_at_checked(length).map(|(data, text)| {
+                    match whole {
+                        true => this.body = Some(data.to_vec()),
+                        false => this.header = Some(read(data)),
+                    }
                     text
                 })
             } else {
@@ -525,12 +540,19 @@ fn fetch_set(sequence_set: SequenceSet, header: bool) -> Result<CommandBody<'sta
             peek: true,
         });
     }
-    Ok(CommandBody::Fetch {
+    Ok(command(sequence_set, items))
+}
+
+fn command(
+    sequence_set: SequenceSet,
+    items: Vec<MessageDataItemName<'static>>,
+) -> CommandBody<'static> {
+    CommandBody::Fetch {
         sequence_set,
         macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
         uid: true,
         modifiers: Vec::new(),
-    })
+    }
 }
 
 impl Connection {
@@ -1666,6 +1688,55 @@ impl Mailbox for Imap {
             Ok(())
         };
         connection.run(fetch(wanted, wanted, false)?, each).await?;
+        Ok(found)
+    }
+
+    // Not the structure first and then the right part. That takes two requests, and the
+    // structure has names that servers get wrong as in ENVELOPE.
+    async fn bodies(
+        &mut self,
+        folder: &str,
+        ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(String, Body)>> {
+        let wanted: BTreeMap<u32, &String> = ids
+            .iter()
+            .map(|id| Some((uid(id)?[1], id)))
+            .collect::<Option<_>>()
+            .ok_or(Protocol)?;
+        let [epoch, _] = ids.first().and_then(|id| uid(id)).ok_or(Protocol)?;
+        if ids
+            .iter()
+            .any(|id| uid(id).is_none_or(|[of, _]| of != epoch))
+        {
+            return Err(Expired);
+        }
+        let connection = self.connect().await?;
+        connection.ensure(folder, epoch).await?;
+        let uids: Vec<_> = wanted.keys().copied().collect();
+        let set = SequenceSet::try_from(uids.as_slice()).map_err(|_| Protocol)?;
+        let items = vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::BodyExt {
+                section: None,
+                partial: Some((0, limit.try_into().map_err(|_| Protocol)?)),
+                peek: true,
+            },
+        ];
+        let mut found = Vec::new();
+        let each = |reply| {
+            // Others only say that something changed, which the next round finds out.
+            if let Reply::Message(message) = reply
+                && let Some(mut body) = message.body
+                && let Some(id) = message.uid.and_then(|uid| wanted.get(&uid))
+            {
+                let cut = body.len() >= limit as usize;
+                body.truncate(limit as usize);
+                found.push(((*id).clone(), Body::Raw(body, cut)));
+            }
+            Ok(())
+        };
+        connection.run(command(set, items), each).await?;
         Ok(found)
     }
 

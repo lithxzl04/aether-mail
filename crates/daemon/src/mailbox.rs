@@ -8,12 +8,19 @@ use crate::{
 };
 use aether_core::Scope;
 use aether_storage::{
-    Change, Envelope, Error, Goal, Marks, OperationState, Page, Place, Refusal, Store, Wish,
+    Attachment, Change, Envelope, Error, Goal, Marks, OperationState, Page, Place, Refusal, Store,
+    Wish,
 };
 pub use aether_storage::{Move, Mutation};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{Notify, mpsc, oneshot},
+    task::spawn_blocking,
     time::{Instant, sleep, timeout, timeout_at},
 };
 
@@ -32,6 +39,13 @@ const CALL_LIMIT: Duration = Duration::from_secs(300);
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
 const PAGE: usize = if cfg!(test) { 3 } else { 125 };
 const PAGE_BYTES: usize = 1 << 20;
+/// Messages whose text is fetched at once, and how much of each.
+const TEXTS: usize = 8;
+const TEXT_BYTES: u32 = 256 << 10;
+/// How often the server may fail at a message before it has to wait for the next unlock. More than
+/// a bad connection does by chance. After this many such messages the whole folder waits.
+const TRIES: u32 = 4;
+const BAD: usize = 20;
 /// Longest sender and subject, each. They come on top of the page cap, because most of a page can
 /// be the texts that they were taken from.
 const LABEL: usize = 1024;
@@ -171,6 +185,24 @@ pub enum Written {
     Unknown,
 }
 
+/// What a server gave of a message.
+#[derive(Debug, PartialEq)]
+pub enum Body {
+    /// As it was sent, and whether there is more of it.
+    Raw(Vec<u8>, bool),
+    /// Taken apart by the server.
+    Parts(Parts),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Parts {
+    /// Each with whether it is HTML.
+    pub text: Vec<(String, bool)>,
+    pub html: Vec<String>,
+    pub attachments: Vec<Attachment>,
+    pub cut: bool,
+}
+
 /// One login at one server. Futures are dropped at an await point when the session locks, and
 /// must never block the runtime thread. An adapter does not retry on its own.
 pub trait Mailbox: Send + 'static {
@@ -216,6 +248,16 @@ pub trait Mailbox: Send + 'static {
         folder: &str,
         id: &str,
     ) -> impl Future<Output = Result<Option<Marks>, Failure>> + Send;
+    /// The first `limit` bytes or so of some messages, by ID. One that is left out is gone, or the
+    /// server has nothing of it.
+    fn bodies(
+        &mut self,
+        _folder: &str,
+        _ids: &[String],
+        _limit: u32,
+    ) -> impl Future<Output = Result<Vec<(String, Body)>, Failure>> + Send {
+        async { Ok(Vec::new()) }
+    }
     /// Forgets the connection and anything read ahead on it, which may belong to a position
     /// that no longer applies. The next call connects again.
     fn disconnect(&mut self);
@@ -250,12 +292,20 @@ impl Db {
         &self,
         step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
     ) -> Result<T, Stop> {
+        self.send(Event::Store, step).await
+    }
+
+    async fn send<T: Send + 'static>(
+        &self,
+        event: impl FnOnce(Job) -> Event,
+        step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
+    ) -> Result<T, Stop> {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |store| {
             let _ = answer.send(step(store));
         });
         // A locked session drops the job unanswered.
-        let _ = self.events.send(Event::Store(job)).await;
+        let _ = self.events.send(event(job)).await;
         let result = answered.await.map_err(|_| Stop::Locked)?;
         result.map_err(|_| Stop::Storage)
     }
@@ -304,6 +354,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
     let mut failures = 0u32;
     // When to look at every folder. Until then, only at those where a change waits.
     let mut due = Instant::now();
+    let mut texts = Texts::default();
     loop {
         // Share the login serially. A pause on either path precedes the next claim.
         let step = match &mut submission {
@@ -323,9 +374,15 @@ pub async fn sync<M: Mailbox, T: Transport>(
             Step::Idle => round(&db, &mut mailbox, Instant::now() >= due).await,
         };
         let stop = match result {
-            Ok(Round { state, held, moved }) => {
+            Ok(Round {
+                state,
+                held,
+                moved,
+                folders,
+            }) => {
                 failures = 0;
                 if let Some(state) = state {
+                    texts.folders = folders;
                     due = Instant::now() + POLL;
                     db.show(state).await;
                 }
@@ -334,10 +391,13 @@ pub async fn sync<M: Mailbox, T: Transport>(
                     due = Instant::now();
                 }
                 let next = held.map_or(due, |left| due.min(Instant::now() + left));
-                if matches!(step, Step::Idle) && timeout_at(next, queued.notified()).await.is_ok() {
-                    sleep(SETTLE).await;
+                if !matches!(step, Step::Idle) {
+                    continue;
                 }
-                continue;
+                match rest(&db, &mut mailbox, &mut texts, &queued, next).await {
+                    Ok(()) => continue,
+                    Err(stop) => stop,
+                }
             }
             Err(stop) => stop,
         };
@@ -368,6 +428,98 @@ pub async fn sync<M: Mailbox, T: Transport>(
     }
 }
 
+/// What is left to fetch once the lists are up to date.
+#[derive(Default)]
+struct Texts {
+    /// The folders that may have messages without a text.
+    folders: VecDeque<(String, Scope)>,
+    /// How often the server failed at a message, by the scope's number and its ID.
+    failed: BTreeMap<(u64, String), u32>,
+}
+
+/// Fetches texts until the next round, which a change of the user starts early.
+async fn rest<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    texts: &mut Texts,
+    queued: &Notify,
+    next: Instant,
+) -> Result<(), Stop> {
+    loop {
+        let until = match texts.folders.is_empty() {
+            true => next,
+            false => Instant::now(),
+        };
+        if timeout_at(until, queued.notified()).await.is_ok() {
+            sleep(SETTLE).await;
+            return Ok(());
+        }
+        if Instant::now() >= next {
+            return Ok(());
+        }
+        fetch(db, mailbox, texts).await?;
+    }
+}
+
+/// Fetches the newest texts of the first folder. The folder is done once it lacks none.
+// shortcut: one folder after the other, so new mail in the last one gets its text late while the
+// first ones are long. Compare the times of their newest messages if that shows.
+async fn fetch<M: Mailbox>(db: &Db, mailbox: &mut M, texts: &mut Texts) -> Result<(), Stop> {
+    let Some((folder, scope)) = texts.folders.front().cloned() else {
+        return Ok(());
+    };
+    let failed = |id: &String| texts.failed.get(&(scope.id, id.clone())).copied();
+    let bad = texts.failed.iter();
+    let bad = bad.filter(|((folder, _), tries)| *folder == scope.id && **tries >= TRIES);
+    let bad = bad.count();
+    let limit = TEXTS + bad;
+    let mut ids = db.ask(move |store| store.textless(scope, limit)).await?;
+    ids.retain(|id| failed(id) < Some(TRIES));
+    // One of those that failed together may be at fault, so each is tried alone.
+    let sound = ids.iter().take_while(|id| failed(id).is_none()).count();
+    ids.truncate(sound.clamp(1, TEXTS));
+    if ids.is_empty() || bad >= BAD {
+        texts.folders.pop_front();
+        return Ok(());
+    }
+    let mut found: BTreeMap<_, _> = match call(mailbox.bodies(&folder, &ids, TEXT_BYTES)).await {
+        Ok(found) => found.into_iter().collect(),
+        Err(failure) => {
+            mailbox.disconnect();
+            match failure {
+                Failure::Protocol | Failure::Interrupted => {
+                    for id in ids {
+                        *texts.failed.entry((scope.id, id)).or_default() += 1;
+                    }
+                }
+                // The next round finds out what became of the folder.
+                Failure::Expired | Failure::AccessLost => drop(texts.folders.pop_front()),
+                _ => {}
+            }
+            return match failure {
+                Failure::Protocol | Failure::Expired | Failure::AccessLost => Ok(()),
+                failure => Err(failure.into()),
+            };
+        }
+    };
+    // On a thread of its own, because it can take a while.
+    let read = spawn_blocking(move || -> Vec<_> {
+        let read = |id: String| {
+            let text = found.remove(&id).and_then(text::message);
+            (id, text)
+        };
+        ids.into_iter().map(read).collect()
+    });
+    let read = read.await.map_err(|_| Stop::Locked)?;
+    let keep = move |store: &mut Store| {
+        for (id, text) in &read {
+            store.keep_text(scope, id, text.as_ref(), since_1970(), false)?;
+        }
+        Ok(())
+    };
+    db.send(Event::Quiet, keep).await
+}
+
 /// Nothing is sent to the server until the pause is over.
 async fn hold(db: &Db, pause: Duration) {
     db.show("paused").await;
@@ -387,6 +539,8 @@ struct Round {
     held: Option<Duration>,
     /// A message was moved.
     moved: bool,
+    /// The folders that are up to date.
+    folders: VecDeque<(String, Scope)>,
 }
 
 /// Brings every folder up to date once, or only those where a change waits. After any error the
@@ -436,6 +590,7 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
                 let (held, moved) = done?;
                 round.held = round.held.into_iter().chain(held).min();
                 round.moved |= moved;
+                round.folders.push_back((folder, scope));
             }
         }
     }
@@ -773,6 +928,19 @@ impl Synthetic {
     }
 }
 
+impl Synthetic {
+    fn body(&self, id: &str) -> Option<Body> {
+        let (_, Item::Put(body, ..)) = self.message(id.parse::<u32>().ok()?.checked_sub(1)?) else {
+            return None;
+        };
+        let text = vec![(body, false)];
+        Some(Body::Parts(Parts {
+            text,
+            ..Parts::default()
+        }))
+    }
+}
+
 impl Mailbox for Synthetic {
     async fn folders(&mut self) -> Result<Vec<String>, Failure> {
         if self.disconnects_left > 0 {
@@ -830,6 +998,16 @@ impl Mailbox for Synthetic {
 
     async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
         Err(Failure::Protocol)
+    }
+
+    async fn bodies(
+        &mut self,
+        _: &str,
+        ids: &[String],
+        _: u32,
+    ) -> Result<Vec<(String, Body)>, Failure> {
+        let body = |id: &String| Some((id.clone(), self.body(id)?));
+        Ok(ids.iter().filter_map(body).collect())
     }
 
     fn disconnect(&mut self) {}

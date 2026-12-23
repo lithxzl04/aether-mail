@@ -1,12 +1,13 @@
 //! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    ARCHIVE, Batch, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks, Move,
-    Mutation, PAGE_BYTES, Place, Position, Refusal, Written, label, recognize, sender, target,
+    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, Goal, Item, Mailbox, Marks,
+    Move, Mutation, PAGE_BYTES, Parts, Place, Position, Refusal, Written, label, recognize, sender,
+    target,
 };
 use crate::tls::{self, CONNECT_LIMIT};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
-use aether_storage::Server;
+use aether_storage::{Attachment, Server};
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect, retry};
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +25,8 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 // Even a server cycling through distinct anchors must eventually yield to the driver.
 pub(super) const PAGES_PER_ROUND: usize = 256;
+/// Longest answer. Some letters of a message take six bytes.
+pub(super) const REPLY: usize = 4 << 20;
 const REDIRECTS: usize = 3;
 /// How often a removal is tried while something else changes the account.
 const TRIES: usize = 3;
@@ -242,14 +245,14 @@ async fn decode(mut response: Response) -> Result<Value> {
     if headers.contains_key(header::CONTENT_ENCODING)
         || response
             .content_length()
-            .is_some_and(|len| len > PAGE_BYTES as u64)
+            .is_some_and(|len| len > REPLY as u64)
         || (response.content_length().is_none() && !headers.contains_key(header::TRANSFER_ENCODING))
     {
         return Err(Protocol);
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Interrupted)? {
-        if chunk.len() > PAGE_BYTES - bytes.len() {
+        if chunk.len() > REPLY - bytes.len() {
             return Err(Protocol);
         }
         bytes.extend_from_slice(&chunk);
@@ -757,6 +760,39 @@ fn receipt(reply: &Value, key: &str) -> Written {
     Written::Unknown
 }
 
+/// What a message says about its parts. What the server left out or got wrong is not shown.
+fn parts(email: &Value) -> Parts {
+    let list = |name: &str| email[name].as_array().into_iter().flatten();
+    let kind = |part: &Value| part["type"].as_str().unwrap_or("").to_ascii_lowercase();
+    let mut cut = false;
+    let mut values = |name: &str| -> Vec<(String, bool)> {
+        let texts = list(name).filter(|part| kind(part).starts_with("text/"));
+        let texts = texts.filter_map(|part| {
+            let value = &email["bodyValues"][part["partId"].as_str()?];
+            cut |= value["isTruncated"] == true;
+            Some((
+                value["value"].as_str()?.to_owned(),
+                kind(part) == "text/html",
+            ))
+        });
+        texts.collect()
+    };
+    let text = values("textBody");
+    let html = values("htmlBody").into_iter().filter(|(_, html)| *html);
+    let html = html.map(|(text, _)| text).collect();
+    let attachments = list("attachments").map(|part| Attachment {
+        name: part["name"].as_str().unwrap_or("").to_owned(),
+        kind: kind(part),
+        size: part["size"].as_u64().unwrap_or(0),
+    });
+    Parts {
+        text,
+        html,
+        attachments: attachments.collect(),
+        cut,
+    }
+}
+
 fn email_id<'a>(folder: &str, remote: &'a str) -> Option<&'a str> {
     let (account, key) = remote.split_once('/')?;
     (account == folder && id(key)).then_some(key)
@@ -927,6 +963,39 @@ impl Mailbox for Jmap {
             Some((_, Item::Gone)) => Ok(None),
             _ => Err(Protocol),
         }
+    }
+
+    async fn bodies(
+        &mut self,
+        folder: &str,
+        ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(String, Body)>> {
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| email_id(folder, id).ok_or(Protocol))
+            .collect::<Result<_>>()?;
+        let session = self.enter(folder).await?;
+        let mut found = Vec::new();
+        for keys in keys.chunks(session.max_get) {
+            let args = json!({
+                "ids": keys,
+                "properties": ["id", "bodyValues", "textBody", "htmlBody", "attachments"],
+                "bodyProperties": ["partId", "type", "name", "size"],
+                "fetchTextBodyValues": true,
+                "fetchHTMLBodyValues": true,
+                "maxBodyValueBytes": limit,
+            });
+            let reply = session.read("Email/get", args).await?;
+            for email in reply["list"].as_array().ok_or(Protocol)? {
+                let key = string(&email["id"])?;
+                if !keys.contains(&key) {
+                    return Err(Protocol);
+                }
+                found.push((format!("{folder}/{key}"), Body::Parts(parts(email))));
+            }
+        }
+        Ok(found)
     }
 
     fn disconnect(&mut self) {

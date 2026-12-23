@@ -3,7 +3,7 @@
 use super::{Bench, PAGE, Random, Server, converge, run};
 use crate::{
     mailbox::{
-        Batch, Coverage, Db, Failure, Goal, Item, Mailbox, Move, Mutation, Place, Position,
+        Batch, Body, Coverage, Db, Failure, Goal, Item, Mailbox, Move, Mutation, Place, Position,
         Refusal, Stop, Written, imap::Imap, pull, push,
     },
     outbox::since_1970,
@@ -773,6 +773,57 @@ fn the_sender_and_the_time_come_with_the_subject() {
         };
         assert_eq!((&*text, envelope), ("Grüße", expected), "{id}");
     }
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_beginning_of_messages_is_fetched() {
+    const FETCH: &str = "UID FETCH 1:6 (UID BODY.PEEK[]<0.20>)";
+    let line = |items: &str| format!("* 1 FETCH ({items})\r\n");
+    let answer = [
+        // Another program reads a message meanwhile.
+        line("UID 9 FLAGS (\\Seen)"),
+        line("UID 2 BODY[]<0> {20}\r\nSubject: x\r\n\r\nlong t"),
+        line("UID 1 BODY[]<0> {13}\r\nA: b\r\n\r\ntext\n"),
+        // The library rejects this one, and the text could pass for an answer.
+        line("UID 3 FLAGS ((!)) BODY[]<0> {14}\r\n)\r\n* 1 EXPUNGE"),
+        line("UID 4 BODY[] NIL"),
+        // Sends more than it was asked for. 6 is gone.
+        line("UID 5 BODY[] {25}\r\nB: c\r\n\r\nmuch longer than 20"),
+        "TAG OK done\r\n".into(),
+    ];
+    let mut script = hello(true);
+    script.push((SELECT, selected(42, 10, Some(9), "")));
+    script.push((FETCH, answer.concat()));
+    script.push((
+        "UID FETCH 1 (UID BODY.PEEK[]<0.20>)",
+        "TAG NO broken\r\n".into(),
+    ));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let ids: Vec<_> = (1..=6).map(|uid| format!("42/{uid:010}")).collect();
+        let found = imap.bodies("INBOX", &ids, 20).await.unwrap();
+        let expected = [
+            (2, "Subject: x\r\n\r\nlong t", true),
+            (1, "A: b\r\n\r\ntext\n", false),
+            (3, ")\r\n* 1 EXPUNGE", false),
+            (5, "B: c\r\n\r\nmuch longer ", true),
+        ];
+        let expected =
+            expected.map(|(uid, text, cut)| (format!("42/{uid:010}"), Body::Raw(text.into(), cut)));
+        assert_eq!(found, expected);
+        let broken = imap.bodies("INBOX", &ids[..1], 20).await;
+        assert_eq!(broken, Err(Failure::Interrupted));
+        // The UIDs would name other messages.
+        for ids in [
+            ["41/0000000001", "41/0000000002"],
+            ["42/0000000001", "41/0000000001"],
+        ] {
+            let old = imap.bodies("INBOX", &ids.map(str::to_owned), 20).await;
+            assert_eq!(old, Err(Failure::Expired));
+        }
+    });
     drop(imap);
     server.join().unwrap();
 }

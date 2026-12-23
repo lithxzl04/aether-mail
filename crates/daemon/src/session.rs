@@ -43,6 +43,8 @@ pub enum Event {
     State(u64, String),
     /// A sync step. Dropped unanswered on lock.
     Store(Job),
+    /// The same, for something that no list shows.
+    Quiet(Job),
     Status(std_mpsc::SyncSender<String>),
     Lock,
     /// A submission request is waiting in its own channel.
@@ -91,6 +93,10 @@ fn write_events(
                 if store.writes() != before {
                     desk.notify();
                 }
+                dirty = true;
+            }
+            Event::Quiet(job) => {
+                job(&mut store);
                 dirty = true;
             }
             Event::Status(reply) => {

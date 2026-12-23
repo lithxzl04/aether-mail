@@ -3,15 +3,16 @@
 use super::{Bench, round, run};
 use crate::{
     mailbox::{
-        Failure, Goal, Item, LABEL, Mailbox, Move, Mutation, Position, Refusal, Stop, Written,
-        jmap::{Jmap, endpoint, unix},
+        Body, Failure, Goal, Item, LABEL, Mailbox, Move, Mutation, Parts, Position, Refusal, Stop,
+        Written,
+        jmap::{Jmap, REPLY, endpoint, unix},
     },
     tls::{
         CONNECT_LIMIT,
         tests::{serving, trusting},
     },
 };
-use aether_storage::{Operation, Page, Server};
+use aether_storage::{Attachment, Operation, Page, Server};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -361,6 +362,71 @@ fn a_message_brings_its_sender_subject_and_time() {
 }
 
 #[test]
+fn the_text_of_messages_is_fetched_in_parts() {
+    run(async {
+        let part = |id: &str, kind: &str| json!({"partId":id,"type":kind,"name":null,"size":9});
+        let value = |text: &str, cut: bool| json!({"value":text,"isTruncated":cut});
+        let one = json!({
+            "id":"A",
+            "bodyValues":{"1":value("plain", false), "2":value("<p>rich", true), "4":value("x", false)},
+            "textBody":[part("1", "text/plain"), part("3", "image/png"), part("9", "text/plain")],
+            "htmlBody":[part("2", "TEXT/HTML"), part("4", "text/plain")],
+            "attachments":[{"partId":null,"type":"image/png","name":"a.png","size":7}, {"size":-1}],
+        });
+        // Only HTML, and a server that says next to nothing.
+        let two = json!({"id":"B", "bodyValues":{"1":value("<b>x", false)},
+            "textBody":[part("1", "text/html")], "htmlBody":[part("1", "text/html")]});
+        let script = vec![
+            session(2),
+            get(json!([two, one])),
+            reply(
+                "Email/get",
+                json!({"state":"s", "list":[{"id":"D"}], "notFound":["C"]}),
+            ),
+            get(json!([mail("Z")])),
+        ];
+        let (mut jmap, server) = peer(script).await;
+        let ids = ["a/A", "a/B", "a/C", "a/D"].map(str::to_owned);
+        let found = jmap.bodies("a", &ids, 99).await.unwrap();
+        let file = |name: &str, kind: &str, size| Attachment {
+            name: name.into(),
+            kind: kind.into(),
+            size,
+        };
+        let expected = [
+            (
+                "a/B",
+                Parts {
+                    text: vec![("<b>x".into(), true)],
+                    html: vec!["<b>x".into()],
+                    ..Parts::default()
+                },
+            ),
+            (
+                "a/A",
+                Parts {
+                    text: vec![("plain".into(), false)],
+                    html: vec!["<p>rich".into()],
+                    attachments: vec![file("a.png", "image/png", 7), file("", "", 0)],
+                    cut: true,
+                },
+            ),
+            ("a/D", Parts::default()),
+        ];
+        let expected = expected.map(|(id, parts)| (id.to_owned(), Body::Parts(parts)));
+        assert_eq!(found, expected);
+        // Another message than the one that was asked for.
+        let other = jmap.bodies("a", &ids[..1], 99).await;
+        assert_eq!(other, Err(Failure::Protocol));
+        let calls = server.await.unwrap();
+        assert_eq!(calls[0][1]["ids"], json!(["A", "B"]));
+        assert_eq!(calls[1][1]["ids"], json!(["C", "D"]));
+        assert_eq!(calls[0][1]["maxBodyValueBytes"], 99);
+        assert_eq!(calls[0][1]["fetchHTMLBodyValues"], true);
+    });
+}
+
+#[test]
 fn dates_are_read_exactly_or_not_at_all() {
     for (date, seconds) in [
         ("1970-01-01T00:00:00Z", 0),
@@ -664,7 +730,10 @@ fn discovery_rejects_unsafe_destinations_and_invalid_bodies() {
             json!(
                 "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
             ),
-            json!("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n"),
+            json!(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                REPLY + 1
+            )),
         ] {
             let (mut jmap, server) = peer(vec![response]).await;
             assert_eq!(jmap.folders().await, Err(Failure::Protocol));
@@ -673,7 +742,7 @@ fn discovery_rejects_unsafe_destinations_and_invalid_bodies() {
         // A valid JSON document at the cap, then one extra byte of whitespace.
         for extra in [0, 1] {
             let mut body = delta("a", "b", &[], &[], &[]).to_string();
-            body.push_str(&" ".repeat((1 << 20) + extra - body.len()));
+            body.push_str(&" ".repeat(REPLY + extra - body.len()));
             let raw = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
                 body.len()

@@ -4,7 +4,7 @@ use super::*;
 use crate::smtp::Smtp;
 use aether_storage::Operation;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeSet,
     sync::{Mutex, PoisonError},
     thread::{self, JoinHandle},
 };
@@ -36,7 +36,7 @@ impl Bench {
                 while queue.step(&mut store) {}
                 match event {
                     Event::Wake => {}
-                    Event::Store(job) => job(&mut store),
+                    Event::Store(job) | Event::Quiet(job) => job(&mut store),
                     Event::State(_, state) => shown.lock().unwrap().push(state),
                     _ => unreachable!(),
                 }
@@ -824,6 +824,230 @@ fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
     let calls = calls.lock().unwrap();
     let writes: Vec<_> = calls.iter().filter(|call| *call != "page").collect();
     assert_eq!(writes, ["write a", "write a"]);
+}
+
+type Bodies = Result<Vec<(String, Body)>, Failure>;
+
+/// Has only texts to give, and writes down what it is asked for.
+struct Shelf<F> {
+    give: F,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl<F: FnMut(&[String]) -> Bodies + Send + 'static> Mailbox for Shelf<F> {
+    async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+        Ok(vec!["INBOX".into()])
+    }
+
+    async fn page(&mut self, _: &str, _: Position<'_>, _: usize) -> Result<Batch, Failure> {
+        let cursor = "s".into();
+        page(
+            Coverage::Delta {
+                cursor,
+                more: false,
+            },
+            Vec::new(),
+        )
+    }
+
+    async fn write(&mut self, _: &str, change: &Mutation) -> Written {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("write {}", change.id));
+        Written::Done
+    }
+
+    async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+        unreachable!()
+    }
+
+    async fn bodies(&mut self, _: &str, ids: &[String], _: u32) -> Bodies {
+        sleep(Duration::from_millis(20)).await;
+        self.calls.lock().unwrap().push(ids.join(" "));
+        (self.give)(ids)
+    }
+
+    fn disconnect(&mut self) {}
+}
+
+fn body(id: &String) -> (String, Body) {
+    let mail = format!("Subject: s\r\n\r\ntext of {id}");
+    (id.clone(), Body::Raw(mail.into(), false))
+}
+
+/// Lists the messages `m01` to `count`, the last one newest.
+async fn list(db: &Db, count: i64) -> Scope {
+    let account = db.account;
+    let fill = move |store: &mut Store| {
+        let scope = store.bind(account, "INBOX")?;
+        let base = store.checkpoint(scope)?;
+        let mail: Vec<_> = (1..=count)
+            .map(|received| {
+                let envelope = Envelope {
+                    received,
+                    ..Envelope::default()
+                };
+                (format!("m{received:02}"), envelope)
+            })
+            .collect();
+        let put: Vec<_> = mail
+            .iter()
+            .map(|(id, envelope)| Change::Put {
+                id,
+                body: "",
+                envelope,
+                marks: &NOTHING,
+            })
+            .collect();
+        store.apply(&base, Page::Complete("s".into()), &put)?;
+        Ok(scope)
+    };
+    db.ask(fill).await.unwrap()
+}
+
+static NOTHING: Marks = Marks {
+    flags: BTreeSet::new(),
+    mailboxes: BTreeSet::new(),
+};
+
+/// Fetches until a folder with this many messages is done. Returns how often that failed, and the
+/// messages without a text.
+async fn fetch_all(
+    db: &Db,
+    count: i64,
+    mailbox: &mut impl Mailbox,
+    texts: &mut Texts,
+) -> (u32, Vec<String>) {
+    let scope = list(db, count).await;
+    texts.folders = [("INBOX".to_owned(), scope)].into();
+    let mut failures = 0;
+    while !texts.folders.is_empty() {
+        match fetch(db, mailbox, texts).await {
+            Ok(()) => {}
+            Err(Stop::Server(Failure::Interrupted)) => failures += 1,
+            Err(stop) => panic!("{stop:?}"),
+        }
+    }
+    let left = db.ask(move |store| store.textless(scope, 99)).await;
+    (failures, left.unwrap())
+}
+
+#[test]
+fn texts_come_newest_first_and_one_bad_message_stops_nothing() {
+    let bench = Bench::new();
+    for (account, failure) in [(1, Failure::Protocol), (2, Failure::Interrupted)] {
+        let db = bench.db(account);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let interrupts = failure == Failure::Interrupted;
+        let give = move |ids: &[String]| match ids.iter().any(|id| id == "m13") {
+            true if interrupts => Err(Failure::Interrupted),
+            true => Err(Failure::Protocol),
+            // One is gone, and nothing is said about it.
+            false => Ok(ids.iter().filter(|id| *id != "m02").map(body).collect()),
+        };
+        let mut shelf = Shelf {
+            give,
+            calls: calls.clone(),
+        };
+        let mut texts = Texts::default();
+        run(async {
+            let (failures, left) = fetch_all(&db, 20, &mut shelf, &mut texts).await;
+            assert_eq!(failures, if interrupts { TRIES } else { 0 });
+            assert_eq!(left, ["m13"]);
+            let span = |a: u32, b: u32| {
+                let ids = (b..=a).rev().map(|n| format!("m{n:02}"));
+                ids.collect::<Vec<_>>().join(" ")
+            };
+            let mut expected = vec![span(20, 13)];
+            expected.extend((14..=20).rev().map(|n| span(n, n)));
+            expected.extend((1..TRIES).map(|_| span(13, 13)));
+            expected.extend([span(12, 5), span(4, 1)]);
+            assert_eq!(*calls.lock().unwrap(), expected);
+            // Not again, not even in the next round.
+            texts.folders = [("INBOX".to_owned(), Scope { account, id: 1 })].into();
+            fetch(&db, &mut shelf, &mut texts).await.unwrap();
+            assert!(texts.folders.is_empty());
+            assert_eq!(calls.lock().unwrap().len(), expected.len());
+            let find = move |store: &mut Store| {
+                let scope = store.bind(account, "INBOX")?;
+                Ok([store.search(scope, "text")?, store.search(scope, "m02")?])
+            };
+            let [found, gone] = db.ask(find).await.unwrap();
+            assert_eq!((found.len(), gone.len()), (18, 0));
+        });
+    }
+}
+
+#[test]
+fn a_server_that_gives_no_text_is_left_alone() {
+    let bench = Bench::new();
+    for (account, failure, most) in [
+        (1, Failure::Protocol, 70),
+        (2, Failure::Expired, 1),
+        (3, Failure::AccessLost, 1),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let give = move |_: &[String]| match most {
+            70 => Err(Failure::Protocol),
+            _ if account == 2 => Err(Failure::Expired),
+            _ => Err(Failure::AccessLost),
+        };
+        let mut shelf = Shelf {
+            give,
+            calls: calls.clone(),
+        };
+        let mut texts = Texts::default();
+        let (_, left) = run(fetch_all(&bench.db(account), 40, &mut shelf, &mut texts));
+        // Nothing is given up for good.
+        assert_eq!(left.len(), 40, "{failure:?}");
+        let calls = calls.lock().unwrap().len();
+        assert!((1..=most).contains(&calls), "{failure:?} {calls}");
+    }
+}
+
+#[test]
+fn a_change_goes_before_the_remaining_texts() {
+    let bench = Bench::new();
+    let (db, events) = (bench.db(1), bench.events());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let shelf = Shelf {
+        give: |ids: &[String]| Ok(ids.iter().map(body).collect()),
+        calls: calls.clone(),
+    };
+    let queued = Arc::new(Notify::new());
+    run(async {
+        let scope = list(&db, 90).await;
+        let task = sync(1, shelf, events, queued.clone(), None::<(Smtp, Outbox)>);
+        let task = tokio::spawn(task);
+        while calls.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let star = Mutation {
+            id: "m01".into(),
+            flag: "$flagged".into(),
+            on: true,
+        };
+        db.ask(move |store| store.set_flag(scope, &star))
+            .await
+            .unwrap();
+        queued.notify_one();
+        let done = async {
+            while !db
+                .ask(move |store| store.textless(scope, 1))
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(POLL / 2, done).await.expect("no progress");
+        task.abort();
+    });
+    let calls = calls.lock().unwrap();
+    let place = calls.iter().position(|call| call == "write m01").unwrap();
+    assert!(place <= 3 && calls.len() == 13, "{calls:?}");
 }
 
 #[test]

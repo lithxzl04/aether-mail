@@ -62,7 +62,7 @@ A JMAP send that is tried again now stores another draft if none on the server i
 
 The window will use GTK4 ([ADR-0017](decisions/ADR-0017-user-interface.md)). What it needs from the daemon is built ([ADR-0018](decisions/ADR-0018-reading-mail.md), [T43](logs/index.md)): the profile keeps sender, subject, time and mailboxes (schema v8), JMAP fills them in, and `mail.sock` answers questions from a second, read-only connection. While Aether is unlocked, any program of the user can read mail there. IMAP messages have a sender and a time too since [T50](logs/index.md).
 
-The text of real mail comes next ([ADR-0022](decisions/ADR-0022-message-text.md)). The profile has a place for it (schema v9, [T51](logs/index.md)), but nothing fetches it yet, so a real message still opens with its subject, or with a short preview over JMAP.
+The text of real mail is fetched in the background after the list, and read with `mail-parser` ([ADR-0022](decisions/ADR-0022-message-text.md), [T51 and T52](logs/index.md)). The window shows it, but does not say yet if it is cut off or still missing, and lists no attachments.
 
 ## The first window • 2026-12-23
 
