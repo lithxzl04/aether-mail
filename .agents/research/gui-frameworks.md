@@ -136,3 +136,20 @@ High confidence for the table, medium for what follows from GTK's source.
 **Checked again** on the same day by another session, for the first four rows, with the same result.
 
 - **The order of the steps matters.** If the program is started again after it has its namespaces, the portal works although the process is not dumpable. **Do not do this:** any program of the user can then read the window's memory (`process_vm_readv` gave the text). In the order of [main.rs](../../crates/window/src/main.rs) that is refused. The kernel lets the owner of a namespace look into programs that were started inside it.
+
+# G6 • What an editor leaves of a draft • 2026-12-24
+
+An invented text was typed into a file with Neovim and nano, each with an empty home folder. Then the editor was closed properly, got a hangup, or was killed after more than 4 seconds. Afterwards every file was searched for the text.
+
+|Editor|Saved and closed|Hangup|Killed|
+|---|---|---|---|
+|`nvim`|in `shada`|in `shada` and the swap file|in `shada` and the swap file|
+|`nvim -n -i NONE --cmd 'set noundofile nobackup nowritebackup'`|nothing|nothing, text lost|nothing, text lost|
+|`nano`|nothing|in `draft.eml.save` beside the file|nothing, text lost|
+
+- Neovim's files are in `~/.local/state/nvim`. The user's own settings and plugins were not loaded, and they can write more.
+- From [Vim's](https://raw.githubusercontent.com/vim/vim/master/runtime/doc/starting.txt) and [Helix's](https://raw.githubusercontent.com/helix-editor/helix/master/helix-view/src/document.rs) sources and manuals, not tried: Vim has its swap file beside the file and `~/.viminfo`. Helix has a short-lived `.bck` beside the file and a log.
+- **`$XDG_RUNTIME_DIR` is in memory, but memory can be swapped out.** The development laptop has a swap file on a disk that is not encrypted. Leaving a file out of swap needs a mount option that an ordinary user cannot set.
+- **When is the editor closed?** `xdg-terminal-exec` starts a terminal, but some terminals return at once, so its end says nothing ([README](https://raw.githubusercontent.com/Vladimir-csp/xdg-terminal-exec/master/README.md)). It is not installed on the laptop, foot and kitty are.
+
+High confidence for the table.

@@ -861,3 +861,29 @@ High confidence for these two servers, none for others. Not covered: a real netw
 The window opened on the user's own `dwl` and showed the list.
 
 High confidence for this account. Not covered: every kind of change, attachments, a lost connection, a day of use, a large mailbox, and a comparison with Gmail's website.
+
+## D50 • Building a message
+
+2026-12-24 • Two builders in a throwaway program outside the repository, with invented input: that of `lettre` 0.11.26 (feature `builder`) and `mail-builder` 2.0.2 without default features. What they built was read back with `mail-parser` 1.0.6 and compared. Not kept.
+
+|Input|`lettre`|`mail-builder`|
+|---|---|---|
+|`Bcc:` behind a line break in a subject, a name, a file name|no new header|no new header|
+|The same in an address|refused|no new header|
+|The same in an ID of `References`|no new header|**a new `Bcc` header**|
+|A `Bcc` that was set on purpose|left out|written, from its source|
+|Long subjects with umlauts, emoji and Japanese, a name with quotes and commas|equal|equal|
+|A subject that looks encoded, such as `=?utf-8?q?fake?=`, or begins with a space|changed|changed|
+|Text with umlauts, in Japanese, one line of 3,000 characters, lines of dots, spaces at the end|equal, but for a line break added at the end of some|equal|
+|Three file names, one with quotes and `;`, one in Japanese|name and content equal|name and content equal|
+|60 long references|folded, all came back|folded|
+|Longest line of all this|77 characters, 7-bit|77 characters, 7-bit|
+|A file of 35 MiB|47.9 MiB in 111 ms|47.9 MiB in 12 ms|
+|New packages for Aether|3: `email-encoding`, `mime`, `quoted_printable`|1|
+|Security notices that `cargo audit` knows|yes|none, although its [list of changes](https://github.com/stalwartlabs/mail-builder/blob/main/CHANGELOG.md) names such fixes|
+
+- **Can a stranger use the hole in `mail-builder`?** `mail-parser` hands on an ID with a lone carriage return, spaces, NUL or a folded line in it (`a\rBcc: …\r@c`). It cannot contain a line break without a space behind it, because that ends the header. What a server makes of the rest was not tried.
+- `cargo audit` found nothing in the 64 packages of the program against 1,691 notices.
+- **From the source of `lettre`:** it writes the date in UTC, so the time zone does not leak. Without an ID from us it would write `localhost`.
+
+High confidence for these inputs. Not covered: random input, and what other mail programs show.

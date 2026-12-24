@@ -30,3 +30,24 @@ A research agent read the providers' pages. Those marked ✓ were read a second 
 3. OAuth registration: the maintainer for Microsoft, nobody for Fastmail. For Google, each user brings an own client ID until the assessment is worth its cost. The strongest argument against it: if the maintainer's registration is blocked, all Microsoft users lose access at once.
 
 Medium confidence. Not confirmed: app passwords at Outlook.com, limits on connections, and how Evolution, KMail, Geary and Mailspring register.
+
+## V6 • Who files the sent copy • 2026-12-24
+
+Read by a research agent through a summarizing tool. Nothing was tried with an account.
+
+|Service, mail sent over SMTP|Files a copy in Sent by itself|Basis|
+|---|---|---|
+|Gmail, Workspace|yes|[Google](https://support.google.com/mail/answer/78892)|
+|Microsoft 365|yes, can be switched off per mailbox|[Microsoft](https://learn.microsoft.com/en-us/powershell/module/exchangepowershell/set-mailbox)|
+|Outlook.com|yes|only reported|
+|iCloud|no|only reported|
+|Fastmail|a setting of the account|[Fastmail, 2009](https://www.fastmail.com/blog/using-the-bcc-and-smtp-copy-features/). Today's default unknown|
+|Dovecot with Postfix|no|[Dovecot](https://doc.dovecot.org/main/core/config/submission.html)|
+
+- **If both do it,** Gmail reportedly shows two copies.
+- **Outlook's servers replace the Message-ID** ([git's manual](https://git-scm.com/docs/git-send-email)). So a search for our own ID cannot tell there whether a copy exists. Whether Gmail keeps it is unknown.
+- **Thunderbird** files a copy by default and leaves it to the user to switch that off for Gmail ([source](https://raw.githubusercontent.com/mozilla/releases-comm-central/master/mailnews/mailnews.js), [open request](https://bugzilla.mozilla.org/show_bug.cgi?id=1427619)).
+- **Drafts on the server:** IMAP cannot change a message, so every version is a new one and the old one is deleted. With Gmail old versions reportedly pile up ([bug](https://bugzilla.mozilla.org/show_bug.cgi?id=1974867)). Over JMAP a changed draft is a new Email too ([RFC 8621](https://www.rfc-editor.org/rfc/rfc8621.html#section-4)).
+- **Time to take back:** Gmail 5 s by default and at most 30 ([Google](https://support.google.com/mail/answer/2819488)), Apple Mail 10 s ([Apple](https://support.apple.com/guide/mail/change-composing-settings-cpmlprefcomp/mac)).
+
+Medium confidence where a provider is named as the source, low where it says reported.
