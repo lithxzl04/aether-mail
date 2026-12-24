@@ -1,6 +1,6 @@
 # Adding and removing accounts in the window • approved • 2026-12-24
 
-Approved in [ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md). Not built yet.
+Approved in [ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md) and built ([T59](../logs/index.md)). The code is in [main.rs](../../crates/daemon/src/main.rs) (`Vault::change`), [accounts.rs](../../crates/daemon/src/accounts.rs) of the daemon and [accounts.rs](../../crates/window/src/window/accounts.rs) of the window.
 
 ## Problem
 

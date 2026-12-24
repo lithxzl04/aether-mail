@@ -92,6 +92,10 @@ The window lists the attachments of an open message with `a` and saves them into
 
 Everything in the window works with the mouse too: a row of buttons, one click to open, a click to star ([T58](logs/index.md), [design](design/user-interface.md#the-mouse)).
 
-**Several accounts** work in the daemon and in the window, where "All inboxes" shows them together. This was tried with invented accounts and local servers only. They are added with `aetherd account add` while Aether is locked. The window cannot do that yet.
+**Several accounts** work in the daemon and in the window, where "All inboxes" shows them together. This was tried with invented accounts and local servers only.
+
+## Accounts in the window • 2026-12-24
+
+The window shows the accounts with their state in words, and adds and removes them ([ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [T59](logs/index.md), [design](design/accounts-in-the-window.md)). Every change needs the passphrase. The daemon locks, changes and unlocks in one go, and a screen lock meanwhile always comes last. A login is checked only with `serve --sync`, and the one for sending only when mail is sent. It worked against a local Dovecot and a local Stalwart. The terminal can still do the same, and changing a password works only there.
 
 Nothing is left to build before a first test account at a hosted provider. The first one, at Gmail, synced completely ([ADR-0024](decisions/ADR-0024-first-hosted-account.md), [D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). It has real mail and is used for reading only. Changes at Gmail were not tried yet.

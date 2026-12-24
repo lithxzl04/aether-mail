@@ -2,18 +2,15 @@
 
 ## Start here
 
-The user stopped here on 2026-12-24 and goes on in another session. Nothing is half done and nothing is claimed.
+Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to this handoff, on 2026-12-24, as the user asked. Ask before the next push. A normal push is enough.
+**Not pushed:** the commits of T59, from edf1463 on. Ask before pushing. A normal push is enough.
 
-**Done last:** everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)), which the user asked for. Only an invented mouse was tried. The user has the new build and has not said yet how it feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came. Before that, [saving attachments](design/saving-attachments.md#built) was finished ([T57](logs/index.md)).
+**Done last:** accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Before that, everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
-**An open question to the user:** should the next step be a design for adding and removing accounts in the window? It was asked twice and not answered. The user asked for several accounts "or is that for later?". What is known for it:
-- Several accounts work already in the daemon and in the window, tried with invented accounts and local servers only.
-- Accounts are added with `aetherd account add` in the terminal, while Aether is locked. They count from the next unlock.
-- [ADR-0008](decisions/ADR-0008-account-passwords.md) keeps account passwords off the socket on purpose. A form in the window would change that, so it needs a new decision, not only code. `mail.sock` serves any program of the user while Aether is unlocked ([ADR-0018](decisions/ADR-0018-reading-mail.md)), which matters for who may add an account.
-- Nothing checks a login when an account is added.
-- `.cargo/gmail-trial/gmail.sh setup` takes one account. A second real one needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)).
+**The Gmail trial still uses the build from before T59.** `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
+
+**The biggest thing that is missing** is writing mail (backlog J). It needs a design and the user's approval first.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
@@ -27,7 +24,7 @@ The user stopped here on 2026-12-24 and goes on in another session. Nothing is h
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
 - The buttons act on the real Gmail account. It is approved for reading only, so never try them there.
 
-**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. `nix flake check` takes about 20 minutes on this laptop.
+**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. `nix flake check` takes about 20 minutes on this laptop.
 
 ## WebKit is compiled here
 
@@ -44,7 +41,7 @@ The pinned nixpkgs has WebKitGTK 2.54.3 with known holes ([why it matters](desig
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
 **Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). The text of a message is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). Attachments can be saved ([T57](logs/index.md)), and the mouse can do what the keys can ([T58](logs/index.md)). What comes next is the user's choice ([above](#start-here)).
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). The text of a message is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). Attachments can be saved ([T57](logs/index.md)), the mouse can do what the keys can ([T58](logs/index.md)), and accounts can be added and removed ([T59](logs/index.md)). What comes next is the user's choice ([above](#start-here)).
 2. **The trial with Gmail** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). The first sync worked ([D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). **The account has real mail and is approved for reading only:** no changes, and only counts and errors for an agent. Open:
    - The user compares the list and some mails with Gmail's website.
    - The user decides about `All Mail`, which brings every mail twice. Leaving it out hides mail that was archived on the website.
@@ -88,7 +85,7 @@ Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-p
 
 Open:
 - OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
-- Nothing checks a login when an account is added. A wrong password shows only when mail is due.
+- A wrong password for sending shows only when mail is due. The one for reading shows on the page with the accounts, with `serve --sync` ([T59](logs/index.md)).
 
 ## Protocol research • 2026-12-22
 

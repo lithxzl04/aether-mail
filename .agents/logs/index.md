@@ -542,3 +542,20 @@ T58 • 2026-12-24 • [The mouse](../design/user-interface.md#the-mouse), at ba
 **Mistakes of the trial:** a mouse that was plugged in for each click alone did not click. The position of "Unlock" from the accessibility bus was wrong, which looked like a dead button. The script listed only three of the buttons.
 
 Not covered: a real mouse, a touchpad, Orca, and the Gmail account.
+
+T59 • 2026-12-24 • [Accounts in the window](../design/accounts-in-the-window.md) (ADR-0025), at base 68c996d.
+
+- In `nix develop`, fmt, clippy for the whole workspace and all tests passed. The tests ran in parts, and the four about changing accounts again after the last change to the daemon. `cargo audit` found no vulnerability, and only the known warning about chrono. No package was added.
+- `nix flake check` passed in 20 minutes with 209 tests, one ignored as before. The derivation it built is the one of the committed code.
+- **With the real daemon:** a server is contacted right after its account is added. A wrong passphrase or an invalid host ends no connection. A locked Aether refuses both commands.
+- **The real window** on an invisible screen with a local Dovecot and a local Stalwart: a refused login in words, then the right password, JMAP, the same address twice, two accounts in one list, removing one of them, and all of it with an invented mouse and keyboard. At 480 pixels the form fits.
+- **Locks:** Ctrl+L empties a form that was filled in. A lock 0.05, 0.3, 0.6, 0.9 and 1.3 s after "Add" always left Aether locked, and the window said correctly whether the account was added. In a unit test a lock interrupted the removal of 500 messages, and all of them were still there.
+
+**Found on the way and corrected:**
+
+- **A large mailbox looked like a login that hangs,** because the state stayed `starting` until everything was here. There is a new state for it, `fetching`.
+- **The form was cut off** in a narrow window, because of one long label.
+
+**Mistakes of the trial:** zsh did not overwrite an old script, so one run repeated the old steps. The position of the radio buttons from the accessibility bus was wrong, so JMAP was not chosen at first.
+
+Not covered: a hosted provider, a token (only that the form offers it), how long removing a large account takes with the texts of schema v9 (32 s for 10,000 messages before that, T31), Orca itself, and a real mouse.
