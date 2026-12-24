@@ -63,7 +63,7 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 The program `aether` ([source](../../crates/window/src/window.rs)). It has five pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the messages of one of them or of all inboxes together, one message, and its attachments.
 
 - **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon. The sockets for looking up names are files too, so the window sees empty folders in their place ([why](#html-mail)).
-- **Every key is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line is made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
+- **Every key and button is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line and the row of buttons are made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
 - **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
 - **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. The bottom line says for 10 seconds what happened, and a screen reader is told too.
@@ -75,6 +75,19 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has five 
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
 - **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
+
+### The mouse
+
+Since [T58](../logs/index.md) everything works with the mouse alone, except typing the passphrase. PROJECT asks for this, and before a mouse could hardly do more than open a line.
+
+- **A row of buttons at the top** has what can be done on this page. In a narrow window it takes a second line. A button shows its key when the pointer rests on it. A test fails if a command has neither a button nor a click or the wheel that does the same.
+- **One click opens** a message or a mailbox. A click in the column of the stars sets or removes one.
+- **The selection does not follow the pointer.** GTK would do that where one click opens. Then `d` would delete what the mouse happens to be over.
+- **A file is saved with its button or a double-click,** because a single click is also how one looks at a line.
+- **After another page came, clicks do nothing for 0.4 s.** Otherwise the second half of a double-click on a mailbox would open the message below the pointer and mark it as read.
+- **A click on a button leaves the focus where it was,** so keys go on working. Tab reaches every button.
+
+Not built: a menu with the right button, choosing several messages, dragging a message into a mailbox, and mailboxes that stay visible beside the list.
 
 ### HTML mail
 
@@ -96,7 +109,7 @@ Limits:
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 
-Not built yet: search, themes, own key bindings, the command palette and the menu entry for the desktop.
+Not built yet: adding an account in the window ([how it works now](connections.md)), search, themes, own key bindings, the command palette and the menu entry for the desktop.
 
 ## Known limits
 
@@ -107,6 +120,7 @@ Not built yet: search, themes, own key bindings, the command palette and the men
 - **The slow start comes mostly from the icon theme.** With Papirus, which is set on the development laptop, GTK needs 0.8 s. With Adwaita it needs 0.3 s. Every GTK program there pays this. Choosing another theme inside the program did not help, at two different places. This needs another idea.
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
 - **A screen reader can be told an old row number** for the selected message after another one appeared above it, for example after `z`. The name and the total are right. Seen on the accessibility bus, cause not examined.
+- **GTK tells assistive programs a wrong position** for things in a centred box, which here is the start page. Names and order are right.
 - **Vulkan:** the driver for this graphics chip says that it is incomplete. In the trial both renderers drew exactly the same picture.
 
 ## Not tested
@@ -114,7 +128,8 @@ Not built yet: search, themes, own key bindings, the command palette and the men
 - Orca itself, only the interface that it reads
 - input methods, although dwl offers what they need
 - opening a link in the browser from a window without a network
-- the mouse in an HTML mail
+- the mouse in an HTML mail, beyond scrolling to it
+- a real mouse and a touchpad, only an invented one
 - dragging files in from other programs
 - a real newsletter
 - starting right after boot

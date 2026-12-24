@@ -6,7 +6,7 @@ All steps of the [connection design](design/connections.md#order-of-work), the [
 
 **Pushed:** everything up to `626b4aa` (HTML mail). Later commits are local. Ask before pushing. A normal push is enough.
 
-**Done last:** [saving attachments](design/saving-attachments.md#built), approved with [ADR-0023](decisions/ADR-0023-saving-attachments.md), built and tried with local servers ([T57](logs/index.md), [D48](research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart)). Fastmail's download address was only imitated.
+**Done last:** the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user asked for it, and also for several accounts. Those work already, but adding one in the window is not built and changes how the daemon takes passwords, so it needs a design and an approval first. Before that: [saving attachments](design/saving-attachments.md#built), approved with [ADR-0023](decisions/ADR-0023-saving-attachments.md), built and tried with local servers ([T57](logs/index.md), [D48](research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart)). Fastmail's download address was only imitated.
 
 ## WebKit is compiled here
 

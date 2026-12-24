@@ -65,7 +65,7 @@ nix build
 )
 ```
 
-The bottom line shows the keys. Marking as read, starring, archiving and deleting work on the invented mail too. `m` shows the other mailboxes. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. It has invented attachments too: `a` lists them, and `Enter` saves one into your real download folder. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+Everything works with the mouse and with keys. The buttons at the top show their key when the pointer rests on them, and the bottom line lists all keys. Marking as read, starring, archiving and deleting work on the invented mail too. `m` shows the other mailboxes. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. It has invented attachments too: `a` lists them, and `Enter` saves one into your real download folder. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
 
 ## Storage tests
 

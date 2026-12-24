@@ -529,3 +529,16 @@ T57 • 2026-12-24 • [Saving attachments](../design/saving-attachments.md#buil
 **Mistakes of the trial:** zsh did not overwrite an old log and an old script, which looked like a new result twice. The first letter that was opened had no attachments.
 
 Not covered: Fastmail, any hosted provider, a real network, a full disk, a download folder on NFS, Orca itself and the mouse.
+
+T58 • 2026-12-24 • [The mouse](../design/user-interface.md#the-mouse), at base 12767c2.
+
+- In `nix develop`, fmt, clippy for the window and all 202 tests passed, one ignored as before. `nix flake check` passed with the same tests, and the derivation it built is the one of the committed code. No package was added, so `cargo audit` was not repeated.
+- **The real window** on an invisible screen with the invented accounts, driven by an invented mouse. The keyboard only typed the passphrase. Starring by button and in the column, opening, next, back, mailboxes, trash, archive, undo, attachments, save, stop, lock and unlock did what they say. A stopped download left no file.
+- **Double-clicks** on "Mailboxes", on a mailbox, on a message and on "Archive" each did one thing, and the message that came below the pointer stayed unread.
+- **At 480 pixels** the buttons take two lines and all can be reached. Tab stops once at each.
+
+**Found on the way and corrected:** the first version put the buttons in one line that the wheel should move. It did not move, so "Lock" could not be reached in a narrow window. "Stop" stood in the middle and moved the button beside it.
+
+**Mistakes of the trial:** a mouse that was plugged in for each click alone did not click. The position of "Unlock" from the accessibility bus was wrong, which looked like a dead button. The script listed only three of the buttons.
+
+Not covered: a real mouse, a touchpad, Orca, and the Gmail account.
