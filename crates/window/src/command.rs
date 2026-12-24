@@ -125,6 +125,7 @@ pub const COMMANDS: &[Command] = &[
         Window::send,
     )
     .button("Send"),
+    on(Place::Write, "<Control>o", "attach", Window::attach).button("Attach"),
     on(
         Place::Write,
         "<Control><Shift>d",

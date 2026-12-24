@@ -71,7 +71,7 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has ten p
 - **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. The bottom line shows how far it is, on every page, and `x` stops it. Nothing is overwritten and nothing is opened.
 - **`m` or `h` shows the mailboxes** of all accounts, those with a use first. The list then has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
 - **`a` on the page with the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
-- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends and `Escape` goes back. Below all mailboxes are **Drafts here** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
+- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file and `Escape` goes back. Below all mailboxes are **Drafts here** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
 - **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
@@ -134,7 +134,7 @@ Not built yet: changing the password of an account in the window ([in the termin
 - opening a link in the browser from a window without a network
 - the mouse in an HTML mail, beyond scrolling to it
 - a real mouse and a touchpad, only an invented one
-- dragging files in from other programs
+- dragging files in from a real file manager, only from an invented program
 - a real newsletter
 - starting right after boot
 

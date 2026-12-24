@@ -46,8 +46,8 @@ fn explain(mail: &Departing, now: u64) -> String {
         ("Being sent to", |r| r.sending),
         ("Refused by the server:", |r| r.state == "refused"),
         ("Nobody knows whether it arrived:", |r| r.state == "unknown"),
-        ("Not accepted, and Aether stopped trying:", |r| r.stopped),
-        ("Not accepted yet, Aether tries again:", |r| {
+        ("Not sent, and Aether stopped trying:", |r| r.stopped),
+        ("Not sent yet, Aether tries again:", |r| {
             r.state == "deferred" && !r.stopped
         }),
         ("Still waiting:", |r| r.state == "queued"),
@@ -393,11 +393,11 @@ mod tests {
             to("b", "deferred", Some(451)),
             to("c", "canceled", None),
         ];
-        let trying = "Not accepted yet, Aether tries again: b (451). Sent to a";
+        let trying = "Not sent yet, Aether tries again: b (451). Sent to a";
         assert_eq!(explain(&mail, 100), trying);
         assert!(!stuck(&mail));
         mail.recipients[1].stopped = true;
-        let stopped = "Not accepted, and Aether stopped trying: b (451). Sent to a";
+        let stopped = "Not sent, and Aether stopped trying: b (451). Sent to a";
         assert_eq!(explain(&mail, 100), stopped);
         assert!(stuck(&mail));
 

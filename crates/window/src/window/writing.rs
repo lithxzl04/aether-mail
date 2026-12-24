@@ -1,12 +1,20 @@
 //! The page where a mail is written, and how it is stored and sent (ADR-0026).
-use super::{Shared, Undo, Window, ask, label};
-use crate::command::Place;
-use aether_ipc::{Account, Kept, Mail, Reply, Row, Saved, Sent, TOO_LARGE, Typed};
-use gtk4::{self as gtk, glib, prelude::*};
+use super::{Shared, Undo, Window, ask, connect, elsewhere, label};
+use crate::{
+    attaching::{self, Far, MOST, Source},
+    command::Place,
+    saving::{self, patiently},
+};
+use aether_ipc::{
+    Account, Attached, Kept, Mail, Reply, Row, Saved, Sent, State, Stopper, TOO_LARGE, Typed,
+};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     io,
     rc::Rc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -45,6 +53,30 @@ pub struct Writing {
     before: Cell<Option<Place>>,
     /// The window was closed once although the draft could not be stored.
     pub closing: Cell<bool>,
+    /// A button for each file, which removes it.
+    files: gtk::FlowBox,
+    file_line: [gtk::Widget; 2],
+    /// Where the path of a file is typed, and what fits.
+    path: gtk::Entry,
+    path_line: [gtk::Widget; 3],
+    fitting: gtk::Label,
+    /// How far the file is that is being attached, with a button to stop that.
+    far: gtk::Label,
+    far_line: gtk::Box,
+    stop: gtk::Button,
+    /// One after the other, because each can be large.
+    jobs: RefCell<VecDeque<Job>>,
+    attaching: Cell<bool>,
+    /// The connection for that. It ends when this is dropped.
+    stopper: RefCell<Option<Stopper>>,
+    /// The user ended it.
+    halted: Cell<bool>,
+}
+
+enum Job {
+    Attach(Source),
+    /// Finds the files of the message that is forwarded, and attaches them all.
+    FilesOf(Box<Row>),
 }
 
 /// What the page can show.
@@ -52,6 +84,9 @@ struct Begun {
     accounts: Vec<Account>,
     typed: Typed,
     kept: Option<Kept>,
+    files: Vec<Attached>,
+    /// The message whose files belong to it too.
+    files_of: Option<Row>,
 }
 
 /// The beginning of an answer to exactly this message, because its number can be another one's now.
@@ -62,7 +97,47 @@ fn answer(mail: &mut Mail, row: &Row, to: Reply) -> io::Result<Option<(Typed, bo
 
 impl Writing {
     pub fn new() -> Self {
+        let left = |name| gtk::Label::builder().label(name).xalign(0.0).build();
+        let files = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(100)
+            .column_spacing(6)
+            .row_spacing(6)
+            .halign(gtk::Align::Start)
+            .build();
+        let path = gtk::Entry::builder().hexpand(true).build();
+        let fitting = gtk::Label::builder()
+            .css_classes(["quiet"])
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        let far = label("quiet");
+        let stop = gtk::Button::with_label("Stop");
+        let far_line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        far_line.append(&far);
+        far_line.append(&stop);
+        let path_name = left("File");
+        path.update_relation(&[
+            gtk::accessible::Relation::LabelledBy(&[path_name.upcast_ref()]),
+            gtk::accessible::Relation::DescribedBy(&[fitting.upcast_ref()]),
+        ]);
         let new = Self {
+            file_line: [left("Attached").upcast(), files.clone().upcast()],
+            files,
+            path_line: [
+                path_name.upcast(),
+                path.clone().upcast(),
+                fitting.clone().upcast(),
+            ],
+            path,
+            fitting,
+            far,
+            far_line,
+            stop,
+            jobs: RefCell::default(),
+            attaching: Cell::new(false),
+            stopper: RefCell::default(),
+            halted: Cell::new(false),
             page: gtk::Box::new(gtk::Orientation::Vertical, 0),
             from: gtk::DropDown::from_strings(&[]),
             accounts: RefCell::default(),
@@ -112,7 +187,17 @@ impl Writing {
             fields.attach(&left, 0, at, 1, 1);
             fields.attach(widget, 1, at, 1, 1);
         }
-        fields.attach(&new.state, 1, 5, 1, 1);
+        for (at, widget) in (0..).zip(&new.file_line) {
+            fields.attach(widget, at, 5, 1, 1);
+        }
+        for (at, widget) in (0..).zip(&new.path_line[..2]) {
+            fields.attach(widget, at, 6, 1, 1);
+        }
+        fields.attach(&new.fitting, 1, 7, 1, 1);
+        fields.attach(&new.far_line, 1, 8, 1, 1);
+        fields.attach(&new.state, 1, 9, 1, 1);
+        new.show_path(false);
+        new.far_line.set_visible(false);
         new.text
             .update_property(&[gtk::accessible::Property::Label("Text")]);
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
@@ -141,6 +226,60 @@ impl Writing {
                 this.typed();
             }
         });
+        let weak = Rc::downgrade(window);
+        self.path.connect_activate(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.attach_typed();
+            }
+        });
+        let weak = Rc::downgrade(window);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| match weak.upgrade() {
+            Some(this) if key == gdk::Key::Tab => {
+                this.complete_path();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        self.path.add_controller(keys);
+        let weak = Rc::downgrade(window);
+        self.stop.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.writing.halt();
+                this.writing.text.grab_focus();
+            }
+        });
+        let weak = Rc::downgrade(window);
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        // Before the fields, which would take the path as text.
+        drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+        drop.connect_drop(move |_, value, _, _| {
+            let (Some(this), Ok(files)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+                return false;
+            };
+            let paths = files.files().into_iter().filter_map(|file| file.path());
+            this.do_next(paths.map(|path| Job::Attach(Source::Path(path))));
+            true
+        });
+        self.page.add_controller(drop);
+    }
+
+    fn asks_path(&self) -> bool {
+        self.path_line[0].is_visible()
+    }
+
+    fn show_path(&self, on: bool) {
+        self.path_line.iter().for_each(|part| part.set_visible(on));
+        self.fitting.set_text("");
+    }
+
+    /// Ends what is being attached. True if there was something.
+    fn halt(&self) -> bool {
+        self.jobs.take();
+        self.stopper.take();
+        self.halted.set(true);
+        self.attaching.get()
     }
 
     fn typed(&self) -> Typed {
@@ -165,6 +304,11 @@ impl Writing {
     /// Drops everything that was typed.
     pub fn clear(&self) {
         self.fill(None, &Typed::default());
+        self.halt();
+        self.path.set_text("");
+        self.show_path(false);
+        self.files.remove_all();
+        self.far_line.set_visible(false);
         self.accounts.take();
         self.from.set_model(None::<&gtk::StringList>);
         self.before.take();
@@ -285,6 +429,8 @@ impl Window {
             accounts,
             typed,
             kept,
+            files,
+            files_of,
         } = begun;
         if accounts.is_empty() {
             return self.say("There is no account to write with. Add one on the page with them.");
@@ -301,6 +447,10 @@ impl Window {
         page.fill(kept, &typed);
         page.explain(about);
         page.before.set(before);
+        self.show_attached(files);
+        if let Some(row) = files_of {
+            self.do_next([Job::FilesOf(Box::new(row))]);
+        }
         let weak = Rc::downgrade(self);
         page.text.buffer().connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -337,6 +487,8 @@ impl Window {
                         accounts: all.accounts,
                         typed,
                         kept: None,
+                        files: Vec::new(),
+                        files_of: None,
                     };
                     this.open_writing(begun, "");
                 }
@@ -360,12 +512,10 @@ impl Window {
                 Ok(Some((begun, known))) => this.open_writing(
                     begun,
                     match (to, known) {
-                        (Reply::Forward, true) => "Attachments are not forwarded yet.",
-                        (Reply::Forward, false) => {
-                            "Not all of this message is here, so some of it is missing below. \
-                            Attachments are not forwarded yet."
-                        }
                         (_, true) => "",
+                        (Reply::Forward, false) => {
+                            "Not all of this message is here, so some of it is missing below."
+                        }
                         (_, false) => {
                             "Aether could not ask the server about this message. The reply goes \
                             to its sender, and may stand outside the conversation."
@@ -403,10 +553,17 @@ impl Window {
         let Some((typed, known)) = found else {
             return Ok(None);
         };
+        let id = row.id;
+        let question = move |mail: &mut Mail| Ok((mail.mailboxes()?.accounts, mail.text(id)?));
+        let (accounts, text) = ask(mail, question).await?;
+        // The beginning of a message may not name all of them.
+        let more = text.is_none_or(|t| t.state != State::Whole || !t.attachments.is_empty());
         let begun = Begun {
-            accounts: ask(mail, Mail::mailboxes).await?.accounts,
+            accounts,
             typed,
             kept: None,
+            files: Vec::new(),
+            files_of: (to == Reply::Forward && more).then(|| row.clone()),
         };
         Ok(Some((begun, known)))
     }
@@ -425,11 +582,13 @@ impl Window {
                 return;
             }
             match answer {
-                Ok((Some(Saved { kept, typed, .. }), all)) => {
+                Ok((Some(Saved { kept, typed, files }), all)) => {
                     let begun = Begun {
                         accounts: all.accounts,
                         typed,
                         kept: Some(kept),
+                        files,
+                        files_of: None,
                     };
                     this.open_writing(begun, about);
                 }
@@ -441,6 +600,11 @@ impl Window {
 
     /// Back to the page before. The draft stays, unless there is nothing in it.
     pub fn leave_writing(self: &Rc<Self>) {
+        if self.writing.asks_path() {
+            self.writing.show_path(false);
+            self.writing.text.grab_focus();
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             if !this.store_draft().await || this.place() != Some(Place::Write) {
@@ -455,13 +619,18 @@ impl Window {
                 &typed.subject,
                 &typed.body,
             ];
-            let blank = texts.into_iter().all(|text| text.trim().is_empty());
+            let blank = texts.into_iter().all(|text| text.trim().is_empty())
+                && page.files.first_child().is_none();
+            let halted = page.halt();
             let (kept, mail) = (page.kept.get(), this.mail.borrow().clone());
             this.close_writing();
             match (kept, mail) {
                 (Some(kept), Some(mail)) if blank => {
                     // If this fails, an empty draft stays.
                     let _ = ask(&mail, move |mail| mail.discard(kept.draft, true)).await;
+                }
+                (Some(_), _) if halted => {
+                    this.say("The draft is kept, without what was still being attached");
                 }
                 (Some(_), _) => this.say("The draft is kept"),
                 _ => {}
@@ -534,6 +703,9 @@ impl Window {
         if !page.page.is_sensitive() {
             return;
         }
+        if page.attaching.get() {
+            return self.say("Not sent, because a file is still being attached");
+        }
         // A reply can be sent without a change to it.
         page.changed
             .set(page.changed.get() || page.kept.get().is_none());
@@ -581,9 +753,11 @@ impl Window {
                     at = page.to.clone().upcast();
                     Some("Not sent, because there is no recipient".into())
                 }
-                Some((_, Ok(Sent::File))) => {
-                    Some("Not sent, because a file is not completely here".into())
-                }
+                Some((_, Ok(Sent::File))) => Some(
+                    "Not sent, because a file is not completely here. Remove it and attach it \
+                    again."
+                        .into(),
+                ),
                 Some((_, Ok(Sent::TooLarge))) => {
                     Some("Not sent, because it is too large or has too many recipients".into())
                 }
@@ -593,6 +767,276 @@ impl Window {
             at.grab_focus();
             if let Some(problem) = problem {
                 this.say(&problem);
+            }
+        });
+    }
+
+    /// Shows the line where the path of a file is typed.
+    pub fn attach(self: &Rc<Self>) {
+        let page = &self.writing;
+        if !page.page.is_sensitive() {
+            return;
+        }
+        page.show_path(true);
+        if page.path.text().is_empty() {
+            page.path.set_text("~/");
+        }
+        page.path.grab_focus();
+        page.path.set_position(-1);
+    }
+
+    fn complete_path(self: &Rc<Self>) {
+        let typed = self.writing.path.text();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let asked = typed.clone();
+            let answer = elsewhere(move || attaching::complete(&asked)).await;
+            let page = &this.writing;
+            if page.path.text() != typed || !page.asks_path() {
+                return;
+            }
+            let about = match answer {
+                Ok((path, names)) => {
+                    let same = path == typed;
+                    page.path.set_text(&path);
+                    page.path.set_position(-1);
+                    match names.is_empty() {
+                        true if same => "Nothing more fits".into(),
+                        true => String::new(),
+                        false => names.join("   "),
+                    }
+                }
+                Err(error) => format!("This folder cannot be read: {error}"),
+            };
+            page.fitting.set_text(&about);
+            this.announce(
+                if about.is_empty() {
+                    page.path.text().into()
+                } else {
+                    about
+                }
+                .as_str(),
+            );
+        });
+    }
+
+    fn attach_typed(self: &Rc<Self>) {
+        let typed = self.writing.path.text();
+        if typed.ends_with('/') || typed.trim().is_empty() {
+            return self.complete_path();
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let path = attaching::path(&typed);
+            let asked = path.clone();
+            // The line stays if it is wrong, so that it can be corrected.
+            let found = elsewhere(move || attaching::check(&asked)).await;
+            let page = &this.writing;
+            if page.path.text() != typed || !page.asks_path() {
+                return;
+            }
+            if let Err(error) = found {
+                let about = format!("This cannot be attached: {error}");
+                page.fitting.set_text(&about);
+                return this.announce(&about);
+            }
+            page.path.set_text("");
+            page.show_path(false);
+            page.text.grab_focus();
+            this.do_next([Job::Attach(Source::Path(path))]);
+        });
+    }
+
+    fn do_next(self: &Rc<Self>, jobs: impl IntoIterator<Item = Job>) {
+        let page = &self.writing;
+        page.jobs.borrow_mut().extend(jobs);
+        if page.attaching.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let page = &this.writing;
+            loop {
+                let Some(job) = page.jobs.borrow_mut().pop_front() else {
+                    break;
+                };
+                page.halted.set(false);
+                let opened = page.opened.get();
+                let (name, forwarded) = match &job {
+                    Job::Attach(source) => (
+                        format!("{} is", saving::name(&source.name())),
+                        matches!(source, Source::Part(..)),
+                    ),
+                    Job::FilesOf(_) => ("The files of this message are".into(), true),
+                };
+                let done = this.work(job).await;
+                page.stopper.take();
+                // It may show another mail now.
+                let (Err(error), true) = (done, page.opened.get() == opened) else {
+                    continue;
+                };
+                if page.halted.get() {
+                    this.say("Stopped");
+                    continue;
+                }
+                let why = match error.to_string() {
+                    why if why == TOO_LARGE => {
+                        let most = glib::format_size(MOST);
+                        format!("all files of a mail together can have {most}")
+                    }
+                    _ => saving::why(&error),
+                };
+                let problem = format!("{name} not attached, because {why}");
+                match forwarded {
+                    // Nobody would miss them.
+                    true => {
+                        let before = page.about.text();
+                        page.explain(format!("{before} {problem}.").trim_start());
+                        this.announce(&problem);
+                    }
+                    false => this.say(&problem),
+                }
+            }
+            page.attaching.set(false);
+            page.far_line.set_visible(false);
+        });
+    }
+
+    async fn work(self: &Rc<Self>, job: Job) -> io::Result<()> {
+        let page = &self.writing;
+        let opened = page.opened.get();
+        let show = |text: &str| {
+            if page.opened.get() == opened {
+                page.far.set_text(text);
+                page.far_line.set_visible(true);
+            }
+        };
+        show(match job {
+            Job::Attach(_) => "Attaching",
+            Job::FilesOf(_) => "Asking the server for the files of this message",
+        });
+        let (mut mail, stopper) = connect().await?;
+        if page.opened.get() != opened {
+            return Ok(());
+        }
+        // There was nothing to end yet.
+        if page.halted.get() {
+            return Err(io::Error::other("it was stopped"));
+        }
+        page.stopper.replace(Some(stopper));
+        let source = match job {
+            Job::Attach(source) => source,
+            Job::FilesOf(row) => {
+                let asked = row.clone();
+                let files = elsewhere(move || patiently(|| mail.files(&asked))).await?;
+                if page.opened.get() == opened {
+                    let files = files.into_iter();
+                    let each = files.map(|file| Job::Attach(Source::Part(row.clone(), file)));
+                    page.jobs.borrow_mut().extend(each);
+                }
+                return Ok(());
+            }
+        };
+        // The file needs a draft that it belongs to.
+        if page.kept.get().is_none() {
+            page.changed.set(true);
+        }
+        let stored = self.store_draft().await;
+        let (true, true, Some(kept)) = (stored, page.opened.get() == opened, page.kept.get())
+        else {
+            return Err(io::Error::other("the draft is not saved"));
+        };
+        let far = Arc::new(Far::default());
+        let name = saving::name(&source.name());
+        let (seen, weak) = (far.clone(), Rc::downgrade(self));
+        let tick = glib::timeout_add_local(Duration::from_millis(200), move || {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let [done, size] = [&seen.done, &seen.size].map(|n| n.load(Ordering::Relaxed));
+            let of = match size {
+                0 => String::new(),
+                size => format!(" of {}", glib::format_size(size)),
+            };
+            if this.writing.opened.get() == opened {
+                let done = glib::format_size(done);
+                let text = format!("Attaching {name}, {done}{of}");
+                this.writing.far.set_text(&text);
+            }
+            glib::ControlFlow::Continue
+        });
+        let seen = far.clone();
+        let done = elsewhere(move || attaching::attach(&mut mail, kept.draft, source, &seen)).await;
+        tick.remove();
+        let file = far.file.load(Ordering::Relaxed);
+        let mail = self.mail.borrow().clone();
+        if let (Err(_), Some(mail), true) = (&done, mail, file != 0) {
+            // If this fails, the page shows that it is not complete.
+            let _ = ask(&mail, move |mail| mail.detach(file)).await;
+        }
+        self.load_attached(opened).await;
+        done
+    }
+
+    /// Shows the files that the draft has now.
+    async fn load_attached(self: &Rc<Self>, opened: u32) {
+        let (kept, mail) = (self.writing.kept.get(), self.mail.borrow().clone());
+        let (Some(kept), Some(mail)) = (kept, mail) else {
+            return;
+        };
+        let answer = ask(&mail, move |mail| mail.draft(kept.draft)).await;
+        if let (Ok(Some(saved)), true) = (answer, self.writing.opened.get() == opened) {
+            self.show_attached(saved.files);
+        }
+    }
+
+    fn show_attached(self: &Rc<Self>, files: Vec<Attached>) {
+        let page = &self.writing;
+        page.files.remove_all();
+        for part in &page.file_line {
+            part.set_visible(!files.is_empty());
+        }
+        for file in files {
+            let name = saving::name(&file.name);
+            let more = match file.whole {
+                true => glib::format_size(file.size).to_string(),
+                false => "not complete".into(),
+            };
+            let button = gtk::Button::with_label(&format!("{name}, {more}   ✕"));
+            button.set_tooltip_text(Some("Remove"));
+            let spoken = format!("Remove {name}, {more}");
+            button.update_property(&[gtk::accessible::Property::Label(&spoken)]);
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.remove_attached(file.id);
+                }
+            });
+            let place = gtk::FlowBoxChild::builder()
+                .accessible_role(gtk::AccessibleRole::Generic)
+                .focusable(false)
+                .child(&button)
+                .build();
+            page.files.append(&place);
+        }
+    }
+
+    fn remove_attached(self: &Rc<Self>, file: i64) {
+        let Some(mail) = self.mail.borrow().clone() else {
+            return;
+        };
+        let (this, opened) = (self.clone(), self.writing.opened.get());
+        glib::spawn_future_local(async move {
+            let answer = ask(&mail, move |mail| mail.detach(file)).await;
+            if !this.is_current(&mail) || this.writing.opened.get() != opened {
+                return;
+            }
+            this.load_attached(opened).await;
+            // The button that had the focus is gone.
+            this.writing.text.grab_focus();
+            match answer {
+                Ok(_) => this.announce("Removed"),
+                Err(error) => this.say(&format!("The file is not removed: {error}")),
             }
         });
     }

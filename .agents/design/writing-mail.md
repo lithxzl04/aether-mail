@@ -131,4 +131,10 @@ Each step is committed on its own and usable for the next one.
    - **In the outbox** `l` makes a mail a draft again, `y` says that it arrived, `r` sends it again and `d` gives it up. Giving up deletes the only text, so it needs the key twice, as does sending again what may have arrived.
    - **A mail that was partly delivered** keeps only the others as recipients when it becomes a draft again.
    - **After eight attempts** Aether stops, and the outbox says so. The daemon had not told this before.
-   - **Forwarding** is text only until step 4, and the page says so.
+4. **Attachments** are done, checked in the same way ([T60](../logs/index.md)):
+   - **`Ctrl+O`** or its button opens the line for the path. `Tab` completes it, `Enter` attaches, `Escape` closes only the line. To leave it without that, use `Shift+Tab`. A path without `/` or `~` in front begins in the home folder.
+   - **Dragging files in** works too, onto the whole page, and is kept.
+   - **Only ordinary files** are read. A pipe or a device would never end.
+   - **All files of a mail together** can have 36.7 MB. A file is read in pieces and goes to the daemon over a connection of its own, so typing is not held up. Its button removes it again.
+   - **Forwarding** asks the server for all files of the message. They pass through the memory of the window, never over the disk. If one is missing or damaged, it is left out, and the page says so until it is closed.
+   - **While a file is on its way** nothing can be sent. "Stop" ends that, as does leaving the page. What is there of the file is removed. After a lock it stays as "not complete" and has to be removed by hand before the mail can be sent.
