@@ -4,7 +4,7 @@
 
 The user stopped here on 2026-12-24 and goes on in another session. Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to `626b4aa` (HTML mail). Later commits are local. The user said "not yet" to pushing them, so ask first. A normal push is enough.
+**Pushed:** everything up to this handoff, on 2026-12-24, as the user asked. Ask before the next push. A normal push is enough.
 
 **Done last:** everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)), which the user asked for. Only an invented mouse was tried. The user has the new build and has not said yet how it feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came. Before that, [saving attachments](design/saving-attachments.md#built) was finished ([T57](logs/index.md)).
 
@@ -16,7 +16,6 @@ The user stopped here on 2026-12-24 and goes on in another session. Nothing is h
 - `.cargo/gmail-trial/gmail.sh setup` takes one account. A second real one needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)).
 
 **Other decisions that wait for the user.** Do not start them unasked:
-- pushing the local commits
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
 - a design for writing mail (backlog J)
