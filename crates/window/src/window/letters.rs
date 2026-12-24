@@ -72,7 +72,7 @@ fn explain(mail: &Departing, now: u64) -> String {
         }
     }
     if mail.uncopied {
-        parts.push("There is no copy in the folder for sent mail".into());
+        parts.push("Aether could not put a copy into the folder for sent mail".into());
     }
     parts.join(". ")
 }
@@ -411,7 +411,7 @@ mod tests {
         }
         mail.recipients = vec![to("a", "accepted", Some(250))];
         mail.uncopied = true;
-        let uncopied = "Sent to a. There is no copy in the folder for sent mail";
+        let uncopied = "Sent to a. Aether could not put a copy into the folder for sent mail";
         assert_eq!(explain(&mail, 100), uncopied);
         assert!(stuck(&mail));
     }

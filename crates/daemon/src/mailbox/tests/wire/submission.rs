@@ -153,7 +153,7 @@ fn frozen_bytes_and_only_claimed_envelope_recipients_reach_submission() {
         );
         assert_eq!(
             calls[5][1]["onSuccessUpdateEmail"]["#out"],
-            json!({"mailboxIds/D":null,"mailboxIds/S":true,"keywords/$draft":null})
+            json!({"mailboxIds/D":null,"mailboxIds/S":true,"keywords/$draft":null,"keywords/$seen":true})
         );
         // A canceled To address still appears in the frozen header. Only the Bcc is due.
         enqueue(&bench, 5, MESSAGE).await;
@@ -179,15 +179,23 @@ fn frozen_bytes_and_only_claimed_envelope_recipients_reach_submission() {
             calls[5][1]["create"]["out"]["envelope"]["rcptTo"],
             json!([{"email":RECIPIENTS[0]}])
         );
-        for (account, why, state) in [
-            (2, "forbiddenFrom", Refused),
-            (4, "invalidRecipients", Refused),
+        let refusal = |why: &str| json!({"out":{"type":why}});
+        for (account, answer, state) in [
+            (
+                2,
+                json!({"newState":"same","notCreated":refusal("forbiddenFrom")}),
+                Refused,
+            ),
+            // Without its state a refusal is as clear, as at Stalwart. A success is not.
+            (
+                4,
+                json!({"notCreated":refusal("invalidRecipients")}),
+                Refused,
+            ),
+            (6, json!({"created":{"out":{"id":"ok"}}}), Unknown),
         ] {
             let mut script = prepare();
-            script.push(reply(
-                "EmailSubmission/set",
-                json!({"newState":"same","notCreated":{"out":{"type":why}}}),
-            ));
+            script.push(reply("EmailSubmission/set", answer));
             attempt(&bench, account, script, state).await;
         }
     });

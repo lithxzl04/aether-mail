@@ -84,10 +84,9 @@ fn creation(response: &Value) -> Result<Creation<'_>> {
         v.as_object()
             .is_some_and(|m| m.len() == 1 && m.contains_key("out"))
     };
-    if !response["newState"].is_string() {
-        return Err(Protocol);
-    }
-    if only(success) && (failed.is_null() || failed == &json!({})) {
+    // Stalwart leaves `newState` out of a refused submission, against RFC 8620 §5.3. It is clear.
+    let whole = response["newState"].is_string();
+    if whole && only(success) && (failed.is_null() || failed == &json!({})) {
         key(&success["out"]["id"])?;
         Ok(Creation::Created(&success["out"]))
     } else if only(failed) && (success.is_null() || success == &json!({})) {
@@ -231,7 +230,8 @@ impl Session {
         let submission = json!({"identityId":identity,"emailId":email,
             "envelope":{"mailFrom":{"email":attempt.sender},"rcptTo":recipients}});
         let args = json!({"create":{"out":submission},"onSuccessUpdateEmail":{"#out":{
-            (format!("mailboxIds/{drafts}")):null,(format!("mailboxIds/{sent}")):true,"keywords/$draft":null
+            (format!("mailboxIds/{drafts}")):null,(format!("mailboxIds/{sent}")):true,"keywords/$draft":null,
+            "keywords/$seen":true
         }}});
         let request = self.request("EmailSubmission/set", args)?;
         Ok(Some(Prepared {
