@@ -559,3 +559,25 @@ T59 • 2026-12-24 • [Accounts in the window](../design/accounts-in-the-window
 **Mistakes of the trial:** zsh did not overwrite an old script, so one run repeated the old steps. The position of the radio buttons from the accessibility bus was wrong, so JMAP was not chosen at first.
 
 Not covered: a hosted provider, a token (only that the form offers it), how long removing a large account takes with the texts of schema v9 (32 s for 10,000 messages before that, T31), Orca itself, and a real mouse.
+
+T60 • 2026-12-24 • [Writing mail](../design/writing-mail.md) (ADR-0026), steps 1 to 5, at base 63c5ede.
+
+- In `nix develop`, fmt, clippy for the whole workspace and all tests passed after every step. At the end these were 234 tests, one more ignored as before. `cargo audit` found no vulnerability, and only the known warning about chrono. Three packages came with the message builder, as approved.
+- `nix flake check` passed in 21 minutes with the same tests. The derivation it built is the one of the committed code (1cf79ea).
+- **The real window** on an invisible screen with a local Dovecot and an invented SMTP server: a draft that is kept, opened, thrown away and brought back, a mail taken back within 10 seconds, one that is sent once with one copy in Sent, a reply to all with the right headers, recipients that are refused, put off or unclear, and the warnings before a second try. A lock while typing and a closed window lost nothing. At 480 pixels the page fits.
+- **Files:** equal checksums for attached and forwarded ones. A pipe, 40 MB, a lock in the middle of a file and "Stop" were handled as described. Two files dragged in worked with an invented mouse.
+- **JMAP** from the window with a local Stalwart: a mail with a file reached the other account whole, and the page of the account has no switch for the copy.
+- **While things break** ([D51](../research/protocol-trials.md#d51--sending-while-things-break)): 58 broken connections, killed daemons and locks. Nothing arrived twice, and what is unclear is shown as that.
+- **The step from v9 to v10** with the real old and new programs kept all texts ([D51](../research/protocol-trials.md#d51--sending-while-things-break)).
+
+**Found on the way and corrected:**
+
+- **A mail that everybody has** could be made a draft again, with nobody to send it to.
+- **A lost connection hid the reason.** If the question did not get out, "broken pipe" replaced the daemon's "locked".
+- **A refusal by Stalwart** was shown as unclear, and its copy in Sent as unread.
+- **"Stop"** did not count while the window was still connecting.
+- **The outbox claimed that there is no copy** in Sent. If only the last answer was lost, there may be one, so it now says that Aether could not put one there.
+
+**Mistakes of the trial:** zsh did not overwrite an old script again. `wtype -k G` sends `g`. A script expected new mail within 10 seconds, but Aether looks every 30. Stalwart does not deliver to the sender's own address if the copy in Sent has the same ID, which looked like lost mail. The comparison of texts before the upgrade began before the old program had all of them.
+
+Not covered: a hosted provider, a power failure, a full disk, Orca itself, a real mouse, and input methods for Japanese or Chinese.

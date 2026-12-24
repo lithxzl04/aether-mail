@@ -138,3 +138,13 @@ Each step is committed on its own and usable for the next one.
    - **All files of a mail together** can have 36.7 MB. A file is read in pieces and goes to the daemon over a connection of its own, so typing is not held up. Its button removes it again.
    - **Forwarding** asks the server for all files of the message. They pass through the memory of the window, never over the disk. If one is missing or damaged, it is left out, and the page says so until it is closed.
    - **While a file is on its way** nothing can be sent. "Stop" ends that, as does leaving the page. What is there of the file is removed. After a lock it stays as "not complete" and has to be removed by hand before the mail can be sent.
+5. **The check** is done ([D51](../research/protocol-trials.md#d51--sending-while-things-break), [T60](../logs/index.md)). 58 times a connection broke, the daemon was killed or Aether was locked, at every point between the first greeting and the copy in Sent. No mail arrived twice, none was lost without a word, and no copy was there twice.
+
+What to know about it:
+
+- **"Unclear" is common after a crash.** If the end of a mail was sent and no answer came, Aether cannot know whether it arrived. In the trial 7 of 16 had. SMTP offers no way to ask.
+- **A mail that did not leave** is tried again after 15 minutes, or at once with `r` in the outbox.
+- **A copy is given up after three tries,** and the outbox says so.
+- **Sending over JMAP can leave drafts behind** in the server's folder for drafts, one for each try that broke ([ADR-0007](../decisions/ADR-0007-outgoing-mail.md#drafts-over-jmap--2026-12-22)).
+- **New mail still takes up to 30 seconds,** also an answer to what was just sent, because Aether does not use IDLE or push yet.
+- **Forwarding without a server** waits up to 70 seconds for the files, then says that they are missing. "Stop" ends it earlier.

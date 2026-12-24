@@ -887,3 +887,30 @@ High confidence for this account. Not covered: every kind of change, attachments
 - **From the source of `lettre`:** it writes the date in UTC, so the time zone does not leak. Without an ID from us it would write `localhost`.
 
 High confidence for these inputs. Not covered: random input, and what other mail programs show.
+
+## D51 • Sending while things break
+
+2026-12-24 • The real daemon with a local Dovecot 2.4.5, an invented SMTP server and a local Stalwart 0.15.5, all in a network of their own. 14 mails to one person each were queued per run. At each point the connection was cut, the daemon killed (`SIGKILL`) and Aether locked, once each. After that the script started and unlocked it again, and pressed "send again" for mail that had surely not left. It never did so for unclear mail. Then it counted what the servers have.
+
+|Run|Points|Broken|Done|Unclear, of these arrived|
+|---|---|---|---|---|
+|SMTP, before the content|greeting, `EHLO`, login, sender, recipient, `DATA`|18|14|0|
+|SMTP, from the content on|in the content, at its end before and after the server took it, after its answer, a lock while the answer is on its way|13|4|10, 4|
+|The copy over IMAP|before, in the middle of and after `APPEND`|9|14, two of them without a copy|0|
+|JMAP|before and after the upload, the draft and the submission|18|8|6, 3|
+
+**No mail arrived twice, and no copy was in Sent twice.** Every mail that was called done had arrived. Where the outbox says "unclear", both cases occurred, so it is right to ask the user.
+
+- **An answer that comes during a lock** is still kept. That mail was done and not unclear.
+- **The two mails without a copy** had three broken tries each, which is the limit. There really was none in Sent.
+- **JMAP left 6 drafts** on the server.
+- **Stalwart does not deliver a mail to its own sender,** if the copy in Sent has the same Message-ID (`message-ingest.duplicate` in its log). It answers with success. Who writes to themselves there finds the mail only in Sent.
+
+**Two faults of Aether at Stalwart,** both corrected:
+
+- Stalwart refuses a recipient such as `x@example.test` with `invalidProperties`, but leaves out `newState`, which RFC 8620 §5.3 asks for. Aether called that "nobody knows whether it arrived". A refusal now counts without it, a success does not. For `Email/set` Stalwart does send it.
+- The copy in Sent was not marked as read. Over IMAP it was.
+
+**A profile of the last build (v9) in the new one:** 30 mails with text were synced by the old program from the Nix store. The new one opened the profile in 1 to 3 s, without the server, and all texts were equal. A reply to all then went only to the sender, as the window says. With the server, one question filled in `Reply-To`, `Cc` and the conversation. The old program refuses the new profile, and `profile.v9.db` is there.
+
+High confidence for these servers. Not covered: a hosted provider, several recipients with different fates in the middle of a crash (a unit test does that), a power failure, and a disk that is full.

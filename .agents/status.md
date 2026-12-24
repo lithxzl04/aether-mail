@@ -74,7 +74,7 @@ The window can mark mail as read or unread and star it ([ADR-0019](decisions/ADR
 
 ## Archiving and deleting • 2026-12-23
 
-The window can archive a message, move it to the trash and take that back within 10 seconds ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). A move is never sent twice by itself, because that can leave two copies. If Aether cannot find out whether it worked, the message comes back and the window says so. It worked against a local Dovecot and a local Stalwart, also with connections that broke right after the move was sent ([D42](research/protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock)). IMAP servers without the `MOVE` command refuse it, which probably includes iCloud. Mail still cannot be written.
+The window can archive a message, move it to the trash and take that back within 10 seconds ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). A move is never sent twice by itself, because that can leave two copies. If Aether cannot find out whether it worked, the message comes back and the window says so. It worked against a local Dovecot and a local Stalwart, also with connections that broke right after the move was sent ([D42](research/protocol-trials.md#d42--moves-at-dovecot-and-stalwart-through-mailsock)). IMAP servers without the `MOVE` command refuse it, which probably includes iCloud.
 
 ## Mailboxes and deleting for good • 2026-12-23
 
@@ -97,5 +97,9 @@ Everything in the window works with the mouse too: a row of buttons, one click t
 ## Accounts in the window • 2026-12-24
 
 The window shows the accounts with their state in words, and adds and removes them ([ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [T59](logs/index.md), [design](design/accounts-in-the-window.md)). Every change needs the passphrase. The daemon locks, changes and unlocks in one go, and a screen lock meanwhile always comes last. A login is checked only with `serve --sync`, and the one for sending only when mail is sent. It worked against a local Dovecot and a local Stalwart. The terminal can still do the same, and changing a password works only there.
+
+## Writing mail • 2026-12-24
+
+The window writes, answers, forwards and sends mail, with files ([ADR-0026](decisions/ADR-0026-writing-mail.md), [T60](logs/index.md), [design](design/writing-mail.md#built)). Drafts are saved while typing and stay on this computer. A sent mail can be taken back for 10 seconds, and only `serve --sync` sends. The outbox shows what has not reached everybody, and asks the user where it is unclear. Connections were cut, the daemon killed and Aether locked at every point, and no mail arrived twice ([D51](research/protocol-trials.md#d51--sending-while-things-break)). Only local servers were used. The profile is now v10.
 
 Nothing is left to build before a first test account at a hosted provider. The first one, at Gmail, synced completely ([ADR-0024](decisions/ADR-0024-first-hosted-account.md), [D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). It has real mail and is used for reading only. Changes at Gmail were not tried yet.

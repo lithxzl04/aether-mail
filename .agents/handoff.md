@@ -4,15 +4,18 @@
 
 Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to 63c5ede, on 2026-12-24, as the user asked. Ask before the next push. A normal push is enough.
+**Pushed:** everything up to 63c5ede, on 2026-12-24, as the user asked. Writing mail is only committed here. Ask before the next push. A normal push is enough.
 
-**Done last:** accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Before that, everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
+**Done last:** writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
 **The Gmail trial has the build of T59** since 2026-12-24, as the user asked. `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. Its daemon was not running then. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
-**The biggest thing that is missing** is writing mail (backlog J). The [design](design/writing-mail.md) is approved ([ADR-0026](decisions/ADR-0026-writing-mail.md)) and built in five steps. Its last section says which are done.
+**Do not give the Gmail trial the new build without asking.** It changes that profile to v10, which the old build refuses, and its window could then really send. The old profile stays for 7 days as `profile.v9.db`. The user has to agree to both, because the account is approved for reading only.
+
+**What is missing most now** is new mail without the wait of up to 30 seconds (IDLE and push), and a trial of sending at a hosted provider, which needs an account without real mail.
 
 **Other decisions that wait for the user.** Do not start them unasked:
+- writing in an external editor. ADR-0026 leaves it to a proposal of its own
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
@@ -23,7 +26,7 @@ Nothing is half done and nothing is claimed.
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
 - The buttons act on the real Gmail account. It is approved for reading only, so never try them there.
 
-**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. `nix flake check` takes about 20 minutes on this laptop.
+**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. `nix flake check` takes about 20 minutes on this laptop.
 
 ## WebKit is compiled here
 
