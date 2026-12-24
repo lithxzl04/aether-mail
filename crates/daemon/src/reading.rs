@@ -22,8 +22,8 @@ use aether_ipc::{
 };
 use aether_storage::{
     Asked, Attachment, Departing, Draft, DraftFile, Error, Goal, Heading, Interrupter, Listed,
-    Move, Mutation, Outgoing, Reader, RecipientState, RecipientStatus, Resolution, Row, Saved,
-    Shown, Spot, State, Store,
+    MAX_ATTEMPTS, Move, Mutation, Outgoing, Reader, RecipientState, RecipientStatus, Resolution,
+    Row, Saved, Shown, Spot, State, Store,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -248,8 +248,9 @@ fn departing(one: Departing) -> Value {
             RecipientState::Unknown => "unknown",
             RecipientState::Canceled => "canceled",
         };
+        let stopped = one.state == RecipientState::Deferred && one.attempts >= MAX_ATTEMPTS;
         json!({"address":one.address,"state":state,"sending":one.sending,"due":one.due,
-            "code":one.code})
+            "code":one.code,"stopped":stopped})
     };
     let recipients: Vec<_> = one.recipients.into_iter().map(recipient).collect();
     let mut value = heading(one.heading);

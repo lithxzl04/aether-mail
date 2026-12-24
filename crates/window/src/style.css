@@ -15,6 +15,7 @@ listview row > box { min-height: 26px; padding: 0 12px; }
 listview row:hover, list row:hover { background: @raised; }
 listview row:selected, list row:selected { background: @accent; color: @on-accent; }
 listview row:focus-visible, list row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
+.letter { padding: 4px 0; }
 .unread { font-weight: bold; }
 .quiet, .hints { color: @quiet; }
 .star { color: @accent; }

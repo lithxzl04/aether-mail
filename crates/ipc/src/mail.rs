@@ -248,6 +248,8 @@ pub struct Recipient {
     pub due: u64,
     /// The last answer of the server.
     pub code: Option<u16>,
+    /// It was refused so often that Aether does not try again by itself.
+    pub stopped: bool,
 }
 
 /// A sent message that did not reach everybody yet.
@@ -708,6 +710,7 @@ impl Mail {
                 sending: number(one["sending"].as_bool())?,
                 due: number(one["due"].as_u64())?,
                 code: one["code"].as_u64().and_then(|code| code.try_into().ok()),
+                stopped: number(one["stopped"].as_bool())?,
             })
         };
         let answer = self.get(&json!({"ask":"outbox"}))?;

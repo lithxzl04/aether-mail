@@ -123,3 +123,12 @@ Each step is committed on its own and usable for the next one.
 
 1. **Storage** is done: schema v10.
 2. **Daemon** is done: the questions are in [ipc.md](ipc.md#mailsock). Found on the way: a mail that everybody has could be made a draft again, without anybody to send it to. That is refused now.
+3. **Window** is done, checked with the real window and local servers ([T60](../logs/index.md)):
+   - **Autosave** begins one second after the first key that is not stored yet, not after the last one. Who types without a pause would otherwise never be saved.
+   - **A lock with `Ctrl+L`** and closing the window store the last second too. If that fails, the lock happens anyway, and the window stays open once and says so.
+   - **`Ctrl+Shift+D`** throws away what is being written, and `d` does so on the page with the drafts. `z` brings it back within 10 seconds.
+   - **An empty draft** disappears when its page is left.
+   - **In the outbox** `l` makes a mail a draft again, `y` says that it arrived, `r` sends it again and `d` gives it up. Giving up deletes the only text, so it needs the key twice, as does sending again what may have arrived.
+   - **A mail that was partly delivered** keeps only the others as recipients when it becomes a draft again.
+   - **After eight attempts** Aether stops, and the outbox says so. The daemon had not told this before.
+   - **Forwarding** is text only until step 4, and the page says so.

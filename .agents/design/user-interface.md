@@ -56,11 +56,11 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 1. How the window reads mail from the daemon. This is a [design of its own](reading-mail.md). Done.
 2. A window with the list and plain text, for the invented accounts. Done.
 3. HTML mail as described above. WebKitGTK is added only here. Done.
-4. Writing mail.
+4. Writing mail. Its steps are in [a design of its own](writing-mail.md#built).
 
 ## What is built
 
-The program `aether` ([source](../../crates/window/src/window.rs)). It has seven pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the accounts, a form that adds or removes one, the messages of one mailbox or of all inboxes together, one message, and its attachments.
+The program `aether` ([source](../../crates/window/src/window.rs)). It has ten pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the accounts, a form that adds or removes one, another one for how it sends, the messages of one mailbox or of all inboxes together, one message, its attachments, a mail that is being written, and the drafts, which are also the outbox.
 
 - **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon. The sockets for looking up names are files too, so the window sees empty folders in their place ([why](#html-mail)).
 - **Every key and button is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line and the row of buttons are made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
@@ -71,8 +71,9 @@ The program `aether` ([source](../../crates/window/src/window.rs)). It has seven
 - **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. The bottom line shows how far it is, on every page, and `x` stops it. Nothing is overwritten and nothing is opened.
 - **`m` or `h` shows the mailboxes** of all accounts, those with a use first. The list then has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
 - **`a` on the page with the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
+- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends and `Escape` goes back. Below all mailboxes are **Drafts here** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
-- **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it. While a file is being saved, `x` stops that first.
+- **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
 - **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
@@ -110,7 +111,7 @@ Limits:
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 
-Not built yet: writing mail, changing the password of an account in the window ([in the terminal](ipc.md#implemented-control-protocol-v1)), search, themes, own key bindings, the command palette and the menu entry for the desktop.
+Not built yet: changing the password of an account in the window ([in the terminal](ipc.md#implemented-control-protocol-v1)), search, themes, own key bindings, the command palette and the menu entry for the desktop.
 
 ## Known limits
 
@@ -122,12 +123,14 @@ Not built yet: writing mail, changing the password of an account in the window (
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
 - **A screen reader can be told an old row number** for the selected message after another one appeared above it, for example after `z`. The name and the total are right. Seen on the accessibility bus, cause not examined.
 - **GTK tells assistive programs a wrong position** for things in a centred box, which here is the start page. Names and order are right.
+- **The bottom line is too long** for some pages at 1366 pixels, and its end is cut off. The buttons show the same keys.
+- **Traces of the line before** stay above the new one at the bottom, a pixel or two high. Seen on the invisible screen of the trials only, also before there was anything to write.
 - **Vulkan:** the driver for this graphics chip says that it is incomplete. In the trial both renderers drew exactly the same picture.
 
 ## Not tested
 
 - Orca itself, only the interface that it reads
-- input methods, although dwl offers what they need
+- input methods, although dwl offers what they need. `Escape` leaves the page before an input method sees it
 - opening a link in the browser from a window without a network
 - the mouse in an HTML mail, beyond scrolling to it
 - a real mouse and a touchpad, only an invented one

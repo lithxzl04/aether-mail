@@ -1,7 +1,7 @@
 //! The page with the accounts, and the form that adds or removes one (ADR-0025).
 use super::{Window, ask, command, label, row_of, select, step};
 use crate::command::Place;
-use aether_ipc::{ADD, Mail, REMOVE, STATUS, lines};
+use aether_ipc::{ADD, Account, Mail, REMOVE, STATUS, lines};
 use gtk4::{self as gtk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -17,8 +17,7 @@ const AGAIN: Duration = Duration::from_secs(2);
 
 /// An account on the page.
 struct Line {
-    id: u64,
-    address: String,
+    account: Account,
     /// What it says about the account.
     state: gtk::Label,
     row: gtk::ListBoxRow,
@@ -45,6 +44,14 @@ impl Server {
 pub struct Accounts {
     pub page: gtk::Box,
     pub form: gtk::ScrolledWindow,
+    /// How an account sends.
+    pub sender: gtk::Box,
+    sender_title: gtk::Label,
+    name: gtk::Entry,
+    copies: gtk::CheckButton,
+    store: gtk::Button,
+    /// The account that this page is about.
+    edited: RefCell<Option<Account>>,
     list: gtk::ListBox,
     none: gtk::Label,
     lines: RefCell<Vec<Line>>,
@@ -144,6 +151,26 @@ impl Accounts {
         let mut new = Self {
             page: gtk::Box::new(gtk::Orientation::Vertical, 0),
             form: gtk::ScrolledWindow::builder().vexpand(true).build(),
+            sender: gtk::Box::new(gtk::Orientation::Vertical, 12),
+            sender_title: gtk::Label::builder().css_classes(["title"]).build(),
+            name: gtk::Entry::new(),
+            copies: gtk::CheckButton::builder()
+                .child(
+                    &gtk::Label::builder()
+                        .label(
+                            "Put a copy of sent mail into the folder for it. Switch this off if \
+                            the server does that itself, or every copy is there twice.",
+                        )
+                        .wrap(true)
+                        .xalign(0.0)
+                        .build(),
+                )
+                .build(),
+            store: gtk::Button::builder()
+                .label("Save")
+                .halign(gtk::Align::Start)
+                .build(),
+            edited: RefCell::default(),
             list: gtk::ListBox::new(),
             none: gtk::Label::builder()
                 .css_classes(["quiet"])
@@ -278,6 +305,23 @@ impl Accounts {
         ];
         parts.into_iter().for_each(|part| form.append(part));
         self.form.set_child(Some(&form));
+
+        let name = gtk::Label::builder()
+            .label("The name that others see, or nothing")
+            .xalign(0.0)
+            .build();
+        let named = gtk::accessible::Relation::LabelledBy(&[name.upcast_ref()]);
+        self.name.update_relation(&[named]);
+        self.sender.add_css_class("form");
+        self.sender.set_halign(gtk::Align::Center);
+        let parts: [&gtk::Widget; 5] = [
+            self.sender_title.upcast_ref(),
+            name.upcast_ref(),
+            self.name.upcast_ref(),
+            self.copies.upcast_ref(),
+            self.store.upcast_ref(),
+        ];
+        parts.into_iter().for_each(|part| self.sender.append(part));
     }
 
     pub fn connect(&self, window: &Rc<Window>) {
@@ -288,9 +332,21 @@ impl Accounts {
                 this.change_accounts();
             }
         });
+        let weak = this.clone();
         self.go.connect_clicked(move |_| {
-            if let Some(this) = this.upgrade() {
+            if let Some(this) = weak.upgrade() {
                 this.change_accounts();
+            }
+        });
+        let weak = this.clone();
+        self.name.connect_activate(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.store_sender();
+            }
+        });
+        self.store.connect_clicked(move |_| {
+            if let Some(this) = this.upgrade() {
+                this.store_sender();
             }
         });
     }
@@ -299,6 +355,8 @@ impl Accounts {
     pub fn forget(&self) {
         self.lines.take();
         self.list.remove_all();
+        self.edited.take();
+        self.name.set_text("");
         if !self.changing.get() {
             self.clear();
         }
@@ -424,13 +482,11 @@ impl Window {
             page.list.remove_all();
             page.none.set_visible(accounts.is_empty());
             let lines = accounts.into_iter().filter_map(|account| {
-                let address = account.address;
-                let row = row_of(&address, "", &address);
+                let row = row_of(&account.address, "", &account.address);
                 page.list.append(&row);
                 let state = row.child()?.last_child().and_downcast()?;
                 Some(Line {
-                    id: account.id,
-                    address,
+                    account,
                     state,
                     row,
                 })
@@ -460,10 +516,10 @@ impl Window {
 
     fn show_states(&self, status: &str) {
         for line in &*self.accounts.lines.borrow() {
-            let (old, new) = (line.state.text(), about(status, line.id));
+            let (old, new) = (line.state.text(), about(status, line.account.id));
             if old != new {
                 line.state.set_text(&new);
-                let spoken = format!("{}, {new}", line.address);
+                let spoken = format!("{}, {new}", line.account.address);
                 let name = gtk::accessible::Property::Label(&spoken);
                 line.row.update_property(&[name]);
                 // Not when the page opens.
@@ -489,6 +545,47 @@ impl Window {
         page.address.grab_focus();
     }
 
+    /// Shows how the selected account sends.
+    pub fn edit_sender(self: &Rc<Self>) {
+        let page = &self.accounts;
+        let at = page.list.selected_row().map(|row| row.index() as usize);
+        let account = at.and_then(|at| Some(page.lines.borrow().get(at)?.account.clone()));
+        let Some(account) = account else {
+            return self.say("There is no account to change");
+        };
+        page.sender_title.set_text(&account.address);
+        page.name.set_text(&account.name);
+        // JMAP servers always file it.
+        page.copies.set_visible(account.copies.is_some());
+        page.copies.set_active(account.copies.unwrap_or(false));
+        page.edited.replace(Some(account));
+        self.turn_to("sender");
+        page.name.grab_focus();
+    }
+
+    fn store_sender(self: &Rc<Self>) {
+        let page = &self.accounts;
+        let (account, mail) = (page.edited.borrow().clone(), self.mail.borrow().clone());
+        let (Some(account), Some(mail)) = (account, mail) else {
+            return;
+        };
+        let name = page.name.text().trim().to_owned();
+        let copies = account.copies.map(|_| page.copies.is_active());
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let question = move |mail: &mut Mail| mail.sender(account.id, Some(&name), copies);
+            let answer = ask(&mail, question).await;
+            if !this.is_current(&mail) || this.place() != Some(Place::Sender) {
+                return;
+            }
+            match answer {
+                Ok(true) => this.open_accounts(Some("Saved")),
+                Ok(false) => this.open_accounts(Some("This account is gone")),
+                Err(error) => this.say(&format!("This is not saved: {error}")),
+            }
+        });
+    }
+
     /// Asks for the passphrase, which confirms it too.
     pub fn remove_account(self: &Rc<Self>) {
         let page = &self.accounts;
@@ -500,14 +597,14 @@ impl Window {
         page.clear();
         page.title.set_text("Remove an account");
         page.about.set_text(&format!(
-            "{} and its mail are deleted from this computer. Changes that the server does not have \
-            yet are lost. The mail on the server stays.",
-            line.address
+            "{} and its mail are deleted from this computer, also its drafts, which are nowhere \
+            else. Changes that the server does not have yet are lost. The mail on the server stays.",
+            line.account.address
         ));
         page.about.set_visible(true);
         page.fields.set_visible(false);
         page.go.set_label("Remove");
-        page.leaving.replace(Some(line.address.clone()));
+        page.leaving.replace(Some(line.account.address.clone()));
         self.turn_to("form");
         page.pass.grab_focus();
     }

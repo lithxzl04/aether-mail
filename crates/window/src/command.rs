@@ -1,6 +1,6 @@
 //! Everything a key or a button can do, in one table.
 use crate::window::{NOWHERE, Window};
-use aether_ipc::{ARCHIVE, INBOX, SEEN, STARRED, TRASH};
+use aether_ipc::{ARCHIVE, Decision, INBOX, Reply, SEEN, STARRED, TRASH};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9,6 +9,12 @@ pub enum Place {
     Accounts,
     /// Adds or removes an account. Most keys write into its fields.
     Form,
+    /// The name of the sender, and who files the copy. It has a field too.
+    Sender,
+    /// Most keys write into the mail.
+    Write,
+    Drafts,
+    Outbox,
     List,
     Message,
     /// The attachments of a message.
@@ -94,6 +100,7 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Mailboxes, "x", "", Window::stop).button(STOP),
     on(Place::Accounts, "h|q|Escape", "back", |w| w.back()).button("Back"),
     on(Place::Accounts, "a", "add", |w| w.add_account()).button("Add"),
+    on(Place::Accounts, "e", "name and copies", Window::edit_sender).button("Name and copies"),
     on(Place::Accounts, "d", "remove", Window::remove_account).button("Remove"),
     on(Place::Accounts, "j", "next", |w| w.go_account(1)),
     on(Place::Accounts, "k", "previous", |w| w.go_account(-1)),
@@ -105,6 +112,62 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Accounts, "x", "", Window::stop).button(STOP),
     on(Place::Form, "Escape", "back", |w| w.leave_form()).button("Back"),
     on(Place::Form, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Sender, "Escape", "back", Window::show_accounts).button("Back"),
+    on(Place::Sender, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Write, "Escape", "back, the draft stays", |w| {
+        w.leave_writing()
+    })
+    .button("Back"),
+    on(
+        Place::Write,
+        "<Control>Return|<Control>KP_Enter",
+        "send",
+        Window::send,
+    )
+    .button("Send"),
+    on(
+        Place::Write,
+        "<Control><Shift>d",
+        "throw away",
+        Window::throw_writing,
+    )
+    .button("Throw away"),
+    on(Place::Write, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Drafts, "h|q|Escape", "back", |w| w.back()).button("Back"),
+    on(Place::Drafts, "j", "next", |w| w.go_letter(1)),
+    on(Place::Drafts, "k", "previous", |w| w.go_letter(-1)),
+    on(Place::Drafts, "l|o", "open", Window::open_letter),
+    on(Place::Drafts, "c", "write", Window::write).button("Write"),
+    on(Place::Drafts, "d", "throw away", Window::throw_letter).button("Throw away"),
+    on(Place::Drafts, "z", "undo", Window::take_back).button("Undo"),
+    on(Place::Drafts, "g", "first", |w| w.go_letter(i32::MIN)),
+    on(Place::Drafts, "<Shift>g", "last", |w| w.go_letter(i32::MAX)),
+    on(Place::Drafts, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Drafts, "x", "", Window::stop).button(STOP),
+    on(Place::Outbox, "h|q|Escape", "back", |w| w.back()).button("Back"),
+    on(Place::Outbox, "j", "next", |w| w.go_letter(1)),
+    on(Place::Outbox, "k", "previous", |w| w.go_letter(-1)),
+    on(Place::Outbox, "l|o", "make it a draft again", |w| {
+        w.open_letter()
+    })
+    .button("Make it a draft again"),
+    on(Place::Outbox, "y", "it arrived", |w| {
+        w.decide(Decision::Arrived)
+    })
+    .button("It arrived"),
+    on(Place::Outbox, "r", "send again", |w| {
+        w.decide(Decision::Again)
+    })
+    .button("Send again"),
+    on(Place::Outbox, "d", "give up", |w| {
+        w.decide(Decision::GiveUp)
+    })
+    .button("Give up"),
+    on(Place::Outbox, "z", "undo", Window::take_back).button("Undo"),
+    on(Place::Outbox, "g", "first", |w| w.go_letter(i32::MIN)),
+    on(Place::Outbox, "<Shift>g", "last", |w| w.go_letter(i32::MAX)),
+    on(Place::Outbox, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Outbox, "x", "", Window::stop).button(STOP),
     on(Place::List, "j", "next", |w| w.go(1)),
     on(Place::List, "k", "previous", |w| w.go(-1)),
     on(Place::List, "l|o", "open", |w| w.open_selected()),
@@ -115,6 +178,13 @@ pub const COMMANDS: &[Command] = &[
     on(Place::List, "d", "delete for good", |w| w.relocate(NOWHERE))
         .when(in_trash)
         .button("Delete for good"),
+    on(Place::List, "c", "write", Window::write).button("Write"),
+    on(Place::List, "r", "reply", |w| w.answer(Reply::Sender)).button("Reply"),
+    on(Place::List, "<Shift>r", "reply to all", |w| {
+        w.answer(Reply::All)
+    })
+    .button("Reply to all"),
+    on(Place::List, "f", "forward", |w| w.answer(Reply::Forward)).button("Forward"),
     on(Place::List, "s", "star", |w| w.mark(STARRED, None)).button("Star"),
     on(Place::List, "u", "read or unread", |w| w.mark(SEEN, None)).button("Read/unread"),
     on(Place::List, "e", "archive", |w| w.relocate(ARCHIVE)).button("Archive"),
@@ -139,6 +209,13 @@ pub const COMMANDS: &[Command] = &[
     })
     .when(in_trash)
     .button("Delete for good"),
+    on(Place::Message, "c", "write", Window::write).button("Write"),
+    on(Place::Message, "r", "reply", |w| w.answer(Reply::Sender)).button("Reply"),
+    on(Place::Message, "<Shift>r", "reply to all", |w| {
+        w.answer(Reply::All)
+    })
+    .button("Reply to all"),
+    on(Place::Message, "f", "forward", |w| w.answer(Reply::Forward)).button("Forward"),
     on(Place::Message, "s", "star", |w| w.mark(STARRED, None)).button("Star"),
     on(Place::Message, "u", "read or unread", |w| {
         w.mark(SEEN, None)

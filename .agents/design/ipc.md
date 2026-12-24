@@ -68,7 +68,7 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"detach","file":4}`|`done`|
 |`{"ask":"discard","draft":3,"on":true}`|`done`. With `false` it comes back, for 10 seconds|
 |`{"ask":"send","draft":3,"revision":2}`|`sent`, once it is in the outbox. It leaves 10 seconds later. False without `why` if the draft is not at that `revision` any more. `why` is `address` (with the `address` that is none), `nobody`, `file`, `too-large` or `other`|
-|`{"ask":"outbox"}`|`revision` and `outbox`, all sent drafts that need time or the user, oldest first. Each has the fields of `drafts`, `recipients` with `address`, `state`, `sending`, `due` and the server's `code`, `untouched` (nothing was sent yet) and `uncopied` (there is no copy in the folder for sent mail). `state` is `queued`, `accepted`, `refused`, `deferred`, `unknown` or `canceled`|
+|`{"ask":"outbox"}`|`revision` and `outbox`, all sent drafts that need time or the user, oldest first. Each has the fields of `drafts`, `recipients` with `address`, `state`, `sending`, `due`, the server's `code` and `stopped` (Aether does not try again by itself), `untouched` (nothing was sent yet) and `uncopied` (there is no copy in the folder for sent mail). `state` is `queued`, `accepted`, `refused`, `deferred`, `unknown` or `canceled`|
 |`{"ask":"recall","draft":3}`|`undone`. The sent draft is a draft again, without recipients who have it already. False while it is being sent, or while nobody knows whether it arrived|
 |`{"ask":"decide","draft":3,"how":"sent"}`|`done`. What the user knows or wants: `sent` (it did arrive), `cancel` or `again` (it may arrive twice)|
 |`{"ask":"sender","account":1,"name":"…","copies":true}`|`stored`. Null leaves a value as it is|

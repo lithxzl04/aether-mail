@@ -1,6 +1,8 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 mod accounts;
+mod letters;
+mod writing;
 
 use crate::{
     command::{ATTACHMENTS, COMMANDS, Command, FORMAT, Place, STOP},
@@ -16,6 +18,7 @@ use aether_ipc::{
     STATUS, State, Stopper, Text, UNLOCK, control, endpoint,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use letters::{Letters, stuck};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -26,6 +29,7 @@ use std::{
     time::Duration,
 };
 use webkit6::{self as webkit, prelude::*};
+use writing::Writing;
 use zeroize::Zeroizing;
 
 /// Rows in one question.
@@ -43,9 +47,28 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 type Shared = Arc<Mutex<Mail>>;
 
+/// What `z` takes back.
+#[derive(Clone)]
+enum Undo {
+    /// A message that was archived or deleted.
+    Moved(Row),
+    /// A draft that was sent.
+    Sent(i64),
+    /// A draft that was thrown away.
+    Thrown(i64),
+}
+
+/// What the line at the bottom tells until the user does something.
+#[derive(Clone, Copy, Default)]
+struct Trouble {
+    refused: Refused,
+    /// Mail in the outbox that needs the user.
+    stuck: usize,
+}
+
 pub struct Window {
     window: gtk::ApplicationWindow,
-    /// `start`, `mailboxes`, `accounts`, `form`, `list`, `message` or `files`.
+    /// One for each [`Place`], and `start`.
     pages: gtk::Stack,
     title: gtk::Label,
     pass: gtk::PasswordEntry,
@@ -86,11 +109,11 @@ pub struct Window {
     has_html: Cell<bool>,
     /// How many sentences were shown there.
     said: Cell<u32>,
-    /// Says how many changes were refused, and has a button to hide it.
+    /// Says how many changes were refused, with a button to hide that, and what is stuck.
     notice: gtk::Box,
     notice_text: gtk::Label,
     hide: gtk::Button,
-    refused: Cell<Refused>,
+    trouble: Cell<Trouble>,
     /// The connection for questions, while Aether is unlocked.
     mail: RefCell<Option<Shared>>,
     /// Whether something finds out or changes if Aether is unlocked.
@@ -105,8 +128,8 @@ pub struct Window {
     open: Cell<Option<i64>>,
     /// Whether more of its text may arrive.
     partial: Cell<bool>,
-    /// What was archived or deleted, the last one at the end.
-    moved: RefCell<Vec<Row>>,
+    /// The last one at the end.
+    moved: RefCell<Vec<Undo>>,
     /// The attachments of the open message as the message itself names them.
     known: RefCell<Vec<Attachment>>,
     /// The same as the server names them now, which is needed to save them.
@@ -123,6 +146,8 @@ pub struct Window {
     /// How far it is, for the bottom line.
     progress: RefCell<String>,
     accounts: Accounts,
+    writing: Writing,
+    letters: Letters,
 }
 
 async fn elsewhere<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -355,7 +380,7 @@ impl Window {
             notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             notice_text: label("notice-text"),
             hide: gtk::Button::with_label("Hide (x)"),
-            refused: Cell::default(),
+            trouble: Cell::default(),
             mail: RefCell::default(),
             busy: Cell::new(false),
             bound: RefCell::default(),
@@ -375,6 +400,8 @@ impl Window {
             fetching: RefCell::default(),
             progress: RefCell::default(),
             accounts: Accounts::new(),
+            writing: Writing::new(),
+            letters: Letters::new(),
         });
         this.arrange();
         this.connect();
@@ -419,6 +446,9 @@ impl Window {
         self.pages.add_named(&mailboxes, Some("mailboxes"));
         self.pages.add_named(&self.accounts.page, Some("accounts"));
         self.pages.add_named(&self.accounts.form, Some("form"));
+        self.pages.add_named(&self.accounts.sender, Some("sender"));
+        self.pages.add_named(&self.writing.page, Some("write"));
+        self.pages.add_named(&self.letters.page, Some("letters"));
         self.pages.add_named(&list, Some("list"));
         self.pages.add_named(&self.message, Some("message"));
         let files = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -559,6 +589,8 @@ impl Window {
         });
 
         self.accounts.connect(self);
+        self.writing.connect(self);
+        self.letters.connect(self);
 
         let keys = gtk::ShortcutController::new();
         // Before the mail, because a field in it can take the focus by itself and with it every key.
@@ -600,6 +632,9 @@ impl Window {
         // nobody holds it any more.
         let this = RefCell::new(Some(self.clone()));
         self.window.connect_close_request(move |_| {
+            if this.borrow().as_ref().is_some_and(Self::stores_first) {
+                return glib::Propagation::Stop;
+            }
             if let Some(this) = this.take() {
                 this.halt();
             }
@@ -612,6 +647,10 @@ impl Window {
             Some("mailboxes") => Some(Place::Mailboxes),
             Some("accounts") => Some(Place::Accounts),
             Some("form") => Some(Place::Form),
+            Some("sender") => Some(Place::Sender),
+            Some("write") => Some(Place::Write),
+            Some("letters") if self.letters.outbox.get() => Some(Place::Outbox),
+            Some("letters") => Some(Place::Drafts),
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
             Some("files") => Some(Place::Files),
@@ -751,6 +790,10 @@ impl Window {
     pub fn lock(self: &Rc<Self>) {
         let this = self.clone();
         glib::spawn_future_local(async move {
+            // A lock must not wait for long, also if the draft cannot be stored.
+            let writer = this.clone();
+            let stored = glib::spawn_future_local(async move { writer.store_draft().await });
+            let _ = glib::future_with_timeout(Duration::from_secs(1), stored).await;
             // The connections end as soon as Aether is locked, which clears the window.
             if let Err(error) = command(LOCK, Zeroizing::default()).await {
                 this.hints
@@ -774,13 +817,13 @@ impl Window {
             Ok::<_, io::Error>((Self::messages(&mail, None).await?, mail, changes))
         };
         match first.await {
-            Ok(((order, refused), mail, changes)) => {
+            Ok(((order, trouble), mail, changes)) => {
                 // Someone may have been typing while Aether was unlocked elsewhere.
                 self.pass.set_text("");
                 self.mail.replace(Some(mail.clone()));
                 self.turn_view(View::inboxes());
                 self.show_order(order.messages);
-                self.show_refused(refused);
+                self.show_trouble(trouble);
                 self.turn_to("list");
                 self.list.grab_focus();
                 let this = self.clone();
@@ -804,7 +847,7 @@ impl Window {
     async fn messages(
         mail: &Shared,
         mailbox: Option<i64>,
-    ) -> io::Result<(aether_ipc::Order, Refused)> {
+    ) -> io::Result<(aether_ipc::Order, Trouble)> {
         ask(mail, move |mail| {
             let all = mail.mailboxes()?;
             let mailboxes = all.mailboxes.into_iter();
@@ -817,7 +860,11 @@ impl Window {
             // The first revision counts, so a change in between is not missed.
             let messages = mail.order(&ids)?.messages;
             let revision = all.revision;
-            Ok((aether_ipc::Order { revision, messages }, all.refused))
+            let trouble = Trouble {
+                refused: all.refused,
+                stuck: mail.outbox()?.iter().filter(|one| stuck(one)).count(),
+            };
+            Ok((aether_ipc::Order { revision, messages }, trouble))
         })
         .await
     }
@@ -833,13 +880,14 @@ impl Window {
             waited.0?;
             changes = waited.1;
             let id = self.view.borrow().id;
-            let (order, refused) = Self::messages(mail, id).await?;
+            let (order, trouble) = Self::messages(mail, id).await?;
             revision = order.revision;
             // Otherwise another mailbox was opened meanwhile, which asks for its own.
             if self.view.borrow().id == id {
                 self.show_order(order.messages);
             }
-            self.show_refused(refused);
+            self.show_trouble(trouble);
+            self.look_at_letters(mail).await?;
             // Flags may have changed without a new order.
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
             let shown = bound.into_iter().chain(self.open.get());
@@ -884,12 +932,16 @@ impl Window {
         };
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let answer = ask(&mail, Mail::mailboxes).await;
+            let question = |mail: &mut Mail| {
+                let kept = [mail.drafts()?.len(), mail.outbox()?.len()];
+                Ok((mail.mailboxes()?, kept))
+            };
+            let answer = ask(&mail, question).await;
             if !this.is_current(&mail) || this.place() != Some(Place::List) {
                 return;
             }
-            let views = match answer {
-                Ok(all) => views(all),
+            let (views, kept) = match answer {
+                Ok((all, kept)) => (views(all), kept),
                 Err(error) => {
                     return this.say(&format!("The mailboxes cannot be shown: {error}"));
                 }
@@ -897,6 +949,11 @@ impl Window {
             this.mailboxes.remove_all();
             for view in &views {
                 let row = row_of(&view.name, &view.account, &view.title());
+                this.mailboxes.append(&row);
+            }
+            // After all others, so `G` leads there.
+            for (name, count) in ["Drafts here", "Outbox"].into_iter().zip(kept) {
+                let row = row_of(name, &count.to_string(), &format!("{name}, {count}"));
                 this.mailboxes.append(&row);
             }
             let now = this.view.borrow().id;
@@ -916,6 +973,11 @@ impl Window {
             .mailboxes
             .selected_row()
             .map(|row| row.index() as usize);
+        match at.and_then(|at| at.checked_sub(self.views.borrow().len())) {
+            Some(0) => return self.show_drafts(),
+            Some(_) => return self.show_outbox(),
+            None => {}
+        }
         let view = at.and_then(|at| self.views.borrow().get(at).cloned());
         let (Some(view), Some(mail)) = (view, self.mail.borrow().clone()) else {
             return;
@@ -928,12 +990,12 @@ impl Window {
         glib::spawn_future_local(async move {
             // Without a connection there is nothing to show, and `follow` notices that.
             let answer = Self::messages(&mail, id).await;
-            if let Ok((order, refused)) = answer
+            if let Ok((order, trouble)) = answer
                 && this.is_current(&mail)
                 && this.view.borrow().id == id
             {
                 this.show_order(order.messages);
-                this.show_refused(refused);
+                this.show_trouble(trouble);
                 if this.place() == Some(Place::List) {
                     this.go(i64::MIN);
                 }
@@ -957,8 +1019,10 @@ impl Window {
         self.mailboxes.remove_all();
         self.turn_view(View::inboxes());
         self.order.set(Vec::new());
-        self.show_refused(Refused::default());
+        self.show_trouble(Trouble::default());
         self.accounts.forget();
+        self.writing.clear();
+        self.letters.forget();
         self.start("Aether is locked", "", true);
         self.show_changing();
     }
@@ -1145,7 +1209,7 @@ impl Window {
                     let mut ids = this.order.ids();
                     ids.retain(|id| *id != row.id);
                     this.show_order(ids);
-                    this.moved.borrow_mut().push(row);
+                    this.moved.borrow_mut().push(Undo::Moved(row));
                     this.say(match to {
                         ARCHIVE => "Archived. Press z to undo.",
                         INBOX => "Moved to the inbox. Press z to undo.",
@@ -1170,25 +1234,35 @@ impl Window {
         });
     }
 
-    /// Takes back the last message that was archived or deleted, if it was not sent yet.
+    /// Takes back the last mail that was sent, archived or deleted, if no server was told yet.
     pub fn take_back(self: &Rc<Self>) {
         let (last, mail) = (self.moved.borrow_mut().pop(), self.mail.borrow().clone());
-        let (Some(row), Some(mail)) = (last, mail) else {
+        let (Some(last), Some(mail)) = (last, mail) else {
             return self.say("There is nothing to undo");
         };
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let asked = row.clone();
-            let answer = ask(&mail, move |mail| mail.take_back(&asked)).await;
+            let asked = last.clone();
+            let question = move |mail: &mut Mail| match &asked {
+                Undo::Moved(row) => mail.take_back(row),
+                Undo::Sent(draft) => mail.recall(*draft),
+                Undo::Thrown(draft) => mail.discard(*draft, false),
+            };
+            let answer = ask(&mail, question).await;
             if !this.is_current(&mail) {
                 return;
             }
-            match answer {
+            match (answer, &last) {
                 // The list will show it.
-                Ok(true) => this.say("The message is back"),
-                Ok(false) => this.say("Too late to undo, the server has been told"),
-                Err(error) => {
-                    this.moved.borrow_mut().push(row);
+                (Ok(true), Undo::Moved(_)) => this.say("The message is back"),
+                (Ok(true), Undo::Sent(draft)) => {
+                    this.open_draft(*draft, "This mail was not sent. It is a draft again.");
+                }
+                (Ok(true), Undo::Thrown(draft)) => this.open_draft(*draft, ""),
+                (Ok(false), Undo::Thrown(_)) => this.say("Too late to undo, the draft is deleted"),
+                (Ok(false), _) => this.say("Too late to undo, the server has been told"),
+                (Err(error), _) => {
+                    this.moved.borrow_mut().push(last);
                     this.say(&format!("This cannot be undone now: {error}"));
                 }
             }
@@ -1218,21 +1292,29 @@ impl Window {
         self.window.announce(text, priority);
     }
 
-    fn show_refused(&self, refused: Refused) {
-        let text = match refused.count {
+    fn show_trouble(&self, now: Trouble) {
+        let refused = match now.refused.count {
             0 => String::new(),
             1 => "The server did not accept 1 change.".into(),
             n => format!("The server did not accept {n} changes."),
         };
-        self.notice_text.set_text(&text);
-        self.notice.set_visible(refused.count > 0);
-        if refused.count > self.refused.replace(refused).count {
-            self.announce(&text);
+        let stuck = match now.stuck {
+            0 => String::new(),
+            1 => "1 mail in the outbox needs you.".into(),
+            n => format!("{n} mails in the outbox need you."),
+        };
+        let text = [refused, stuck].join(" ");
+        self.notice_text.set_text(text.trim());
+        self.notice.set_visible(!text.trim().is_empty());
+        self.hide.set_visible(now.refused.count > 0);
+        let before = self.trouble.replace(now);
+        if now.refused.count > before.refused.count || now.stuck > before.stuck {
+            self.announce(text.trim());
         }
     }
 
     pub fn dismiss(self: &Rc<Self>) {
-        let (refused, mail) = (self.refused.get(), self.mail.borrow().clone());
+        let (refused, mail) = (self.trouble.get().refused, self.mail.borrow().clone());
         let (true, Some(mail)) = (refused.count > 0, mail) else {
             return;
         };
@@ -1241,7 +1323,10 @@ impl Window {
             // If this fails, the notice stays. Without a connection `follow` notices that.
             if ask(&mail, move |mail| mail.dismiss(refused)).await.is_ok() && this.is_current(&mail)
             {
-                this.show_refused(Refused::default());
+                this.show_trouble(Trouble {
+                    refused: Refused::default(),
+                    ..this.trouble.get()
+                });
             }
         });
     }
@@ -1586,6 +1671,11 @@ impl Window {
     /// Back to the message.
     pub fn leave_files(&self) {
         self.asking.take();
+        self.show_open();
+    }
+
+    /// Shows the open message again, as it was left.
+    fn show_open(&self) {
         self.turn_to("message");
         match self.in_front() {
             Some(canvas) => canvas.grab_focus(),
