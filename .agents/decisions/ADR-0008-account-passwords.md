@@ -19,7 +19,7 @@ The main cost is that one passphrase protects both mail and passwords. Someone w
 ## Scope and consequences
 
 - **Password accounts only** (AUTH PLAIN over TLS). OAuth accounts, which Gmail API and Microsoft access need, wait for the user to decide who owns the OAuth registration. Refresh tokens are expected to go in the profile too.
-- **Accounts are edited only while Aether is locked**, by `aetherd account` opening the profile itself. No password crosses the control socket, and its protocol gains no command. A GUI will need another way.
+- **Accounts are edited only while Aether is locked**, by `aetherd account` opening the profile itself. No password crosses the control socket, and its protocol gains no command. A GUI will need another way. **Changed by [ADR-0025](ADR-0025-accounts-in-the-window.md):** the window adds and removes accounts through the control socket, with the passphrase each time.
 - **Account ids are never reused.** Ids 1 and 2 stay with the synthetic accounts.
 - **Removing an account** deletes its password and its record of sent mail. It is refused while a message has a recipient without a final state.
 - **Schema v4 refuses v1 to v3 profiles**, extending the exception for disposable profiles in [ADR-0006](ADR-0006-lock-follow-ups.md). v4 is the first version that can hold a real secret, so the next schema change should assume a migration is needed.

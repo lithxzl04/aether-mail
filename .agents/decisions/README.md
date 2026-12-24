@@ -47,3 +47,5 @@
 [ADR-0023](ADR-0023-saving-attachments.md) has the window save attachments into the download folder, fetched by the daemon in pieces, and lets the login of a Fastmail account go to Fastmail's download domain.
 
 [ADR-0024](ADR-0024-first-hosted-account.md) allows the first account at a hosted provider: a new Gmail account without real mail, over IMAP with an app password.
+
+[ADR-0025](ADR-0025-accounts-in-the-window.md) lets the window add and remove accounts through the control socket, with the passphrase each time, and changes the socket rule of ADR-0008.
