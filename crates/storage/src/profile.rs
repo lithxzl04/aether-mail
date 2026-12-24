@@ -238,6 +238,13 @@ fn read_key(path: &Path, pass: &str) -> Result<RecoveryKey> {
     )?))
 }
 
+fn key_of(dir: &Path, pass: &str) -> Result<RecoveryKey> {
+    read_key(&dir.join("key.db"), pass).map_err(|error| match error {
+        Error::Io(std::io::ErrorKind::NotFound) => Error::NoKey,
+        error => error,
+    })
+}
+
 fn wrap(dir: &Path, pass: &str, secret: &str) -> Result<()> {
     // A crash before rename must not prevent a later recovery attempt.
     let nonce = getrandom::u64().map_err(|_| Error::Io(std::io::ErrorKind::Other))?;
@@ -301,14 +308,18 @@ impl Store {
         Ok((store, reader))
     }
 
+    /// Fails unless this is the passphrase. The profile may be in use.
+    pub fn check(dir: &Path, passphrase: &str) -> Result<()> {
+        let pass = passkey(passphrase)?;
+        preflight()?;
+        key_of(dir, &pass).map(drop)
+    }
+
     fn open(dir: &Path, passphrase: &str) -> Result<(Self, RecoveryKey)> {
         let pass = passkey(passphrase)?;
         preflight()?;
         let guard = lock(dir)?;
-        let key = read_key(&dir.join("key.db"), &pass).map_err(|error| match error {
-            Error::Io(std::io::ErrorKind::NotFound) => Error::NoKey,
-            error => error,
-        })?;
+        let key = key_of(dir, &pass)?;
         let db = profile(dir, key.expose(), false)?;
         let store = Self {
             db,

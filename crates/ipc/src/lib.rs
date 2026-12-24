@@ -28,6 +28,11 @@ pub const STATUS: u8 = 1;
 pub const UNLOCK: u8 = 2;
 pub const LOCK: u8 = 3;
 pub const STOP: u8 = 4;
+/// These two change the accounts of an unlocked Aether (ADR-0025). The body is made with [`lines`].
+pub const ADD: u8 = 5;
+pub const REMOVE: u8 = 6;
+/// For the body of these two.
+pub const MAX_CHANGE: usize = 5 * MAX_PASS;
 /// Both are beside the control socket.
 pub const LOCK_SOCKET: &str = "lock.sock";
 pub const MAIL_SOCKET: &str = "mail.sock";
@@ -86,9 +91,18 @@ pub fn read_until(
     Ok(())
 }
 
-/// Sends one command to the daemon at `endpoint` and returns its reply. Only [`UNLOCK`] takes a
-/// passphrase. What the daemon refuses is an error with its reason as text.
-pub fn control(endpoint: &Path, command: u8, pass: Zeroizing<String>) -> io::Result<String> {
+/// One value per line. Fails if one of them has a line break, which no valid value has.
+pub fn lines(values: &[&str]) -> io::Result<Zeroizing<String>> {
+    match values.iter().any(|value| value.contains(['\n', '\r'])) {
+        true => Err(io::Error::other("a line break is not allowed here")),
+        false => Ok(Zeroizing::new(values.join("\n"))),
+    }
+}
+
+/// Sends one command to the daemon at `endpoint` and returns its reply. Only [`UNLOCK`], with the
+/// passphrase, [`ADD`] and [`REMOVE`] take a body. What the daemon refuses is an error with its
+/// reason as text.
+pub fn control(endpoint: &Path, command: u8, body: Zeroizing<String>) -> io::Result<String> {
     let mut path = endpoint.to_owned();
     if command == LOCK {
         path.set_file_name(LOCK_SOCKET);
@@ -96,14 +110,19 @@ pub fn control(endpoint: &Path, command: u8, pass: Zeroizing<String>) -> io::Res
     let mut socket = UnixStream::connect(path)?;
     check_peer(&socket)?;
     if command != LOCK {
-        let length = u16::try_from(pass.len()).map_err(|_| invalid())?;
+        let length = u16::try_from(body.len()).map_err(|_| invalid())?;
         let [hi, lo] = length.to_be_bytes();
         socket.write_all(&[VERSION, command, hi, lo])?;
-        socket.write_all(pass.as_bytes())?;
+        socket.write_all(body.as_bytes())?;
     }
     // The reply can take a while.
-    drop(pass);
-    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+    drop(body);
+    let patience = match command {
+        // Deleting a large mailbox takes minutes. A lock ends it.
+        ADD | REMOVE => 15 * 60,
+        _ => 15,
+    };
+    socket.set_read_timeout(Some(Duration::from_secs(patience)))?;
     let mut reply = String::new();
     // Room for a problem with each of about 200 accounts.
     socket.take(4096).read_to_string(&mut reply)?;

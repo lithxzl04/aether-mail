@@ -54,6 +54,12 @@ fn offline_recovery_and_exclusive_lock() {
     ));
     let mut db = Store::unlock(&dir, PASS).unwrap();
     assert!(matches!(Store::unlock(&dir, PASS), Err(Error::Busy)));
+    // Checking the passphrase needs no lock.
+    assert!(matches!(
+        Store::check(&dir, "wrong"),
+        Err(Error::Unreadable)
+    ));
+    Store::check(&dir, PASS).unwrap();
     let base = db.checkpoint(A).unwrap();
     let next = db
         .apply(&base, Page::Complete("s1".into()), &[PUT])

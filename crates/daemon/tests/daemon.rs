@@ -1,5 +1,8 @@
 use aether_core::Scope;
-use aether_ipc::{ARCHIVE, INBOX, Mail, Mailbox, Moved, Row, SEEN, STARRED, State, TRASH};
+use aether_ipc::{
+    ADD, ARCHIVE, INBOX, Mail, Mailbox, Moved, REMOVE, Row, SEEN, STARRED, State, TRASH, control,
+    lines,
+};
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
@@ -613,6 +616,67 @@ fn stored_accounts_sync_only_when_asked() {
         assert!(status.contains(&format!(" {account}=")), "{status}");
     }
     assert!(command(root, "lock").output().unwrap().status.success());
+}
+
+#[test]
+fn the_window_adds_and_removes_accounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    create(root);
+    let (_service, _bus, _logind) = serve(root, &["--sync"]);
+    wait_status(root, "locked");
+    let socket = root.join("aether/control.sock");
+    let send = |command, values: &[&str]| {
+        let reply = control(&socket, command, lines(values).unwrap());
+        reply.map_err(|error| error.to_string())
+    };
+    let imap = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = imap.local_addr().unwrap().port().to_string();
+    let add = |pass, host| {
+        let servers = ["imap", host, &port, "smtp", "localhost", "465", "tls"];
+        let account = [
+            &[pass, "synthetic mail password", "a@example.test"],
+            &servers[..],
+        ];
+        send(ADD, &account.concat())
+    };
+    let refused = |reply: Result<String, String>, reason: &str| {
+        let error = reply.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    };
+    refused(add(PASS, "localhost"), "locked");
+    wait_status(root, "locked");
+    assert!(input(root, "unlock", PASS).status.success());
+
+    // A mistake in the form does not end the connection of the window.
+    let path = root.join("aether/mail.sock");
+    let mut mail = Mail::open(&path).unwrap();
+    assert!(mail.mailboxes().unwrap().accounts.is_empty());
+    refused(add("wrong", "localhost"), "wrong passphrase");
+    refused(add(PASS, "local host"), "invalid address");
+    assert!(mail.mailboxes().unwrap().accounts.is_empty());
+
+    assert_eq!(add(PASS, "localhost").unwrap(), "unlocked");
+    assert!(mail.mailboxes().is_err());
+    // The new account is used at once.
+    expect_hello(accept(&imap));
+    wait_status(root, "unlocked 3=");
+    let accounts = || Mail::open(&path).unwrap().mailboxes().unwrap().accounts;
+    assert_eq!(accounts(), [(3, "a@example.test".to_owned())]);
+    refused(add(PASS, "localhost"), "already has an account");
+    assert_eq!(accounts().len(), 1);
+
+    refused(
+        send(REMOVE, &["wrong", "a@example.test"]),
+        "wrong passphrase",
+    );
+    refused(send(REMOVE, &[PASS, "b@example.test"]), "no account");
+    assert_eq!(accounts().len(), 1);
+    assert_eq!(send(REMOVE, &[PASS, "a@example.test"]).unwrap(), "unlocked");
+    assert!(accounts().is_empty());
+    let status = command(root, "status").output().unwrap().stdout;
+    assert_eq!(status, b"unlocked\n");
 }
 
 #[test]

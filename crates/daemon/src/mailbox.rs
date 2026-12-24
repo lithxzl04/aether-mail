@@ -333,6 +333,9 @@ impl From<Failure> for Stop {
 }
 
 /// The network side's way to the store.
+/// The state of an account from the server's first answer until everything is here.
+pub const FETCHING: &str = "fetching";
+
 struct Db {
     account: u64,
     events: mpsc::Sender<Event>,
@@ -788,7 +791,10 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
     let mut lost = 0;
     let mut broken = false;
     let mut round = Round::default();
-    for folder in call(mailbox.folders()).await? {
+    let folders = call(mailbox.folders()).await?;
+    // The login worked. The first round of a large mailbox can take long after this.
+    db.show(FETCHING).await;
+    for folder in folders {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
         if !all && db.ask(move |s| s.outstanding(scope)).await?.is_none() {

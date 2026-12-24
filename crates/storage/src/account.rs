@@ -61,21 +61,26 @@ fn valid_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
-impl Store {
-    /// Returns the account's id. Conflict if the address already has an account.
-    pub fn add_account(&mut self, account: &Account) -> Result<u64> {
-        let servers = account.servers.named();
+impl Account {
+    /// Whether a profile takes it, unless its address has an account already.
+    pub fn is_valid(&self) -> bool {
         let valid = |(protocol, server): &(&str, &Server)| {
             valid_host(&server.host)
                 && server.port != 0
                 && valid_login(&server.user)
                 && (!server.starttls || *protocol == "smtp")
         };
-        if !valid_address(&account.address)
-            || !valid_login(&account.secret)
-            || (account.token && !matches!(account.servers, Servers::Jmap(_)))
-            || !servers.iter().all(valid)
-        {
+        valid_address(&self.address)
+            && valid_login(&self.secret)
+            && (!self.token || matches!(self.servers, Servers::Jmap(_)))
+            && self.servers.named().iter().all(valid)
+    }
+}
+
+impl Store {
+    /// Returns the account's id. Conflict if the address already has an account.
+    pub fn add_account(&mut self, account: &Account) -> Result<u64> {
+        if !account.is_valid() {
             return Err(Error::InvalidInput);
         }
         let tx = self.db.transaction()?;
@@ -88,7 +93,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Conflict)?;
-        for (protocol, server) in servers {
+        for (protocol, server) in account.servers.named() {
             tx.execute(
                 "INSERT INTO server(account,protocol,host,port,starttls,user) VALUES(?,?,?,?,?,?)",
                 params![

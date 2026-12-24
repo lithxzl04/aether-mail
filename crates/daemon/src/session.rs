@@ -86,7 +86,13 @@ fn write_events(
             break;
         }
         match event {
-            Event::State(account, state) => drop(states.insert(account, state)),
+            Event::State(account, state) => {
+                let known = states.entry(account).or_default();
+                // Every round fetches, also those that find nothing.
+                if state != mailbox::FETCHING || !known.starts_with("synced") {
+                    *known = state;
+                }
+            }
             Event::Store(job) => {
                 let before = store.writes();
                 job(&mut store);
@@ -461,6 +467,29 @@ pub(crate) mod tests {
         assert_eq!(busy.err(), Some(Error::Busy));
         drop(session);
         assert!(Store::unlock(&dir, PASS).is_ok());
+    }
+
+    #[test]
+    fn a_round_that_finds_nothing_leaves_the_state_as_it_was() {
+        let (_tmp, dir, pass) = profile();
+        let connect = |_, tasks: &mut Tasks| {
+            for (account, state) in [
+                (1, "synced@1"),
+                (1, mailbox::FETCHING),
+                (2, "starting"),
+                (2, mailbox::FETCHING),
+                (3, "backoff-1"),
+                (3, mailbox::FETCHING),
+                (3, "synced@4"),
+            ] {
+                let event = Event::State(account, state.into());
+                tasks.outbox.events.blocking_send(event).ok().unwrap();
+            }
+            Ok(())
+        };
+        let session = Session::unlock(dir, pass, connect).unwrap();
+        let expected = "unlocked 1=synced@1 2=fetching 3=synced@4";
+        assert_eq!(session.status().get(), expected);
     }
 
     #[test]

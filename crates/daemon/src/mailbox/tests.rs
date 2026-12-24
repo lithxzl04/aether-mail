@@ -793,7 +793,11 @@ fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
     let queued = Arc::<Wishes>::default();
     let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
     let user = async {
-        while bench.states().is_empty() {
+        while !bench
+            .states()
+            .iter()
+            .any(|state| state.starts_with("synced"))
+        {
             sleep(Duration::from_millis(5)).await;
         }
         let start = Instant::now();
@@ -1298,7 +1302,11 @@ fn a_move_waits_until_it_may_be_sent() {
         script.pages = (0..9).map(|_| page(same(), Vec::new())).collect();
         let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
         let task = tokio::spawn(task);
-        while bench.states().is_empty() {
+        while !bench
+            .states()
+            .iter()
+            .any(|state| state.starts_with("synced"))
+        {
             sleep(Duration::from_millis(5)).await;
         }
         let start = Instant::now();
@@ -1674,12 +1682,13 @@ fn an_untrusted_certificate_is_shown_and_tried_again() {
                     .await
                     .is_err()
             );
-            if bench.states().len() > 1 {
+            if bench.states().len() > 3 {
                 break;
             }
         }
     });
-    assert_eq!(bench.states(), ["untrusted-certificate", "synced@1"]);
+    let expected = ["fetching", "untrusted-certificate", "fetching", "synced@1"];
+    assert_eq!(bench.states(), expected);
 }
 
 #[test]

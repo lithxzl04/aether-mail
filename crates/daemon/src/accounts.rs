@@ -1,8 +1,10 @@
-//! `aetherd account`: edits mail accounts directly in the locked profile (ADR-0008), so no
-//! password crosses the control socket. The daemon reads accounts at the next unlock.
+//! Changes to the mail accounts of a profile. `aetherd account` makes them itself while the profile
+//! is locked (ADR-0008), and the daemon for the window (ADR-0025).
 use crate::{secrets, unlock_error};
+use aether_ipc::{ADD, invalid};
 use aether_storage::{Account, Error, Server, Servers, Store};
 use std::{io, path::Path};
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: aetherd account list
        aetherd account add ADDRESS HOST PORT tls|starttls [USER]
@@ -15,7 +17,7 @@ Pipe the passphrase through stdin. add and password read the account's password 
 second line. IMAP and JMAP always use TLS from the first byte. They are contacted only by
 aetherd serve --sync.";
 
-fn open(profile: &Path, pass: &str) -> io::Result<Store> {
+pub fn open(profile: &Path, pass: &str) -> io::Result<Store> {
     Store::unlock(profile, pass).map_err(|error| match error {
         Error::Busy => io::Error::other("profile in use, run aetherd lock first"),
         error => io::Error::other(unlock_error(&error).trim_start_matches("error ")),
@@ -75,6 +77,73 @@ fn servers(address: &str, args: &[&str]) -> io::Result<(Servers, bool)> {
     Ok((servers, false))
 }
 
+pub enum Change {
+    Add(Account),
+    Remove(String),
+}
+
+impl Change {
+    /// `args` are those after `aetherd account add ADDRESS`.
+    fn add(address: &str, args: &[&str], secret: Zeroizing<String>) -> io::Result<Self> {
+        let (servers, token) = servers(address, args)?;
+        let account = Account {
+            address: address.into(),
+            secret,
+            token,
+            servers,
+        };
+        // The transport needs an address that lettre accepts as a sender.
+        match account.is_valid() && address.parse::<lettre::Address>().is_ok() {
+            true => Ok(Self::Add(account)),
+            false => Err(failed(Error::InvalidInput)),
+        }
+    }
+
+    /// Reads the body of a request, which begins with the passphrase.
+    pub fn read(command: u8, body: &str) -> io::Result<(Zeroizing<String>, Self)> {
+        let lines: Vec<_> = body.split('\n').collect();
+        let (pass, change) = match lines[..] {
+            [pass, secret, address, ref args @ ..] if command == ADD => {
+                let secret = Zeroizing::new(secret.to_owned());
+                let change = Self::add(address, args, secret);
+                // The usage of the terminal means nothing to the window.
+                (
+                    pass,
+                    change.map_err(|error| match error.to_string() == USAGE {
+                        true => invalid(),
+                        false => error,
+                    })?,
+                )
+            }
+            [pass, address] if command != ADD => (pass, Self::Remove(address.into())),
+            _ => return Err(invalid()),
+        };
+        Ok((Zeroizing::new(pass.to_owned()), change))
+    }
+
+    /// Returns the ID of a new account. After an error nothing is changed.
+    pub fn make(&self, store: &mut Store) -> io::Result<Option<u64>> {
+        match self {
+            Self::Add(account) => {
+                store
+                    .add_account(account)
+                    .map(Some)
+                    .map_err(|error| match error {
+                        Error::Conflict => io::Error::other("this address already has an account"),
+                        error => failed(error),
+                    })
+            }
+            Self::Remove(address) => {
+                let removed = store.remove_account(address).map_err(|error| match error {
+                    Error::Conflict => io::Error::other("this account still has unfinished mail"),
+                    error => failed(error),
+                })?;
+                found(removed).map(|()| None)
+            }
+        }
+    }
+}
+
 pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
     match *args {
         ["list"] => {
@@ -99,24 +168,12 @@ pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
             Ok(())
         }
         ["add", address, ref args @ ..] => {
-            let (servers, token) = servers(address, args)?;
-            // The transport needs an address that lettre accepts as a sender.
-            if address.parse::<lettre::Address>().is_err() {
-                return Err(failed(Error::InvalidInput));
-            }
+            // Wrong arguments are named before anything is read.
+            let syncs = !matches!(servers(address, args)?.0, Servers::Smtp(_));
             let [pass, secret] = secrets()?;
-            let syncs = !matches!(servers, Servers::Smtp(_));
-            let account = Account {
-                address: address.into(),
-                secret,
-                token,
-                servers,
-            };
-            let added = open(profile, &pass)?.add_account(&account);
-            let id = added.map_err(|error| match error {
-                Error::Conflict => io::Error::other("this address already has an account"),
-                error => failed(error),
-            })?;
+            let change = Change::add(address, args, secret)?;
+            let id = change.make(&mut open(profile, &pass)?)?;
+            let id = id.unwrap_or_default();
             println!("added account {id}, used from the next unlock");
             if syncs {
                 println!("its mail syncs only while the daemon runs as aetherd serve --sync");
@@ -130,11 +187,8 @@ pub fn run(profile: &Path, args: &[&str]) -> io::Result<()> {
         }
         ["remove", address] => {
             let [pass] = secrets()?;
-            let removed = open(profile, &pass)?.remove_account(address);
-            found(removed.map_err(|error| match error {
-                Error::Conflict => io::Error::other("this account still has unfinished mail"),
-                error => failed(error),
-            })?)
+            let change = Change::Remove(address.into());
+            change.make(&mut open(profile, &pass)?).map(drop)
         }
         _ => Err(io::Error::other(USAGE)),
     }

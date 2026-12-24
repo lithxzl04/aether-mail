@@ -10,9 +10,10 @@ mod session;
 mod smtp;
 mod tls;
 
+use accounts::Change;
 use aether_ipc::{
-    LOCK, LOCK_SOCKET, MAIL_SOCKET, MAX_PASS, STATUS, STOP, UNLOCK, VERSION, check_peer, control,
-    endpoint, invalid, read_until,
+    ADD, LOCK, LOCK_SOCKET, MAIL_SOCKET, MAX_CHANGE, MAX_PASS, REMOVE, STATUS, STOP, UNLOCK,
+    VERSION, check_peer, control, endpoint, invalid, read_until,
 };
 use aether_storage::{Account, Error, Store};
 use reading::Desk;
@@ -62,17 +63,19 @@ fn request(socket: &mut UnixStream) -> io::Result<(u8, Zeroizing<String>)> {
     read_until(socket, &mut header, deadline)?;
     let [version, cmd, hi, lo] = header;
     let len = u16::from_be_bytes([hi, lo]) as usize;
-    if version != VERSION
-        || !matches!(cmd, STATUS | UNLOCK | LOCK | STOP)
-        || len > MAX_PASS
-        || (cmd == UNLOCK) != (len > 0)
-    {
+    let most = match cmd {
+        STATUS | LOCK | STOP => 0,
+        UNLOCK => MAX_PASS,
+        ADD | REMOVE => MAX_CHANGE,
+        _ => return Err(invalid()),
+    };
+    if version != VERSION || len > most || (most > 0) != (len > 0) {
         return Err(invalid());
     }
     let mut bytes = Zeroizing::new(vec![0u8; len]);
     read_until(socket, &mut bytes, deadline)?;
-    let pass = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    Ok((cmd, Zeroizing::new(pass.to_owned())))
+    let body = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    Ok((cmd, Zeroizing::new(body.to_owned())))
 }
 
 /// Per-connection or resource-pressure failures. Others mean the listener is unusable.
@@ -202,6 +205,17 @@ impl Vault {
             }
             _ => {}
         }
+        self.open(epoch, path, pass, connect)
+    }
+
+    /// Requires `transition`, and that nothing is open.
+    fn open(
+        &self,
+        epoch: u64,
+        path: PathBuf,
+        pass: Zeroizing<String>,
+        connect: impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()>,
+    ) -> &'static str {
         let session = match Session::unlock(path, pass, connect) {
             Ok(session) => session,
             Err(error) => return unlock_error(&error),
@@ -213,6 +227,70 @@ impl Vault {
         }
         *hold(&self.state) = State::Unlocked(session);
         "unlocked"
+    }
+
+    /// Locks, changes the accounts and unlocks again (ADR-0025), also if the change is refused.
+    /// Any later lock wins: it interrupts the change, or closes what was just unlocked. `epoch` is
+    /// that of [`Vault::unlock`].
+    fn change(
+        &self,
+        epoch: u64,
+        path: PathBuf,
+        pass: Zeroizing<String>,
+        change: &Change,
+        connect: impl FnOnce(Vec<(u64, Account)>, &mut Tasks) -> aether_storage::Result<()>,
+    ) -> io::Result<&'static str> {
+        let refuse =
+            |reason: &str| io::Error::other(reason.trim_start_matches("error ").to_owned());
+        // While everything is still open, so that a typo costs nothing.
+        Store::check(&path, &pass).map_err(|error| refuse(unlock_error(&error)))?;
+        let _transition = hold(&self.transition);
+        let mut state = hold(&self.state);
+        // Or a request that comes right after a screen lock would unlock again.
+        if self.epoch() != epoch || !matches!(*state, State::Unlocked(_)) {
+            return Err(refuse("locked, the accounts are not changed"));
+        }
+        if let State::Unlocked(session) = std::mem::replace(&mut *state, State::Closing) {
+            drop(state);
+            if self.close(session) != "locked" {
+                return Err(refuse(
+                    "old connections are still closing, the accounts are not changed",
+                ));
+            }
+        }
+        *hold(&self.state) = State::Closing;
+        let made = self.make(epoch, &path, &pass, change);
+        // The store is closed.
+        *hold(&self.state) = State::Locked;
+        let reply = match self.epoch() == epoch {
+            true => self.open(epoch, path, pass, connect),
+            false => "locked",
+        };
+        match made {
+            Ok(()) if reply == "unlocked" => Ok(reply),
+            Ok(()) => Ok("locked"),
+            // The lock interrupted it.
+            Err(_) if self.epoch() != epoch => Err(refuse("locked, the accounts are not changed")),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Changes the locked profile. A lock interrupts it, and then nothing is changed.
+    fn make(&self, epoch: u64, path: &Path, pass: &str, change: &Change) -> io::Result<()> {
+        let mut store = accounts::open(path, pass)?;
+        let interrupter = store.interrupter();
+        thread::scope(|scope| {
+            let work = scope.spawn(move || change.make(&mut store));
+            while !work.is_finished() {
+                // Again and again, because one can fall between two statements and do nothing.
+                if self.epoch() != epoch {
+                    interrupter.interrupt();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let failed = |_| Err(io::Error::other("account not changed, storage failed"));
+            work.join().unwrap_or_else(failed).map(drop)
+        })
     }
 
     fn lock(&self) -> &'static str {
@@ -344,15 +422,23 @@ fn serve(path: &Path, sync: bool, synthetic: u32) -> io::Result<()> {
     let listener = bind(path)?;
     loop {
         let mut stream = accept(&listener)?;
-        let Ok((cmd, pass)) = request(&mut stream) else {
+        let Ok((cmd, body)) = request(&mut stream) else {
             continue;
         };
         let response = match cmd {
             STATUS => vault.status(),
             UNLOCK => match vault.admit() {
-                Some(epoch) => vault.unlock(epoch, profile.clone(), pass, connect).into(),
+                Some(epoch) => vault.unlock(epoch, profile.clone(), body, connect).into(),
                 None => "error cannot reach logind, so a screen lock would be missed".into(),
             },
+            ADD | REMOVE => {
+                let epoch = vault.epoch();
+                let changed = Change::read(cmd, &body).and_then(|(pass, change)| {
+                    drop(body);
+                    vault.change(epoch, profile.clone(), pass, &change, connect)
+                });
+                changed.map_or_else(|error| format!("error {error}"), str::to_owned)
+            }
             LOCK | STOP => vault.lock().into(),
             _ => unreachable!(),
         };
@@ -549,6 +635,150 @@ mod tests {
         }
         assert_eq!(vault.lock(), "locked");
         assert_eq!(retry(), "unlocked");
+    }
+
+    fn add(address: &str) -> Change {
+        let body = format!("pass\nmail password\n{address}\nlocalhost\n465\ntls");
+        Change::read(ADD, &body).ok().unwrap().1
+    }
+
+    fn remove(address: &str) -> Change {
+        Change::read(REMOVE, &format!("pass\n{address}"))
+            .ok()
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn accounts_change_only_while_unlocked_and_with_the_passphrase() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        let change = |pass: &Zeroizing<String>, change: &Change| {
+            let (epoch, dir) = (vault.epoch(), dir.clone());
+            let changed = vault.change(epoch, dir, pass.clone(), change, offline);
+            changed.map_err(|error| error.to_string())
+        };
+        let error = change(&pass, &add("a@example.test")).unwrap_err();
+        assert_eq!(error, "locked, the accounts are not changed");
+        assert_eq!(vault.status(), "locked");
+
+        let unlocked = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), offline);
+        assert_eq!(unlocked, "unlocked");
+        // Nothing was closed for a wrong passphrase, so the window keeps what it shows.
+        let desk = vault.desk().unwrap();
+        let wrong = Zeroizing::new("wrong".to_owned());
+        let error = change(&wrong, &add("a@example.test")).unwrap_err();
+        assert_eq!(error, "wrong passphrase or damaged profile");
+        assert!(Arc::ptr_eq(&desk, &vault.desk().unwrap()));
+
+        assert_eq!(change(&pass, &add("a@example.test")), Ok("unlocked"));
+        assert!(!Arc::ptr_eq(&desk, &vault.desk().unwrap()));
+        // What is refused after that is unlocked again too.
+        let error = change(&pass, &add("A@example.test")).unwrap_err();
+        assert_eq!(error, "this address already has an account");
+        assert!(vault.status().starts_with("unlocked"));
+        assert_eq!(change(&pass, &add("b@example.test")), Ok("unlocked"));
+        assert_eq!(change(&pass, &remove("a@example.test")), Ok("unlocked"));
+        let error = change(&pass, &remove("a@example.test")).unwrap_err();
+        assert_eq!(error, "no account with this address");
+        assert!(vault.status().starts_with("unlocked"));
+
+        assert_eq!(vault.lock(), "locked");
+        let accounts = Store::unlock(&dir, &pass).unwrap().accounts().unwrap();
+        let addresses: Vec<_> = accounts.iter().map(|(_, a)| &*a.address).collect();
+        assert_eq!(addresses, ["b@example.test"]);
+    }
+
+    #[test]
+    fn a_lock_comes_after_any_change_of_the_accounts() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        let unlock = || vault.unlock(vault.epoch(), dir.clone(), pass.clone(), offline);
+        for wait in [0, 100, 250, 400, 600, 900] {
+            assert_eq!(unlock(), "unlocked");
+            let address = format!("a{wait}@example.test");
+            let changed = thread::scope(|scope| {
+                let (epoch, change) = (vault.epoch(), add(&address));
+                let (vault, dir, pass) = (&vault, dir.clone(), pass.clone());
+                let work =
+                    scope.spawn(move || vault.change(epoch, dir, pass, &change, offline).is_ok());
+                thread::sleep(Duration::from_millis(wait));
+                assert_eq!(vault.lock(), "locked");
+                work.join().unwrap()
+            });
+            assert_eq!(vault.status(), "locked");
+            // The reply said whether there is an account.
+            let accounts = Store::unlock(&dir, &pass).unwrap().accounts().unwrap();
+            let found = accounts.iter().any(|(_, a)| a.address == address);
+            assert_eq!(found, changed, "{wait}");
+        }
+    }
+
+    #[test]
+    fn a_lock_interrupts_the_removal_of_a_large_account() {
+        let (_tmp, dir, pass) = profile();
+        let vault = Vault::new();
+        let mut store = Store::unlock(&dir, &pass).unwrap();
+        let change = add("a@example.test");
+        let id = change.make(&mut store).unwrap().unwrap();
+        let scope = store.bind(id, "INBOX").unwrap();
+        let words =
+            |item| (0..1200).map(move |w| format!("w{:x} ", (w * 7919 + item * 31) % 50_000));
+        let items: Vec<_> = (0..500)
+            .map(|item| (item.to_string(), words(item).collect::<String>()))
+            .collect();
+        let (blank, none) = (Default::default(), Default::default());
+        let puts: Vec<_> = items
+            .iter()
+            .map(|(id, body)| aether_storage::Change::Put {
+                id,
+                body,
+                envelope: &blank,
+                marks: &none,
+            })
+            .collect();
+        let base = store.checkpoint(scope).unwrap();
+        let page = aether_storage::Page::Complete("s1".into());
+        store.apply(&base, page, &puts).unwrap();
+        let found = store.search(scope, "w0").unwrap();
+        assert!(!found.is_empty());
+        drop(store);
+
+        let old = vault.epoch();
+        assert_eq!(vault.lock(), "locked");
+        assert!(
+            vault
+                .make(old, &dir, &pass, &remove("a@example.test"))
+                .is_err()
+        );
+        let store = Store::unlock(&dir, &pass).unwrap();
+        assert_eq!(store.accounts().unwrap().len(), 1);
+        assert_eq!(store.search(scope, "w0").unwrap(), found);
+        drop(store);
+        let change = remove("a@example.test");
+        vault.make(vault.epoch(), &dir, &pass, &change).unwrap();
+        let store = Store::unlock(&dir, &pass).unwrap();
+        assert!(store.accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_the_accounts_is_checked_before_anything_is_closed() {
+        for (command, body) in [
+            (ADD, "pass\nsecret\na@example.test\nlocalhost\n465\nplain"),
+            (ADD, "pass\nsecret\na@example.test\nlocal host\n465\ntls"),
+            (ADD, "pass\nsecret\na@example.test\nlocalhost\n0\ntls"),
+            (ADD, "pass\nsecret\nnobody\nlocalhost\n465\ntls"),
+            (ADD, "pass\n\na@example.test\nlocalhost\n465\ntls"),
+            (ADD, "pass\nsecret"),
+            (REMOVE, "pass"),
+            (REMOVE, "pass\na@example.test\nb@example.test"),
+        ] {
+            let error = Change::read(command, body).err().unwrap().to_string();
+            assert!(
+                error.starts_with("invalid") && !error.contains('\n'),
+                "{error}"
+            );
+        }
     }
 
     #[test]
