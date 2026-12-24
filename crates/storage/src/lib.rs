@@ -4,6 +4,7 @@
 
 mod account;
 mod content;
+mod draft;
 mod flag;
 mod moving;
 mod outbox;
@@ -15,13 +16,14 @@ use rusqlite::Connection;
 use std::fs::File;
 use std::path::PathBuf;
 
-pub use account::{Account, Server, Servers};
-pub use content::{Attachment, Text};
+pub use account::{Account, Sender, Server, Servers};
+pub use content::{Attachment, Origin, Text};
+pub use draft::{Departing, Draft, DraftFile, Heading, MAX_BODY, MAX_FILES, Saved};
 pub use flag::Mutation;
 pub use moving::{Asked, Goal, Move, Wish};
 pub use outbox::{
-    Attempt, Ended, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState, RecipientStatus, Reply,
-    Resolution, Submission,
+    Attempt, Ended, Filed, Filing, MAX_ATTEMPTS, MAX_MESSAGE, Outgoing, RecipientState,
+    RecipientStatus, Reply, Resolution, Submission,
 };
 pub use profile::RecoveryKey;
 pub use read::{Listed, Reader, Row, Shown, Spot, State};

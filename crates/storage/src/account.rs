@@ -1,6 +1,6 @@
 //! Mail accounts, their servers and secrets, inside the encrypted profile (ADR-0008, ADR-0011).
 use crate::{Error, Result, Store, outbox::valid_address, profile::delete_copies, sync::millis};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -77,7 +77,76 @@ impl Account {
     }
 }
 
+/// An account as the sender of mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub account: u64,
+    pub address: String,
+    /// The name that recipients see, or empty.
+    pub name: String,
+    /// Whether Aether files sent mail in the account's Sent folder itself. `None` if it cannot,
+    /// because the account has no IMAP.
+    pub copies: Option<bool>,
+}
+
+/// Whether the provider files what its SMTP server sends, so that a second copy would be one too
+/// many (V6). The user can say otherwise.
+fn files_itself(smtp: &str) -> bool {
+    let smtp = smtp.to_ascii_lowercase();
+    let providers = [
+        "gmail.com",
+        "googlemail.com",
+        "office365.com",
+        "outlook.com",
+    ];
+    providers.iter().any(|provider| {
+        let rest = smtp.strip_suffix(provider);
+        rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
+/// Every account, oldest first.
+pub(crate) fn senders(db: &Connection) -> Result<Vec<Sender>> {
+    let mut stmt = db.prepare(
+        "SELECT a.id,a.address,a.name,a.copies,s.host FROM account a
+        LEFT JOIN server i ON i.account=a.id AND i.protocol='imap'
+        LEFT JOIN server s ON s.account=i.account AND s.protocol='smtp' ORDER BY a.id",
+    )?;
+    let senders = stmt.query_map([], |r| {
+        let (chosen, smtp): (Option<bool>, Option<String>) = (r.get(3)?, r.get(4)?);
+        Ok(Sender {
+            account: r.get::<_, i64>(0)? as u64,
+            address: r.get(1)?,
+            name: r.get(2)?,
+            copies: smtp.map(|smtp| chosen.unwrap_or(!files_itself(&smtp))),
+        })
+    })?;
+    Ok(senders.collect::<rusqlite::Result<_>>()?)
+}
+
 impl Store {
+    pub fn senders(&self) -> Result<Vec<Sender>> {
+        senders(&self.db)
+    }
+
+    /// Changes how an account sends. `None` leaves a value as it is. False if there is no such
+    /// account.
+    pub fn set_sender(
+        &mut self,
+        account: u64,
+        name: Option<&str>,
+        copies: Option<bool>,
+    ) -> Result<bool> {
+        if name.is_some_and(|name| name.len() > 256 || name.chars().any(char::is_control)) {
+            return Err(Error::InvalidInput);
+        }
+        let changed = self.db.execute(
+            "UPDATE account SET name=coalesce(?,name),copies=coalesce(?,copies) WHERE id=?",
+            params![name, copies, account as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Returns the account's id. Conflict if the address already has an account.
     pub fn add_account(&mut self, account: &Account) -> Result<u64> {
         if !account.is_valid() {
@@ -201,8 +270,8 @@ impl Store {
         Ok(left.map(|left| Duration::from_millis(left as u64)))
     }
 
-    /// Deletes the account, its secret, its synced mail with any change not yet sent, and the
-    /// record of what it sent. Conflict while a message still has a recipient without a final
+    /// Deletes the account, its secret, its drafts, its synced mail with any change not yet sent,
+    /// and the record of what it sent. Conflict while a message still has a recipient without a final
     /// state. False if there is no such account. A migration's copy goes too, or nothing changes.
     // shortcut: one transaction, 32 s for 10,000 messages of 8 KiB (T31). Delete in turns, like
     // the cleanup, if that gets in the way.
@@ -223,6 +292,7 @@ impl Store {
         if unfinished {
             return Err(Error::Conflict);
         }
+        crate::draft::remove(&tx, key)?;
         for table in ["submission_chunk", "submission_recipient"] {
             let delete = format!(
                 "DELETE FROM {table} WHERE submission IN (SELECT seq FROM submission WHERE account=?)"
@@ -400,6 +470,7 @@ mod tests {
                     kind: "b/c".into(),
                     size: Some(1),
                 }],
+                origin: Default::default(),
             };
             let now = Duration::from_secs(1);
             db.keep_text(scope, "1", Some(&text), now, true).unwrap();

@@ -499,8 +499,8 @@ impl Store {
     }
 
     /// Delete up to `limit` rows that no reader can see again, as many old HTML versions, and up
-    /// to 1 MiB of a finished outgoing message, in short transactions. Returns true if more may remain. Call it
-    /// between foreground work, and after unlock, because a crash or lock can leave rows
+    /// to 1 MiB each of a finished outgoing message and of its draft, in short transactions. Returns
+    /// true if more may remain. Call it between foreground work, and after unlock, because a crash or lock can leave rows
     /// behind.
     // shortcut: rows of an abandoned scan wait for the next publication. Add a sweep if
     // repeated resets without completion ever grow a profile.
@@ -509,7 +509,7 @@ impl Store {
         if bound == 0 {
             return Err(Error::InvalidInput);
         }
-        let purged = crate::outbox::purge(&self.db)?;
+        let purged = crate::outbox::purge(&self.db)? | crate::draft::purge(&self.db)?;
         let expired = self.db.execute(crate::content::EXPIRED, [bound])? == limit;
         Ok(self.db.execute(CLEAN, [bound])? == limit || expired || purged)
     }

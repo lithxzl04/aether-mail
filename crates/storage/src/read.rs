@@ -1,7 +1,8 @@
 //! A second, read-only connection to an unlocked profile, so that a list never waits for the
 //! storage thread (ADR-0018). It sees what is committed, and only what the scopes have published.
 use crate::{
-    Attachment, Envelope, Error, Interrupter, Result,
+    Attachment, Envelope, Error, Interrupter, Origin, Result, Sender,
+    account::senders,
     flag::{overlay, waiting},
     moving::hidden,
     sync::split,
@@ -15,7 +16,7 @@ const MERGED: usize = 100;
 /// Drop it before the store. The last one to close tidies up the write-ahead log, and this one
 /// may not write.
 pub struct Reader {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 /// A mailbox of some account.
@@ -81,13 +82,8 @@ impl Reader {
         Interrupter(self.db.get_interrupt_handle())
     }
 
-    /// The number and address of each stored account.
-    pub fn accounts(&self) -> Result<Vec<(u64, String)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id,address FROM account ORDER BY id")?;
-        let accounts = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
-        Ok(accounts.collect::<rusqlite::Result<_>>()?)
+    pub fn senders(&self) -> Result<Vec<Sender>> {
+        senders(&self.db)
     }
 
     pub fn mailboxes(&self) -> Result<Vec<Listed>> {
@@ -244,6 +240,28 @@ impl Reader {
             html,
             attachments: attachments.collect::<rusqlite::Result<_>>()?,
         }))
+    }
+
+    /// What a reply needs of a message. `None` if it is gone, or was fetched before Aether kept
+    /// this, which [`crate::Store::lacking`] knows.
+    pub fn origin(&self, message: i64) -> Result<Option<Origin>> {
+        let origin = self.db.query_row(
+            "SELECT o.id,o.refs,o.author,o.recipients,o.copied FROM message m
+            JOIN content c ON c.account=m.account AND c.scope=m.scope AND c.remote_id=m.remote_id
+            JOIN origin o ON o.content=c.id JOIN scope s ON s.account=m.account AND s.id=m.scope
+            WHERE local_id=? AND born<=visible AND seen>=visible",
+            [message],
+            |r| {
+                Ok(Origin {
+                    id: r.get(0)?,
+                    references: r.get(1)?,
+                    author: r.get(2)?,
+                    to: r.get(3)?,
+                    cc: r.get(4)?,
+                })
+            },
+        );
+        Ok(origin.optional()?)
     }
 
     /// The HTML of a message, as its sender wrote it. `None` if it has none or if that is not
@@ -427,6 +445,22 @@ mod tests {
             let files = if text == "t1" { &[][..] } else { &files };
             assert_eq!(reader.text(ids[6]), shown(text, state, files));
         }
+        assert_eq!(reader.origin(ids[6]), Ok(Some(Origin::default())));
+        assert_eq!(reader.origin(ids[5]), Ok(None));
+        let part = |name: &str| format!("{name}@example.test");
+        let answered = Text {
+            origin: Origin {
+                id: part("id"),
+                references: part("references"),
+                author: part("author"),
+                to: part("to"),
+                cc: part("cc"),
+            },
+            ..text("whole", false)
+        };
+        let kept = store.keep_text(scope, &row.remote, Some(&answered), Duration::ZERO, false);
+        assert_eq!(kept, Ok(true));
+        assert_eq!(reader.origin(ids[6]), Ok(Some(answered.origin)));
     }
 
     #[test]

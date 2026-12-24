@@ -1,7 +1,7 @@
 //! Outgoing mail queue (backlog F, ADR-0007). Nothing reaches the wire before the state it
 //! would change is durable. See .agents/design/submission.md.
 use crate::{Error, Result, Store};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 /// Largest frozen message. A server's SIZE limit can only lower it.
 pub const MAX_MESSAGE: usize = 50 << 20;
@@ -12,6 +12,8 @@ const ATTEMPT_RECIPIENTS: i64 = 100;
 // shortcut: an arbitrary bound on recipients per message. Revisit with real usage.
 const MAX_RECIPIENTS: usize = 1000;
 const CHUNK: usize = 1 << 20;
+/// How often filing the copy in the Sent folder is tried.
+const MAX_COPIES: u32 = 3;
 
 pub struct Outgoing<'a> {
     /// Chosen by the caller, so a repeated Send queues one message.
@@ -40,12 +42,30 @@ pub enum Ended<'a> {
     NotSent(&'a [(&'a str, Reply)]),
 }
 
+/// A message whose copy goes into the Sent folder.
+pub struct Filing {
+    seq: i64,
+    /// This one included. From the second on, the copy may be there already.
+    pub tries: u32,
+    pub message: Vec<u8>,
+}
+
+/// Whether the copy is in the Sent folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filed {
+    Yes,
+    /// It failed or is unclear.
+    NotYet,
+    /// Another try would not help.
+    Never,
+}
+
 /// A user decision about recipients that are not in an attempt.
 #[derive(Clone, Copy)]
 pub enum Resolution {
     /// From queued, deferred or unknown.
     MarkSent,
-    /// From queued, deferred or unknown.
+    /// From queued, deferred, unknown or refused.
     Cancel,
     /// From deferred or unknown. Resets the attempt count. The message may arrive twice.
     SendAgain,
@@ -115,8 +135,32 @@ fn enhanced(reply: Reply) -> Option<String> {
     reply.enhanced.map(|(c, s, d)| format!("{c}.{s}.{d}"))
 }
 
-fn seconds(time: u64) -> Result<i64> {
+pub(crate) fn seconds(time: u64) -> Result<i64> {
     i64::try_from(time).map_err(|_| Error::InvalidInput)
+}
+
+/// The columns of a `submission_recipient r` that [`recipient`] reads.
+pub(crate) const RECIPIENT: &str = "r.address,r.state,r.attempts,r.due,r.sending,r.code";
+
+pub(crate) fn recipient(r: &Row<'_>, first: usize) -> rusqlite::Result<RecipientStatus> {
+    let state = match r.get::<_, String>(first + 1)?.as_str() {
+        "queued" => RecipientState::Queued,
+        "accepted" => RecipientState::Accepted,
+        "refused" => RecipientState::Refused,
+        "deferred" => RecipientState::Deferred,
+        "unknown" => RecipientState::Unknown,
+        "canceled" => RecipientState::Canceled,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let due = u64::try_from(r.get::<_, i64>(first + 3)?);
+    Ok(RecipientStatus {
+        address: r.get(first)?,
+        state,
+        attempts: r.get(first + 2)?,
+        due: due.map_err(|_| rusqlite::Error::InvalidQuery)?,
+        sending: r.get(first + 4)?,
+        code: r.get(first + 5)?,
+    })
 }
 
 fn message(tx: &Connection, seq: i64) -> Result<Vec<u8>> {
@@ -149,7 +193,9 @@ pub(crate) fn purge(db: &Connection) -> Result<bool> {
     let deleted = db.execute(
         "DELETE FROM submission_chunk WHERE rowid=(SELECT c.rowid FROM submission_chunk c
             WHERE NOT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=c.submission
-            AND state IN ('queued','deferred','unknown')) LIMIT 1)",
+            AND state IN ('queued','deferred','unknown')) AND NOT EXISTS(SELECT 1 FROM submission s
+            WHERE seq=c.submission AND copy='wanted' AND EXISTS(SELECT 1 FROM submission_recipient
+            WHERE submission=s.seq AND state='accepted')) LIMIT 1)",
         [],
     )?;
     Ok(deleted > 0)
@@ -167,80 +213,131 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
         UPDATE submission_recipient SET state='deferred'
             WHERE state='queued' AND attempts>={MAX_ATTEMPTS};
         UPDATE submission SET phase='idle' WHERE phase!='idle';
+        UPDATE submission SET copy='failed' WHERE copy='wanted' AND copy_tries>={MAX_COPIES};
         COMMIT;"
     ))?;
+    Ok(())
+}
+
+/// Puts a message into the outbox, or finds the same one there. See [`Store::queue`].
+pub(crate) fn queue(
+    tx: &Transaction<'_>,
+    account: u64,
+    out: &Outgoing<'_>,
+    now: u64,
+) -> Result<i64> {
+    let mut recipients = out.recipients.to_vec();
+    recipients.sort_unstable();
+    let distinct = recipients.windows(2).all(|pair| pair[0] != pair[1]);
+    if out.message.is_empty()
+        || out.message.len() > MAX_MESSAGE
+        || recipients.is_empty()
+        || recipients.len() > MAX_RECIPIENTS
+        || !distinct
+        || !valid_address(out.sender)
+        || !recipients.iter().all(|r| valid_address(r))
+    {
+        return Err(Error::InvalidInput);
+    }
+    let now = seconds(now)?;
+    let key = account.to_be_bytes();
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq,sender FROM submission WHERE account=? AND id=?",
+            params![key, out.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((seq, sender)) = existing {
+        let stored = message(tx, seq)?;
+        let listed: Vec<String> = tx
+            .prepare(
+                "SELECT address FROM submission_recipient WHERE submission=? ORDER BY address",
+            )?
+            .query_map([seq], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let same = sender == out.sender && stored == out.message && listed == recipients;
+        let open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=?
+            AND state IN ('queued','deferred','unknown'))",
+            [seq],
+            |r| r.get(0),
+        )?;
+        return if !open || same {
+            Ok(seq)
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    tx.execute(
+        "INSERT INTO submission(account,id,sender,phase,attempt) VALUES(?,?,?,'idle',0)",
+        params![key, out.id, out.sender],
+    )?;
+    let seq = tx.last_insert_rowid();
+    for (ordinal, chunk) in out.message.chunks(CHUNK).enumerate() {
+        tx.execute(
+            "INSERT INTO submission_chunk VALUES(?,?,?)",
+            params![seq, ordinal as i64, chunk],
+        )?;
+    }
+    for address in recipients {
+        tx.execute(
+            "INSERT INTO submission_recipient(submission,address,state,attempts,due,sending)
+            VALUES(?,?,'queued',0,?,0)",
+            params![seq, address, now],
+        )?;
+    }
+    Ok(seq)
+}
+
+/// See [`Store::resolve_recipients`].
+pub(crate) fn resolve(
+    tx: &Transaction<'_>,
+    account: u64,
+    id: [u8; 16],
+    addresses: &[&str],
+    resolution: Resolution,
+    now: u64,
+) -> Result<()> {
+    let now = seconds(now)?;
+    let sql = match resolution {
+        Resolution::MarkSent => {
+            "UPDATE submission_recipient SET state='accepted' WHERE submission=?1 AND address=?2
+            AND sending=0 AND state IN ('queued','deferred','unknown') AND ?3=?3"
+        }
+        Resolution::Cancel => {
+            "UPDATE submission_recipient SET state='canceled' WHERE submission=?1 AND address=?2
+            AND sending=0 AND state IN ('queued','deferred','unknown','refused') AND ?3=?3"
+        }
+        Resolution::SendAgain => {
+            "UPDATE submission_recipient SET state='queued', attempts=0, due=?3
+            WHERE submission=?1 AND address=?2 AND sending=0 AND state IN ('deferred','unknown')"
+        }
+    };
+    let seq: i64 = tx
+        .query_row(
+            "SELECT seq FROM submission WHERE account=? AND id=?",
+            params![account.to_be_bytes(), id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Conflict)?;
+    for address in addresses {
+        if tx.execute(sql, params![seq, address, now])? != 1 {
+            return Err(Error::Conflict);
+        }
+    }
     Ok(())
 }
 
 impl Store {
     /// Persist a message before telling the user it is queued. The same ID with the same
     /// content is a no-op, and different content is a conflict. Once every recipient is
-    /// final, a repeated ID is a no-op.
-    pub fn queue(&mut self, account: u64, out: &Outgoing<'_>, now: u64) -> Result<()> {
-        let mut recipients = out.recipients.to_vec();
-        recipients.sort_unstable();
-        let distinct = recipients.windows(2).all(|pair| pair[0] != pair[1]);
-        if out.message.is_empty()
-            || out.message.len() > MAX_MESSAGE
-            || recipients.is_empty()
-            || recipients.len() > MAX_RECIPIENTS
-            || !distinct
-            || !valid_address(out.sender)
-            || !recipients.iter().all(|r| valid_address(r))
-        {
-            return Err(Error::InvalidInput);
-        }
-        let now = seconds(now)?;
-        let key = account.to_be_bytes();
+    /// final, a repeated ID is a no-op. Nothing is sent before `due`.
+    pub fn queue(&mut self, account: u64, out: &Outgoing<'_>, due: u64) -> Result<()> {
         let tx = self.db.transaction()?;
-        let existing: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT seq,sender FROM submission WHERE account=? AND id=?",
-                params![key, out.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((seq, sender)) = existing {
-            let stored = message(&tx, seq)?;
-            let listed: Vec<String> = tx
-                .prepare(
-                    "SELECT address FROM submission_recipient WHERE submission=? ORDER BY address",
-                )?
-                .query_map([seq], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let same = sender == out.sender && stored == out.message && listed == recipients;
-            let open: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=?
-                AND state IN ('queued','deferred','unknown'))",
-                [seq],
-                |r| r.get(0),
-            )?;
-            return if !open || same {
-                Ok(())
-            } else {
-                Err(Error::Conflict)
-            };
-        }
-        tx.execute(
-            "INSERT INTO submission(account,id,sender,phase,attempt) VALUES(?,?,?,'idle',0)",
-            params![key, out.id, out.sender],
-        )?;
-        let seq = tx.last_insert_rowid();
-        for (ordinal, chunk) in out.message.chunks(CHUNK).enumerate() {
-            tx.execute(
-                "INSERT INTO submission_chunk VALUES(?,?,?)",
-                params![seq, ordinal as i64, chunk],
-            )?;
-        }
-        for address in recipients {
-            tx.execute(
-                "INSERT INTO submission_recipient(submission,address,state,attempts,due,sending)
-                VALUES(?,?,'queued',0,?,0)",
-                params![seq, address, now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        queue(&tx, account, out, due)?;
+        Ok(tx.commit()?)
     }
 
     /// Start an attempt for the oldest message with recipients due now. One attempt runs
@@ -438,68 +535,55 @@ impl Store {
         resolution: Resolution,
         now: u64,
     ) -> Result<()> {
-        let now = seconds(now)?;
-        let sql = match resolution {
-            Resolution::MarkSent => {
-                "UPDATE submission_recipient SET state='accepted' WHERE submission=?1 AND address=?2
-                AND sending=0 AND state IN ('queued','deferred','unknown') AND ?3=?3"
-            }
-            Resolution::Cancel => {
-                "UPDATE submission_recipient SET state='canceled' WHERE submission=?1 AND address=?2
-                AND sending=0 AND state IN ('queued','deferred','unknown') AND ?3=?3"
-            }
-            Resolution::SendAgain => {
-                "UPDATE submission_recipient SET state='queued', attempts=0, due=?3
-                WHERE submission=?1 AND address=?2 AND sending=0 AND state IN ('deferred','unknown')"
-            }
-        };
         let tx = self.db.transaction()?;
-        let seq: i64 = tx
-            .query_row(
-                "SELECT seq FROM submission WHERE account=? AND id=?",
-                params![account.to_be_bytes(), id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::Conflict)?;
-        for address in addresses {
-            if tx.execute(sql, params![seq, address, now])? != 1 {
-                return Err(Error::Conflict);
-            }
-        }
+        resolve(&tx, account, id, addresses, resolution, now)?;
+        Ok(tx.commit()?)
+    }
+
+    /// The oldest message that somebody accepted and whose copy is still missing in the Sent
+    /// folder. Counts the try before anything is sent.
+    pub fn claim_copy(&mut self, account: u64) -> Result<Option<Filing>> {
+        let tx = self.db.transaction()?;
+        let claimed = tx.query_row(
+            "UPDATE submission SET copy_tries=copy_tries+1 WHERE seq=(SELECT seq FROM submission s
+            WHERE account=? AND copy='wanted' AND copy_tries<? AND EXISTS(SELECT 1
+            FROM submission_recipient WHERE submission=s.seq AND state='accepted')
+            ORDER BY seq LIMIT 1) RETURNING seq,copy_tries",
+            params![account.to_be_bytes(), MAX_COPIES],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        let Some((seq, tries)) = claimed.optional()? else {
+            return Ok(None);
+        };
+        let message = message(&tx, seq)?;
         tx.commit()?;
+        Ok(Some(Filing {
+            seq,
+            tries,
+            message,
+        }))
+    }
+
+    /// How filing the copy ended. After the last try the user has to know.
+    pub fn end_copy(&mut self, filing: &Filing, filed: Filed) -> Result<()> {
+        let copy = match filed {
+            Filed::Yes => "none",
+            Filed::NotYet if filing.tries < MAX_COPIES => return Ok(()),
+            Filed::NotYet | Filed::Never => "failed",
+        };
+        let end = "UPDATE submission SET copy=? WHERE seq=? AND copy='wanted'";
+        self.db.execute(end, params![copy, filing.seq])?;
         Ok(())
     }
 
     /// Every message of an account with its recipients, oldest first.
     pub fn outbox(&self, account: u64) -> Result<Vec<Submission>> {
-        let mut stmt = self.db.prepare(
-            "SELECT s.id,r.address,r.state,r.attempts,r.due,r.sending,r.code
-            FROM submission s JOIN submission_recipient r ON r.submission=s.seq
-            WHERE s.account=? ORDER BY s.seq,r.address",
-        )?;
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT s.id,{RECIPIENT} FROM submission s JOIN submission_recipient r
+                ON r.submission=s.seq WHERE s.account=? ORDER BY s.seq,r.address"
+        ))?;
         let rows = stmt.query_map([account.to_be_bytes()], |r| {
-            let state = match r.get::<_, String>(2)?.as_str() {
-                "queued" => RecipientState::Queued,
-                "accepted" => RecipientState::Accepted,
-                "refused" => RecipientState::Refused,
-                "deferred" => RecipientState::Deferred,
-                "unknown" => RecipientState::Unknown,
-                "canceled" => RecipientState::Canceled,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                RecipientStatus {
-                    address: r.get(1)?,
-                    state,
-                    attempts: r.get(3)?,
-                    due: u64::try_from(r.get::<_, i64>(4)?)
-                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    sending: r.get(5)?,
-                    code: r.get(6)?,
-                },
-            ))
+            Ok((r.get::<_, [u8; 16]>(0)?, recipient(r, 1)?))
         })?;
         let mut outbox: Vec<Submission> = Vec::new();
         for row in rows {

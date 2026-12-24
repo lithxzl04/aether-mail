@@ -64,6 +64,7 @@ pub fn message(body: Body) -> Option<Text> {
             html: (!html.is_empty()).then(|| shorten(html)),
             cut,
             attachments,
+            origin: Default::default(),
         })
     })
     .ok()

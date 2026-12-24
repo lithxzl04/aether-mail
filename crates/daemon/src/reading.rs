@@ -491,8 +491,11 @@ impl Desk {
         let revision = self.revision.load(Ordering::SeqCst);
         Ok(match question["ask"].as_str() {
             Some("mailboxes") => {
-                let accounts = reader.accounts()?.into_iter();
-                let accounts = accounts.map(|(id, address)| json!({"id":id,"address":address}));
+                let accounts = reader.senders()?.into_iter();
+                let accounts = accounts.map(|sender| {
+                    json!({"id":sender.account,"address":sender.address,"name":sender.name,
+                        "copies":sender.copies})
+                });
                 let mailboxes = reader.mailboxes()?.into_iter().map(mailbox);
                 let (count, last) = reader.refused()?;
                 json!({"revision":revision,"accounts":accounts.collect::<Vec<_>>(),

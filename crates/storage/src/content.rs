@@ -16,6 +16,21 @@ pub struct Text {
     /// The text is longer than what was fetched.
     pub cut: bool,
     pub attachments: Vec<Attachment>,
+    pub origin: Origin,
+}
+
+/// What a reply needs of the message that it answers. The addresses are lines as one would type
+/// them, and everything in it comes from a stranger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// Its Message-ID, or empty.
+    pub id: String,
+    /// The IDs of the conversation before it, separated by spaces.
+    pub references: String,
+    /// Where a reply goes.
+    pub author: String,
+    pub to: String,
+    pub cc: String,
 }
 
 /// Something in a message that is only fetched when the user asks for it.
@@ -46,15 +61,16 @@ impl Store {
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The folder of a message whose text was not fetched yet or is cut off, or whose HTML is not
-    /// kept any more. `None` if there is nothing more to fetch.
+    /// The folder of a message whose text was not fetched yet or is cut off, whose HTML is not
+    /// kept any more, or that was fetched without its [`Origin`]. `None` if there is nothing more to fetch.
     pub fn lacking(&self, scope: Scope, id: &str) -> Result<Option<String>> {
         let folder = self.db.query_row(
             "SELECT s.remote FROM scope s JOIN message m ON m.account=s.account AND m.scope=s.id
             LEFT JOIN content c ON c.account=m.account AND c.scope=m.scope
             AND c.remote_id=m.remote_id
             WHERE s.account=? AND s.id=? AND m.remote_id=? AND (m.fetched=0 OR c.cut=1
-                OR c.html=1 AND NOT EXISTS(SELECT 1 FROM content_html WHERE content=c.id))
+                OR c.html=1 AND NOT EXISTS(SELECT 1 FROM content_html WHERE content=c.id)
+                OR c.body IS NOT NULL AND NOT EXISTS(SELECT 1 FROM origin WHERE content=c.id))
             AND m.born<=s.visible AND +m.seen>=s.visible",
             params![scope.account.to_be_bytes(), scope.id.to_be_bytes(), id],
             |r| r.get(0),
@@ -123,6 +139,19 @@ impl Store {
                 params![row, expires, html],
             )?;
         }
+        if let Some(Text { origin, .. }) = text {
+            tx.execute(
+                "INSERT INTO origin VALUES(?,?,?,?,?,?)",
+                params![
+                    row,
+                    origin.id,
+                    origin.references,
+                    origin.author,
+                    origin.to,
+                    origin.cc
+                ],
+            )?;
+        }
         let attachments = text.map_or(&[][..], |text| &text.attachments);
         for (ordinal, Attachment { name, kind, size }) in attachments.iter().enumerate() {
             let size = size.map_or(Ok(-1), i64::try_from);
@@ -161,6 +190,11 @@ mod tests {
                 kind: "image/png".into(),
                 size: Some(9),
             }],
+            origin: Origin {
+                id: format!("{body}@example.test"),
+                author: "Zoë <z@example.test>".into(),
+                ..Origin::default()
+            },
         }
     }
 
@@ -273,6 +307,7 @@ mod tests {
         assert_eq!(count(&store, "content"), 2);
         assert_eq!(count(&store, "content_html"), 1);
         assert_eq!(count(&store, "attachment"), 1);
+        assert_eq!(count(&store, "origin"), 1);
         store.rebuild_search().unwrap();
         assert_eq!(find(&store, "walrus"), ["b"]);
         store

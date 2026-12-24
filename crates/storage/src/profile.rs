@@ -9,7 +9,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Versions that can be upgraded. The copy that is kept of one holds old passwords and mail.
-const OLD: RangeInclusive<i64> = 6..=8;
+const OLD: RangeInclusive<i64> = 6..=9;
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Possession grants full access. Never print, log or store beside the profile.
@@ -120,6 +120,7 @@ const NEW: &str = concat!(
     "BEGIN IMMEDIATE;",
     include_str!("schema.sql"),
     include_str!("mail.sql"),
+    include_str!("writing.sql"),
     "COMMIT;"
 );
 const V9: &str = concat!(
@@ -128,6 +129,7 @@ const V9: &str = concat!(
     include_str!("mail.sql"),
     "COMMIT;"
 );
+const V10: &str = concat!("BEGIN IMMEDIATE;", include_str!("writing.sql"), "COMMIT;");
 
 /// 0 if this is not a profile.
 fn version(db: &Connection) -> Result<i64> {
@@ -193,7 +195,10 @@ fn migrate(dir: &Path, key: &str, db: Connection, from: i64) -> Result<Connectio
     if from == 6 {
         db.execute_batch(include_str!("migrate-v7.sql"))?;
     }
-    db.execute_batch(V9)?;
+    if from < 9 {
+        db.execute_batch(V9)?;
+    }
+    db.execute_batch(V10)?;
     Ok(db)
 }
 
@@ -206,7 +211,7 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
         db.execute_batch(NEW)?;
     }
     let db = match version(&db)? {
-        9 => db,
+        10 => db,
         old if OLD.contains(&old) => migrate(dir, key, db, old)?,
         _ => return Err(Error::UnsupportedSchema),
     };
