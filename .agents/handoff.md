@@ -4,7 +4,7 @@
 
 Nothing is half done and nothing is claimed.
 
-**Not pushed:** the commits of T59, from edf1463 on. Ask before pushing. A normal push is enough.
+**Pushed:** everything up to 63c5ede, on 2026-12-24, as the user asked. Ask before the next push. A normal push is enough.
 
 **Done last:** accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Before that, everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
