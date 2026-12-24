@@ -88,4 +88,4 @@ The window shows HTML mail with WebKitGTK ([T55](logs/index.md), [design](design
 
 The window lists the attachments of an open message with `a` and saves them into the download folder ([ADR-0023](decisions/ADR-0023-saving-attachments.md), [T57](logs/index.md), [design](design/saving-attachments.md#built)). A download takes turns with changes, goes on after a broken connection, and leaves nothing behind when it is stopped or Aether is locked. A saved file is not encrypted. It worked against a local Dovecot and a local Stalwart ([D48](research/protocol-trials.md#d48--saving-attachments-at-dovecot-and-stalwart)). Fastmail's own way was only imitated.
 
-Nothing is left to build before a first test account at a hosted provider. A new one at Gmail is approved ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)) and not connected yet.
+Nothing is left to build before a first test account at a hosted provider. The first one, at Gmail, synced completely ([ADR-0024](decisions/ADR-0024-first-hosted-account.md), [D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). It has real mail and is used for reading only. Changes at Gmail were not tried yet.

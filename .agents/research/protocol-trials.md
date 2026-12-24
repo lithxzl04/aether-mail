@@ -844,3 +844,20 @@ High confidence for Stalwart, medium for Fastmail, because it rests on one repor
 - **One file at the download address is one download,** 33 for 33 files, and four after three breaks.
 
 High confidence for these two servers, none for others. Not covered: a real network, Fastmail, a server that sends another text the second time, and files beyond 24 MiB.
+
+## D49 • The first sync with Gmail
+
+2026-12-24 • The first contact with a hosted provider ([ADR-0024](../decisions/ADR-0024-first-hosted-account.md)). An existing account with a few thousand mails from several years, for reading only. The build of [T57](../logs/index.md), IMAP with an app password, on the development laptop and its usual connection. Two scripts asked the running daemon over `mail.sock` and printed only counts. They are not kept.
+
+- **Login, folders and roles** worked at the first try, without an entry in the log. Inbox, drafts, sent, junk, trash, all and flagged were recognized. `Important` came without a role, because Aether does not know it.
+- **All mails and all texts were there within 9 minutes** of the start, those of `All Mail` and `Important` included. None was cut off, unreadable or given up.
+- **Every subject and sender was readable,** none was empty or undecoded, and every time was plausible.
+- **Texts that look odd:** fewer than 10. One is empty although there is HTML, one has broken signs, two contain HTML tags, two contain something like base64. Whether Aether or the sender is at fault was not looked at.
+- **`All Mail` has every mail of the inbox again,** with the same sender, subject and text each time. So everything was fetched and stored twice.
+- **Size:** about 1 kB of text per mail in the middle, and an encrypted profile of about 28 MB with both copies. The daemon used 25 MB of memory, 15 s of processor time for the sync, and about 0.4 % of one core when idle.
+
+**This corrects a worry:** the 256 KiB per message of the [design](../design/message-text.md) are only the upper limit. Most mail is far smaller. The traffic itself was not measured.
+
+The window opened on the user's own `dwl` and showed the list.
+
+High confidence for this account. Not covered: every kind of change, attachments, a lost connection, a day of use, a large mailbox, and a comparison with Gmail's website.

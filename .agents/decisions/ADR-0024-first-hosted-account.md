@@ -11,6 +11,14 @@
 
 This is an exception to the rule that no real mailbox is used. `aetherd serve --sync` stays the only way to contact a server.
 
+## Changed on the same day: an existing account, for reading only
+
+The account that was connected is not new. It has a few thousand real mails. The user was told and approved to keep using it, **for reading only**:
+
+- Steps 2 to 4 below are not tried with it. They wait for a new account without real mail.
+- An agent looks only at counts and errors, never at a sender, a subject or a text. Numbers in the notes are rounded.
+- Opening a mail in the window still marks it as read at Gmail. The user knows that.
+
 ## Why not Fastmail first
 
 V5 recommended it, because it has JMAP and IMAP. Gmail has only IMAP and no QRESYNC. The user wants Gmail, it costs nothing, and it has something no local server has: labels.
