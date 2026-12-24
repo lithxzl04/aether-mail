@@ -1441,6 +1441,104 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
 }
 
 #[test]
+fn a_sent_message_gets_its_copy_soon_and_once() {
+    type Copies = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
+    /// Loses the connection at the first copy.
+    struct Filing(Copies);
+    impl Mailbox for Filing {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            Ok(vec!["INBOX".into()])
+        }
+        async fn page(
+            &mut self,
+            folder: &str,
+            from: Position<'_>,
+            limit: usize,
+        ) -> Result<Batch, Failure> {
+            Script::default().page(folder, from, limit).await
+        }
+        async fn write(&mut self, _: &str, _: &Mutation) -> Written {
+            unreachable!()
+        }
+        async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+            unreachable!()
+        }
+        async fn keep(&mut self, message: &[u8], again: bool) -> Result<bool, Failure> {
+            let mut kept = self.0.lock().unwrap();
+            kept.push((message.into(), again));
+            match kept.len() {
+                1 => Err(Failure::Interrupted),
+                _ => Ok(true),
+            }
+        }
+        fn disconnect(&mut self) {}
+    }
+    struct Accepting;
+    impl Transport for Accepting {
+        type Data = ();
+        async fn open(&mut self, attempt: &aether_storage::Attempt) -> outbox::Opened<()> {
+            let ok = |to: &String| (to.clone(), OK);
+            outbox::Opened::Ready((), attempt.recipients.iter().map(ok).collect())
+        }
+        async fn content(&mut self, (): (), _: &[u8]) -> Option<aether_storage::Reply> {
+            Some(OK)
+        }
+    }
+    const OK: aether_storage::Reply = aether_storage::Reply {
+        code: 250,
+        enhanced: None,
+    };
+    let bench = Bench::new();
+    let db = bench.db(1);
+    let kept = Copies::default();
+    let wishes = Arc::<Wishes>::default();
+    run(async {
+        let mailbox = Filing(kept.clone());
+        let none = None::<(Smtp, Outbox)>;
+        let syncing = tokio::spawn(sync(1, mailbox, bench.events(), wishes.clone(), none));
+        while !bench.states().iter().any(|s| s.starts_with("synced")) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let write = |store: &mut Store| {
+            let draft = aether_storage::Draft {
+                account: 1,
+                ..Default::default()
+            };
+            let kept = store.save_draft(None, &draft, 0)?;
+            let out = aether_storage::Outgoing {
+                id: [1; 16],
+                sender: "me@example.test",
+                recipients: &["a@example.test"],
+                message: b"synthetic",
+            };
+            store.send_draft(kept, &out, true, since_1970().as_secs() + 2)
+        };
+        assert!(db.ask(write).await.unwrap());
+        // It is held, and the task knows for how long.
+        let step = outbox::send_one(1, &mut Accepting, &bench.outbox()).await;
+        let Step::Idle(Some(left)) = step else {
+            panic!("it was not held");
+        };
+        assert!((1..=2).contains(&left.as_secs()), "{left:?}");
+        let sending = outbox::submit(1, Accepting, bench.outbox(), wishes.clone());
+        let sending = tokio::spawn(sending);
+        let start = Instant::now();
+        // Far sooner than the next look at the account.
+        while kept.lock().unwrap().len() < 2 {
+            assert!(start.elapsed() < POLL / 3);
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(SETTLE * 2).await;
+        sending.abort();
+        syncing.abort();
+        let departing = db.ask(|store| store.claim_copy(1)).await.unwrap();
+        assert!(departing.is_none());
+    });
+    let copy = |again| (b"synthetic".to_vec(), again);
+    assert_eq!(*kept.lock().unwrap(), [copy(false), copy(true)]);
+}
+
+#[test]
 fn a_lock_during_a_write_leaves_only_checks() {
     let bench = Bench::new();
     let db = bench.db(1);

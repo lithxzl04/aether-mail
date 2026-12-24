@@ -1,25 +1,29 @@
 //! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
 //! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020), and
 //! from there back to the inbox or away for good (ADR-0021). Files inside a message are handed over
-//! from the server in pieces and kept nowhere (ADR-0023).
+//! from the server in pieces and kept nowhere (ADR-0023). Drafts are kept here until they are sent
+//! (ADR-0026).
 //! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
 //! has one question and one answer at a time. Only the content of a file is not JSON. It follows
-//! its answer in the same way.
+//! the answer in the same way, or the question if it is for a draft.
 use crate::{
     hold,
     mailbox::{Bell, Failure, File, Found, HOLD, Job, Piece, Want, Wishes},
     outbox::since_1970,
     session::Event,
+    writing::{self, Answer as To, Unfit},
 };
 use aether_core::Scope;
 use aether_ipc::{
-    GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, UNREACHABLE, invalid, receive, send, send_bytes,
+    GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, TOO_LARGE, UNREACHABLE, invalid, receive, send,
+    send_bytes,
 };
 use aether_storage::{
-    Asked, Attachment, Error, Goal, Interrupter, Listed, Move, Mutation, Reader, Row, Shown, Spot,
-    State, Store,
+    Asked, Attachment, Departing, Draft, DraftFile, Error, Goal, Heading, Interrupter, Listed,
+    Move, Mutation, Outgoing, Reader, RecipientState, RecipientStatus, Resolution, Row, Saved,
+    Shown, Spot, State, Store,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -43,7 +47,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// A window has two, and one more while it saves a file.
 const CLIENTS: usize = 8;
-const QUESTION: usize = 64 * 1024;
+/// The text of a draft can be 1 MiB, and JSON writes some signs with six.
+const QUESTION: usize = 8 << 20;
+/// Most of a file for a draft at once.
+const FILL: usize = 1 << 20;
 /// Messages in one answer about an order, and in one question for rows.
 const ORDER: usize = 65_536;
 const ROWS: usize = 200;
@@ -84,7 +91,7 @@ enum Fault {
 impl From<Error> for Fault {
     fn from(error: Error) -> Self {
         match error {
-            Error::InvalidInput => Self::Invalid,
+            Error::InvalidInput | Error::Conflict => Self::Invalid,
             _ => Self::Storage,
         }
     }
@@ -187,6 +194,95 @@ fn shown(shown: Shown) -> Value {
     let attachments = attachments.into_iter().map(attachment);
     json!({"text":text,"state":state,"html":html,
         "attachments":attachments.collect::<Vec<_>>()})
+}
+
+fn heading(heading: Heading) -> Value {
+    let Heading {
+        id,
+        account,
+        to,
+        subject,
+        edited,
+    } = heading;
+    json!({"id":id,"account":account,"to":to,"subject":subject,"edited":edited})
+}
+
+fn draft(draft: Draft) -> Value {
+    let Draft {
+        account,
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        answers,
+        references,
+    } = draft;
+    json!({"account":account,"to":to,"cc":cc,"bcc":bcc,"subject":subject,"body":body,
+        "answers":answers,"references":references})
+}
+
+fn saved(saved: Saved) -> Value {
+    let file = |file: DraftFile| {
+        let DraftFile {
+            id,
+            name,
+            kind,
+            size,
+            whole,
+        } = file;
+        json!({"id":id,"name":name,"kind":kind,"size":size,"whole":whole})
+    };
+    let files: Vec<_> = saved.files.into_iter().map(file).collect();
+    json!({"draft":draft(saved.draft),"revision":saved.revision,"files":files})
+}
+
+fn departing(one: Departing) -> Value {
+    let untouched = one.untouched();
+    let recipient = |one: RecipientStatus| {
+        let state = match one.state {
+            RecipientState::Queued => "queued",
+            RecipientState::Accepted => "accepted",
+            RecipientState::Refused => "refused",
+            RecipientState::Deferred => "deferred",
+            RecipientState::Unknown => "unknown",
+            RecipientState::Canceled => "canceled",
+        };
+        json!({"address":one.address,"state":state,"sending":one.sending,"due":one.due,
+            "code":one.code})
+    };
+    let recipients: Vec<_> = one.recipients.into_iter().map(recipient).collect();
+    let mut value = heading(one.heading);
+    value["recipients"] = json!(recipients);
+    value["uncopied"] = json!(one.uncopied);
+    value["untouched"] = json!(untouched);
+    value
+}
+
+/// What was typed, as a client sends it.
+fn typed(typed: &Value) -> Result<Draft, Fault> {
+    let text = |name: &str| {
+        let text = typed[name].as_str().ok_or(Fault::Invalid)?;
+        Ok::<_, Fault>(text.to_owned())
+    };
+    Ok(Draft {
+        account: typed["account"].as_u64().ok_or(Fault::Invalid)?,
+        to: text("to")?,
+        cc: text("cc")?,
+        bcc: text("bcc")?,
+        subject: text("subject")?,
+        body: text("body")?,
+        answers: text("answers")?,
+        references: text("references")?,
+    })
+}
+
+/// For questions where only a size can be invalid.
+fn too_large(fault: Fault) -> Fault {
+    match fault {
+        Fault::Invalid => Fault::Server(TOO_LARGE),
+        fault => fault,
+    }
 }
 
 impl Desk {
@@ -306,6 +402,18 @@ impl Desk {
                 Some("destroy") => self.destroy(&question),
                 Some("undo") => self.take_back(&question),
                 Some("dismiss") => self.dismiss(&question),
+                Some("save") => self.save(&question),
+                Some("attach") => self.attach(&question),
+                Some("fill") => {
+                    let content = receive(socket, FILL, Some(Duration::from_secs(2)))?;
+                    self.fill(&question, content)
+                }
+                Some("detach") => self.detach(&question),
+                Some("discard") => self.discard(&question),
+                Some("send") => self.send(&question),
+                Some("recall") => self.recall(&question),
+                Some("decide") => self.decide(&question),
+                Some("sender") => self.sender(&question),
                 _ => self.answer(&question),
             };
             match answer {
@@ -403,12 +511,28 @@ impl Desk {
         &self,
         step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
     ) -> Result<T, Fault> {
+        self.run(Event::Store, step)
+    }
+
+    /// The same without telling those who wait for a change.
+    fn keep<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
+    ) -> Result<T, Fault> {
+        self.run(Event::Quiet, step)
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        event: impl FnOnce(Job) -> Event,
+        step: impl FnOnce(&mut Store) -> aether_storage::Result<T> + Send + 'static,
+    ) -> Result<T, Fault> {
         let (answer, answered) = std_mpsc::sync_channel(1);
         let job: Job = Box::new(move |store| {
             let _ = answer.send(step(store));
         });
         // A lock drops the job unanswered.
-        let _ = self.events.blocking_send(Event::Store(job));
+        let _ = self.events.blocking_send(event(job));
         Ok(answered.recv().map_err(|_| Fault::Storage)??)
     }
 
@@ -484,6 +608,133 @@ impl Desk {
         Ok(json!({}))
     }
 
+    /// Keeps what was typed. A window does this after every pause, so others only hear of it when
+    /// there is one draft more.
+    fn save(&self, question: &Value) -> Answer {
+        let over = match (&question["draft"], question["revision"].as_i64()) {
+            (Value::Null, _) => None,
+            (id, Some(revision)) => Some((id.as_i64().ok_or(Fault::Invalid)?, revision)),
+            _ => return Err(Fault::Invalid),
+        };
+        let typed = typed(&question["typed"])?;
+        let now = since_1970().as_secs();
+        let kept = self.keep(move |store| store.save_draft(over, &typed, now));
+        let (id, revision) = kept.map_err(too_large)?;
+        if over.is_none_or(|(over, _)| over != id) {
+            self.notify();
+        }
+        Ok(json!({"draft":id,"revision":revision}))
+    }
+
+    /// Announces a file, whose content follows in pieces.
+    fn attach(&self, question: &Value) -> Answer {
+        let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+        let name = question["name"].as_str().ok_or(Fault::Invalid)?.to_owned();
+        let kind = question["kind"].as_str().ok_or(Fault::Invalid)?.to_owned();
+        let size = question["size"].as_u64().ok_or(Fault::Invalid)?;
+        let file = self.keep(move |store| store.attach(draft, &name, &kind, size));
+        Ok(json!({"file":file.map_err(too_large)?}))
+    }
+
+    fn fill(&self, question: &Value, content: Vec<u8>) -> Answer {
+        let file = question["file"].as_i64().ok_or(Fault::Invalid)?;
+        let from = question["from"].as_u64().ok_or(Fault::Invalid)?;
+        let next = self.keep(move |store| store.fill(file, from, &content))?;
+        Ok(json!({"next":next}))
+    }
+
+    fn detach(&self, question: &Value) -> Answer {
+        let file = question["file"].as_i64().ok_or(Fault::Invalid)?;
+        let done = self.keep(move |store| store.detach(file))?;
+        Ok(json!({"done":done}))
+    }
+
+    /// Throws a draft away, or brings it back within the time that a move has.
+    fn discard(&self, question: &Value) -> Answer {
+        let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+        let on = question["on"].as_bool().ok_or(Fault::Invalid)?;
+        let when = on.then(|| (since_1970() + HOLD).as_secs());
+        let done = self.store(move |store| store.throw_away(draft, when))?;
+        Ok(json!({"done":done}))
+    }
+
+    /// Builds the message of a draft and puts it into the outbox, in one step.
+    fn send(&self, question: &Value) -> Answer {
+        let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+        let revision = question["revision"].as_i64().ok_or(Fault::Invalid)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| Fault::Storage)?;
+        let sent = self.store(
+            move |store| match send_draft(store, draft, revision, nonce) {
+                Ok(sent) => Ok(Ok(sent)),
+                Err(Unsent::Unfit(unfit)) => Ok(Err(unfit)),
+                Err(Unsent::Storage(error)) => Err(error),
+            },
+        )?;
+        let unfit = match sent {
+            Ok(None) => return Ok(json!({"sent":false})),
+            Ok(Some(account)) => {
+                self.post(account);
+                return Ok(json!({"sent":true}));
+            }
+            Err(unfit) => unfit,
+        };
+        Ok(match unfit {
+            Unfit::Address(wrong) => json!({"sent":false,"why":"address","address":wrong}),
+            Unfit::Nobody => json!({"sent":false,"why":"nobody"}),
+            Unfit::File => json!({"sent":false,"why":"file"}),
+            Unfit::TooLarge => json!({"sent":false,"why":TOO_LARGE}),
+            Unfit::Other => json!({"sent":false,"why":"other"}),
+        })
+    }
+
+    /// The account's task sends its mail.
+    fn post(&self, account: u64) {
+        if let Some(wishes) = hold(&self.wishes).get(&account) {
+            wishes.send();
+        }
+    }
+
+    /// Makes a sent draft a draft again, as long as nobody may have it, or without those who do.
+    fn recall(&self, question: &Value) -> Answer {
+        let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+        let undone = self.store(move |store| store.reopen(draft, writing::without))?;
+        Ok(json!({"undone":undone}))
+    }
+
+    /// What the user knows or wants about a message that did not reach everybody.
+    fn decide(&self, question: &Value) -> Answer {
+        let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+        let resolution = match question["how"].as_str() {
+            Some("sent") => Resolution::MarkSent,
+            Some("cancel") => Resolution::Cancel,
+            Some("again") => Resolution::SendAgain,
+            _ => return Err(Fault::Invalid),
+        };
+        let decide = move |store: &mut Store| {
+            let account = store.draft(draft)?.map(|saved| saved.draft.account);
+            let done = store.decide(draft, resolution, since_1970().as_secs())?;
+            Ok(account.filter(|_| done))
+        };
+        let account = self.store(decide)?;
+        if let Some(account) = account {
+            self.post(account);
+        }
+        Ok(json!({"done":account.is_some()}))
+    }
+
+    /// Changes the name that recipients see, or whether Aether files the copies of sent mail.
+    fn sender(&self, question: &Value) -> Answer {
+        let account = question["account"].as_u64().ok_or(Fault::Invalid)?;
+        let (name, copies) = (&question["name"], &question["copies"]);
+        if !(name.is_null() || name.is_string()) || !(copies.is_null() || copies.is_boolean()) {
+            return Err(Fault::Invalid);
+        }
+        let (name, copies) = (name.as_str().map(str::to_owned), copies.as_bool());
+        let change = move |store: &mut Store| store.set_sender(account, name.as_deref(), copies);
+        Ok(json!({"stored":self.store(change)?}))
+    }
+
     fn answer(&self, question: &Value) -> Answer {
         let mut reader = hold(&self.reader);
         let reader = reader.as_mut().ok_or(Fault::Storage)?;
@@ -527,8 +778,89 @@ impl Desk {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
                 json!({"html":reader.html(message)?})
             }
+            Some("reply") => {
+                let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
+                let to = match question["to"].as_str() {
+                    Some("sender") => To::Sender,
+                    Some("all") => To::All,
+                    Some("forward") => To::Forward,
+                    _ => return Err(Fault::Invalid),
+                };
+                let row = reader.rows(&[message])?.pop();
+                let (Some(row), Some(shown)) = (row, reader.text(message)?) else {
+                    return Ok(json!({"typed":null}));
+                };
+                let origin = reader.origin(message)?;
+                let senders = reader.senders()?;
+                let typed = writing::answer(&row, &shown, origin.as_ref(), &senders, to);
+                json!({"typed":draft(typed),"known":origin.is_some()})
+            }
+            Some("drafts") => {
+                let drafts = reader.drafts()?.into_iter().map(heading);
+                json!({"revision":revision,"drafts":drafts.collect::<Vec<_>>()})
+            }
+            Some("draft") => {
+                let draft = question["draft"].as_i64().ok_or(Fault::Invalid)?;
+                reader.draft(draft)?.map_or(json!({"draft":null}), saved)
+            }
+            Some("outbox") => {
+                let outbox = reader.departing()?.into_iter().map(departing);
+                json!({"revision":revision,"outbox":outbox.collect::<Vec<_>>()})
+            }
             _ => return Err(Fault::Invalid),
         })
+    }
+}
+
+enum Unsent {
+    Unfit(Unfit),
+    Storage(Error),
+}
+
+impl From<Unfit> for Unsent {
+    fn from(unfit: Unfit) -> Self {
+        Self::Unfit(unfit)
+    }
+}
+
+impl From<Error> for Unsent {
+    fn from(error: Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Returns the draft's account, or `None` if the draft is not at this revision any more. Runs on
+/// the storage thread, so nothing can change in between.
+fn send_draft(
+    store: &mut Store,
+    draft: i64,
+    revision: i64,
+    nonce: [u8; 16],
+) -> Result<Option<u64>, Unsent> {
+    let saved = store.draft(draft)?.filter(|s| s.revision == revision);
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let account = saved.draft.account;
+    let sender = store.senders()?.into_iter().find(|s| s.account == account);
+    let sender = sender.ok_or(Unfit::Other)?;
+    let now = since_1970();
+    let content = |file| Ok::<_, Unsent>(store.file(file)?);
+    let letter = writing::build(&saved, &sender, now, nonce, content)?;
+    let recipients: Vec<_> = letter.recipients.iter().map(String::as_str).collect();
+    let out = Outgoing {
+        id: nonce,
+        sender: &letter.sender,
+        recipients: &recipients,
+        message: &letter.message,
+    };
+    let copy = sender.copies == Some(true);
+    let sent = store.send_draft((draft, revision), &out, copy, (now + HOLD).as_secs());
+    match sent {
+        Ok(sent) => Ok(sent.then_some(account)),
+        // The addresses were checked, so only a size is left.
+        Err(Error::InvalidInput) => Err(Unfit::TooLarge.into()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -600,7 +932,7 @@ mod tests {
         let desk = Arc::new(Desk::new(reader, events));
         // Stands in for the storage thread.
         let writer = thread::spawn(move || {
-            while let Some(Event::Store(job)) = rx.blocking_recv() {
+            while let Some(Event::Store(job) | Event::Quiet(job)) = rx.blocking_recv() {
                 job(&mut store);
             }
         });
@@ -693,7 +1025,7 @@ mod tests {
         peer.0.write_all(&[0, 0, 0, 1, b'{']).unwrap();
         assert_eq!(peer.hear(), Some(json!({"error":"invalid"})));
         // Too long to read, so nothing after it can be trusted.
-        peer.0.write_all(&[0, 1, 0, 1]).unwrap();
+        peer.0.write_all(&[0, 128, 0, 1]).unwrap();
         assert_eq!(peer.hear(), None);
     }
 
@@ -897,6 +1229,211 @@ mod tests {
         let mut gone = relocation("archive");
         gone["remote"] = json!("3");
         assert_eq!(peer.get(gone), json!({"stored":false}));
+    }
+
+    fn typed(account: &Value, to: &str) -> Value {
+        json!({"account":account,"to":to,"cc":"","bcc":"","subject":"Hi","body":"text\0\n",
+            "answers":"","references":""})
+    }
+
+    /// The desk with an account that sends over SMTP, and its number.
+    fn sender(desk: &Desk) -> Value {
+        let server = |host: &str| aether_storage::Server {
+            host: host.into(),
+            port: 1,
+            starttls: false,
+            user: "me".into(),
+        };
+        let account = aether_storage::Account {
+            address: "me@example.test".into(),
+            secret: "synthetic".to_owned().into(),
+            token: false,
+            servers: aether_storage::Servers::Imap {
+                imap: server("imap.example.test"),
+                smtp: server("smtp.example.test"),
+            },
+        };
+        let added = desk.store(move |store| store.add_account(&account));
+        json!(added.ok().unwrap())
+    }
+
+    #[test]
+    fn a_draft_is_kept_sent_and_taken_back() {
+        let (_tmp, _writer, desk) = desk();
+        let account = sender(&desk);
+        let mut peer = Peer::new(&desk);
+        let known = peer.get(json!({"ask":"mailboxes"}))["accounts"][0].clone();
+        assert_eq!(
+            (&known["name"], &known["copies"]),
+            (&json!(""), &json!(true))
+        );
+        let named = json!({"ask":"sender","account":account,"name":"Zoë","copies":false});
+        assert_eq!(peer.get(named), json!({"stored":true}));
+        let known = peer.get(json!({"ask":"mailboxes"}))["accounts"][0].clone();
+        assert_eq!(
+            (&known["name"], &known["copies"]),
+            (&json!("Zoë"), &json!(false))
+        );
+        let nobody = json!({"ask":"sender","account":99,"name":null,"copies":null});
+        assert_eq!(peer.get(nobody), json!({"stored":false}));
+
+        let save = |over: &Value, typed: Value| json!({"ask":"save","draft":over["draft"],"revision":over["revision"],"typed":typed});
+        let mut kept = peer.get(save(&json!({}), typed(&account, "bob")));
+        let (draft, first) = (kept["draft"].clone(), kept.clone());
+        let mut send = |kept: &Value| {
+            peer.get(json!({"ask":"send","draft":kept["draft"],"revision":kept["revision"]}))
+        };
+        let wrong = json!({"sent":false,"why":"address","address":"bob"});
+        assert_eq!(send(&kept), wrong);
+        kept = peer.get(save(&kept, typed(&account, "a@b.test, A@b.test")));
+        assert_eq!(kept["draft"], draft);
+        // Another window has the older one, whose text must not be lost.
+        let other = peer.get(save(&first, typed(&account, "")));
+        assert_ne!(other["draft"], draft);
+        let mut send = |kept: &Value| {
+            peer.get(json!({"ask":"send","draft":kept["draft"],"revision":kept["revision"]}))
+        };
+        assert_eq!(send(&first), json!({"sent":false}));
+        assert_eq!(send(&other), json!({"sent":false,"why":"nobody"}));
+
+        // A file arrives in pieces.
+        let attach = json!({"ask":"attach","draft":draft,"name":"a.txt","kind":"text/plain",
+            "size":5});
+        let file = peer.get(attach.clone())["file"].clone();
+        let mut fill = |from: u64, content: &[u8]| {
+            peer.ask(&json!({"ask":"fill","file":file,"from":from}));
+            send_bytes(&peer.0, content).unwrap();
+            peer.hear().unwrap()
+        };
+        assert_eq!(fill(0, b"\0\xff\n"), json!({"next":3}));
+        assert_eq!(fill(0, b"x"), json!({"error":"invalid"}));
+        let unfinished = json!({"ask":"send","draft":draft,"revision":kept["revision"]});
+        assert_eq!(
+            peer.get(unfinished.clone()),
+            json!({"sent":false,"why":"file"})
+        );
+        peer.ask(&json!({"ask":"fill","file":file,"from":3}));
+        send_bytes(&peer.0, b"ab").unwrap();
+        assert_eq!(peer.hear(), Some(json!({"next":5})));
+        let mut huge = attach;
+        huge["size"] = json!(1_u64 << 40);
+        assert_eq!(peer.get(huge), json!({"error":"too-large"}));
+        let saved = peer.get(json!({"ask":"draft","draft":draft}));
+        assert_eq!(saved["files"][0]["whole"], true);
+        assert_eq!(saved["draft"]["to"], "a@b.test, A@b.test");
+        assert_eq!(saved["draft"]["body"], "text\0\n");
+        let mut long = typed(&account, "");
+        long["body"] = json!("x".repeat(aether_storage::MAX_BODY + 1));
+        assert_eq!(
+            peer.get(save(&json!({}), long)),
+            json!({"error":"too-large"})
+        );
+
+        // It is in the outbox, and its account's task knows.
+        let wishes = desk.wishes(account.as_u64().unwrap());
+        assert!(!wishes.take_change());
+        assert_eq!(peer.get(unfinished.clone()), json!({"sent":true}));
+        assert!(wishes.take_change());
+        assert_eq!(peer.get(unfinished), json!({"sent":false}));
+        let outbox = peer.get(json!({"ask":"outbox"}))["outbox"].clone();
+        assert_eq!(outbox.as_array().unwrap().len(), 1);
+        assert_eq!(
+            (&outbox[0]["id"], &outbox[0]["untouched"]),
+            (&draft, &json!(true))
+        );
+        let recipients = outbox[0]["recipients"].as_array().unwrap();
+        assert_eq!(recipients.len(), 1);
+        assert_eq!(
+            (&recipients[0]["address"], &recipients[0]["state"]),
+            (&json!("a@b.test"), &json!("queued"))
+        );
+        let left = recipients[0]["due"].as_u64().unwrap() - since_1970().as_secs();
+        assert!((5..=10).contains(&left), "{left}");
+        let drafts = peer.get(json!({"ask":"drafts"}))["drafts"].clone();
+        assert_eq!(drafts.as_array().unwrap().len(), 1);
+        assert_eq!(drafts[0]["id"], other["draft"]);
+
+        let recall = json!({"ask":"recall","draft":draft});
+        assert_eq!(peer.get(recall.clone()), json!({"undone":true}));
+        assert_eq!(peer.get(recall), json!({"undone":false}));
+        assert_eq!(peer.get(json!({"ask":"outbox"}))["outbox"], json!([]));
+        let discard = |on: bool| json!({"ask":"discard","draft":draft,"on":on});
+        assert_eq!(peer.get(discard(true)), json!({"done":true}));
+        assert_eq!(peer.get(discard(false)), json!({"done":true}));
+        assert_eq!(
+            peer.get(json!({"ask":"detach","file":file})),
+            json!({"done":true})
+        );
+        let saved = peer.get(json!({"ask":"draft","draft":draft}));
+        assert_eq!(saved["files"], json!([]));
+        assert_eq!(
+            peer.get(json!({"ask":"draft","draft":999})),
+            json!({"draft":null})
+        );
+        let nothing = json!({"ask":"decide","draft":draft,"how":"again"});
+        assert_eq!(peer.get(nothing), json!({"done":false}));
+
+        for nonsense in [
+            json!({"ask":"save"}),
+            save(&json!({"draft":1}), typed(&account, "")),
+            save(&json!({}), typed(&json!("1"), "")),
+            save(&json!({}), json!({"account":1})),
+            json!({"ask":"attach","draft":draft,"name":"a","kind":"b"}),
+            json!({"ask":"detach"}),
+            json!({"ask":"discard","draft":draft}),
+            json!({"ask":"send","draft":draft}),
+            json!({"ask":"recall"}),
+            json!({"ask":"decide","draft":draft,"how":"maybe"}),
+            json!({"ask":"sender","account":account,"name":1,"copies":null}),
+            json!({"ask":"sender","account":account,"name":"a\nb","copies":null}),
+            json!({"ask":"draft"}),
+            json!({"ask":"reply","message":1}),
+        ] {
+            assert_eq!(
+                peer.get(nonsense.clone()),
+                json!({"error":"invalid"}),
+                "{nonsense}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_begins_with_what_is_known() {
+        let (_tmp, _writer, desk) = desk();
+        let mut peer = Peer::new(&desk);
+        let mailbox = peer.get(json!({"ask":"mailboxes"}))["mailboxes"][0]["id"].clone();
+        let order = peer.get(json!({"ask":"order","mailboxes":[mailbox]}));
+        let reply = json!({"ask":"reply","message":order["messages"][0],"to":"sender"});
+        let begun = peer.get(reply.clone());
+        assert_eq!(begun["known"], false);
+        assert_eq!(begun["typed"]["to"], "Jürgen <j@example.test>");
+        assert_eq!(begun["typed"]["subject"], "Re: Größe \"1\"");
+        // Its text was not fetched yet, and what the list has is no text.
+        assert_eq!(begun["typed"]["body"], "");
+        let text = aether_storage::Text {
+            body: "b".into(),
+            origin: aether_storage::Origin {
+                id: "1@b.test".into(),
+                author: "list@b.test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let scope = Scope { account: 7, id: 1 };
+        let keep = move |store: &mut Store| {
+            store.keep_text(scope, "2", Some(&text), Duration::from_secs(300), true)
+        };
+        assert!(matches!(desk.store(keep), Ok(true)));
+        let begun = peer.get(reply);
+        assert_eq!(begun["known"], true);
+        let typed = &begun["typed"];
+        assert_eq!(
+            (&typed["to"], &typed["answers"]),
+            (&json!("list@b.test"), &json!("1@b.test"))
+        );
+        assert!(typed["body"].as_str().unwrap().ends_with("wrote:\n> b\n"));
+        let gone = json!({"ask":"reply","message":999,"to":"all"});
+        assert_eq!(peer.get(gone), json!({"typed":null}));
     }
 
     #[test]

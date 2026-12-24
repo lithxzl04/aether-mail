@@ -11,6 +11,7 @@ use crate::{
         CONNECT_LIMIT,
         tests::{serving, trusting},
     },
+    writing::Letterhead,
 };
 use aether_storage::{Attachment, Operation, Page, Server};
 use reqwest::Url;
@@ -394,6 +395,9 @@ fn the_text_of_messages_is_fetched_in_parts() {
             "textBody":[part("1", "text/plain"), part("3", "image/png"), part("9", "text/plain")],
             "htmlBody":[part("2", "TEXT/HTML"), part("4", "text/plain")],
             "attachments":[{"partId":null,"type":"image/png","name":"a.png","size":7}, {"size":-1}],
+            "messageId":["old@b", "id@b"], "references":["r@b", 7], "inReplyTo":null,
+            "replyTo":[{"name":"L","email":"l@b.test"}, {"name":"x"}],
+            "from":[{"name":null,"email":"a@b.test"}], "to":"nobody", "cc":[{"email":"c@b.test"}],
         });
         // Only HTML, and a server that says next to nothing.
         let two = json!({"id":"B", "bodyValues":{"1":value("<b>x", false)},
@@ -436,6 +440,15 @@ fn the_text_of_messages_is_fetched_in_parts() {
                         file("", "image/png", 9),
                     ],
                     cut: true,
+                    head: Box::new(Letterhead {
+                        id: Some("id@b".into()),
+                        references: vec!["r@b".into()],
+                        in_reply_to: vec![],
+                        reply_to: vec![("L".into(), "l@b.test".into())],
+                        from: vec![(String::new(), "a@b.test".into())],
+                        to: vec![],
+                        cc: vec![(String::new(), "c@b.test".into())],
+                    }),
                 },
             ),
             ("a/D", Parts::default()),
@@ -450,6 +463,18 @@ fn the_text_of_messages_is_fetched_in_parts() {
         assert_eq!(calls[1][1]["ids"], json!(["C", "D"]));
         assert_eq!(calls[0][1]["maxBodyValueBytes"], 99);
         assert_eq!(calls[0][1]["fetchHTMLBodyValues"], true);
+        let asked = calls[0][1]["properties"].as_array().unwrap();
+        for name in [
+            "messageId",
+            "references",
+            "inReplyTo",
+            "replyTo",
+            "from",
+            "to",
+            "cc",
+        ] {
+            assert!(asked.contains(&json!(name)), "{name}");
+        }
     });
 }
 

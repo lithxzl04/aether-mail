@@ -400,6 +400,17 @@ impl Store {
         }))
     }
 
+    /// When the next message is due that [`Self::claim_submission`] would not give out yet.
+    pub fn next_submission(&self, account: u64) -> Result<Option<u64>> {
+        let due: Option<i64> = self.db.query_row(
+            "SELECT min(due) FROM submission_recipient r JOIN submission s ON s.seq=r.submission
+            WHERE s.account=? AND state IN ('queued','deferred') AND sending=0 AND attempts<?",
+            params![account.to_be_bytes(), MAX_ATTEMPTS],
+            |r| r.get(0),
+        )?;
+        Ok(due.map(|due| due as u64))
+    }
+
     /// After the server's 354 to DATA: record every recipient's RCPT reply. Send content only
     /// after this returns Ok. From here on, a crash or lock leaves accepted recipients unknown.
     /// At least one reply must be 2xx, otherwise end the attempt with `Ended::NotSent`.
@@ -691,6 +702,8 @@ mod tests {
         );
 
         // Unknown is never claimed again. b becomes due at 60.
+        assert_eq!(store.next_submission(ACCOUNT).unwrap(), Some(60));
+        assert_eq!(store.next_submission(ACCOUNT + 1).unwrap(), None);
         assert!(store.claim_submission(ACCOUNT, 59).unwrap().is_none());
         let third = store.claim_submission(ACCOUNT, 60).unwrap().unwrap();
         assert_eq!(third.recipients, ["b"]);
@@ -703,6 +716,7 @@ mod tests {
             expect(&[("a", Unknown), ("b", Unknown), ("c", Refused)])
         );
         assert!(store.claim_submission(ACCOUNT, 1000).unwrap().is_none());
+        assert_eq!(store.next_submission(ACCOUNT).unwrap(), None);
 
         // Only the user resolves unknown recipients. The bytes stay until nobody can need them.
         assert_eq!(chunks(&store), 1);

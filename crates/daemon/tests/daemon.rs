@@ -1,7 +1,7 @@
 use aether_core::Scope;
 use aether_ipc::{
-    ADD, ARCHIVE, INBOX, Mail, Mailbox, Moved, REMOVE, Row, SEEN, STARRED, State, TRASH, control,
-    lines,
+    ADD, ARCHIVE, Decision, INBOX, Mail, Mailbox, Moved, REMOVE, Reply, Row, SEEN, STARRED, Sent,
+    State, TRASH, Typed, control, lines,
 };
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
@@ -481,7 +481,7 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     );
     assert_eq!(account("list", &[PASS]).unwrap(), expected);
 
-    // Nothing else can queue mail yet, so the test does it in the profile.
+    // Queued in the profile, so that nothing holds it back.
     let mut db = Store::unlock(&profile, PASS).unwrap();
     let passwords = db.accounts().unwrap().into_iter().map(|(_, a)| a.secret);
     let passwords: Vec<_> = passwords.map(|p| p.to_string()).collect();
@@ -498,10 +498,24 @@ fn accounts_are_edited_while_locked_and_used_after_unlock() {
     drop(db);
     refused("remove a@example.test", &[PASS], "unfinished mail");
 
-    let _running = serve(root, &[]);
+    // Without `--sync` nothing is sent, however long it waits.
+    let (mut service, _bus, logind) = serve(root, &[]);
     wait_status(root, "locked");
     assert!(input(root, "unlock", PASS).status.success());
     refused("list", &[PASS], "aetherd lock first");
+    sleep(Duration::from_millis(500));
+    for listener in [&implicit, &starttls] {
+        listener.set_nonblocking(true).unwrap();
+        let error = listener.accept().map(drop).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    assert!(command(root, "stop").output().unwrap().status.success());
+    assert!(service.0.wait().unwrap().success());
+
+    let _service = Daemon(command(root, "serve").arg("--sync").spawn().unwrap());
+    logind.delay();
+    wait_status(root, "locked");
+    assert!(input(root, "unlock", PASS).status.success());
     // TLS from the first byte: a handshake record that names the server.
     expect_hello(accept(&implicit));
     // Without STARTTLS on offer, the client leaves before it logs in.
@@ -663,9 +677,54 @@ fn the_window_adds_and_removes_accounts() {
     expect_hello(accept(&imap));
     wait_status(root, "unlocked 3=");
     let accounts = || Mail::open(&path).unwrap().mailboxes().unwrap().accounts;
-    assert_eq!(accounts(), [(3, "a@example.test".to_owned())]);
+    let account = &accounts()[0];
+    assert_eq!((account.id, &*account.address), (3, "a@example.test"));
     refused(add(PASS, "localhost"), "already has an account");
     assert_eq!(accounts().len(), 1);
+
+    // It writes with the new account.
+    let mut mail = Mail::open(&path).unwrap();
+    assert!(mail.sender(3, Some("Ann"), Some(false)).unwrap());
+    let account = &accounts()[0];
+    assert_eq!((&*account.name, account.copies), ("Ann", Some(false)));
+    let mut typed = Typed {
+        account: 3,
+        to: "b@example.test".into(),
+        body: "text\n".into(),
+        ..Typed::default()
+    };
+    let kept = mail.save(None, &typed).unwrap();
+    typed.subject = "Hi".into();
+    let kept = mail.save(Some(kept), &typed).unwrap();
+    let file = mail.attach(kept.draft, "a", "text/plain", 3).unwrap();
+    let file = file.unwrap();
+    assert_eq!(mail.send(kept).unwrap(), Sent::File);
+    assert_eq!(mail.fill(file, 0, b"\0\xff").unwrap(), Some(2));
+    assert_eq!(mail.fill(file, 2, b"\n").unwrap(), Some(3));
+    let saved = mail.draft(kept.draft).unwrap().unwrap();
+    assert_eq!((saved.kept, &saved.typed), (kept, &typed));
+    assert!(saved.files[0].whole && saved.files[0].size == 3);
+    assert_eq!(mail.drafts().unwrap()[0].draft, kept.draft);
+    assert_eq!(mail.send(kept).unwrap(), Sent::Queued);
+    assert_eq!(mail.send(kept).unwrap(), Sent::Changed);
+    assert!(mail.drafts().unwrap().is_empty());
+    let departing = mail.outbox().unwrap().remove(0);
+    assert_eq!(departing.heading.subject, "Hi");
+    assert!(departing.untouched && !departing.uncopied);
+    let recipient = &departing.recipients[0];
+    assert_eq!(
+        (&*recipient.address, &*recipient.state),
+        ("b@example.test", "queued")
+    );
+    refused(send(REMOVE, &[PASS, "a@example.test"]), "unfinished mail");
+    let mut mail = Mail::open(&path).unwrap();
+    assert!(mail.recall(kept.draft).unwrap());
+    assert!(!mail.decide(kept.draft, Decision::GiveUp).unwrap());
+    assert!(mail.outbox().unwrap().is_empty());
+    assert!(mail.detach(file).unwrap());
+    assert!(mail.discard(kept.draft, true).unwrap());
+    assert_eq!(mail.reply(1, Reply::All).unwrap(), None);
+    assert_eq!(mail.draft(99).unwrap(), None);
 
     refused(
         send(REMOVE, &["wrong", "a@example.test"]),

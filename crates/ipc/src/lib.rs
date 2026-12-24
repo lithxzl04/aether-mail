@@ -4,9 +4,10 @@
 mod mail;
 
 pub use mail::{
-    ARCHIVE, Attachment, File, GONE, INBOX, INTERRUPTED, Mail, Mailbox, Mailboxes, Moved, Order,
-    PROTOCOL, Piece, Refused, Row, SEEN, STARRED, State, Stopper, TRASH, Text, UNREACHABLE,
-    receive, send, send_bytes,
+    ARCHIVE, Account, Attached, Attachment, Decision, Departing, File, GONE, Heading, INBOX,
+    INTERRUPTED, Kept, Mail, Mailbox, Mailboxes, Moved, Order, PROTOCOL, Piece, Recipient, Refused,
+    Reply, Row, SEEN, STARRED, Saved, Sent, State, Stopper, TOO_LARGE, TRASH, Text, Typed,
+    UNREACHABLE, receive, send, send_bytes,
 };
 
 use rustix::{net::sockopt::socket_peercred, process::geteuid};

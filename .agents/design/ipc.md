@@ -31,7 +31,7 @@ Secrets are never arguments. `aetherd serve --synthetic [COUNT]` adds two invent
 |JMAP with a password|`jmap HOST PORT password [USER]`|
 |JMAP with an access token|`jmap HOST PORT token`|
 
-A user name that is left out is the address. IMAP and JMAP always use TLS from the first byte. `aetherd serve` contacts neither. `aetherd serve --sync` does, for test accounts, and then they show in the status ([why](connections.md#accounts-in-a-session)).
+A user name that is left out is the address. IMAP and JMAP always use TLS from the first byte. `aetherd serve` contacts no server, and what is sent waits in the outbox. `aetherd serve --sync` fetches and sends, for test accounts, and then they show in the status ([why](connections.md#accounts-in-a-session)).
 
 lock.sock sits beside control.sock with the same mode and peer checks. Connecting is the whole request, and the daemon never reads from it, so stalled control clients cannot delay a lock. `aetherd lock` uses it. Command 3 on control.sock still works. If network work outlives the two-second deadline the reply is `error stuck`, and unlock is refused until it exits. A lock that arrives during an unlock makes that unlock fail.
 
@@ -41,13 +41,13 @@ A killed process can leave a socket, handled at next startup.
 
 ## mail.sock
 
-Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md), [moves to the archive or the trash](moving-mail.md), and what is done [with the trash](deleting-for-good.md). It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
+Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md), [moves to the archive or the trash](moving-mail.md), and what is done [with the trash](deleting-for-good.md). Drafts are [written and sent](writing-mail.md) here too. It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
 
-Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 64 KiB, begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
+Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 8 MiB, because the text of a draft can have 1 MiB and JSON writes some signs with six. It begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
 
 |Question|Answer|
 |---|---|
-|`{"ask":"mailboxes"}`|`revision`, `accounts` with `id` and `address`, `mailboxes` with `id`, `account`, `name` and `role`, `refused` with `count` and `last` for the changes that were given up|
+|`{"ask":"mailboxes"}`|`revision`, `accounts` with `id`, `address`, the `name` that recipients see and `copies` (whether Aether files sent mail, null if the server always does), `mailboxes` with `id`, `account`, `name` and `role`, `refused` with `count` and `last` for the changes that were given up|
 |`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null|
 |`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `folder`, `remote`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
 |`{"ask":"text","message":5}`|`text`, or null if it is gone. `state` is `waiting` (not fetched yet), `whole`, `cut` or `unreadable`. If it is `waiting` or `unreadable`, `text` is the subject, or a short preview over JMAP. `html` says whether there is HTML of it too. `attachments` have `name`, `kind` and `size`, which is null for one that was cut off. Then more may follow|
@@ -59,6 +59,19 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"destroy","account":1,"folder":2,"remote":"…"}`|`stored`, as with `move`. Deletes for good. False if the message is gone or not only in the trash|
 |`{"ask":"undo","account":1,"folder":2,"remote":"…"}`|`undone`. False if the move or deletion was sent already|
 |`{"ask":"dismiss","last":9}`|`{}`. Forgets the refused changes up to that `last`|
+|`{"ask":"reply","message":5,"to":"sender"}`|`typed`, the beginning of a reply as in `save`, or null if the message is gone. Nothing is stored yet. `to` is `sender`, `all` or `forward`. `known` is false if Aether lacks what a reply needs. Then it goes to whom the list names and stands outside the conversation, until `fetch` brought the rest|
+|`{"ask":"save","draft":3,"revision":2,"typed":{…}}`|`draft` and `revision`, once it cannot get lost any more. `typed` has `account`, `to`, `cc`, `bcc`, `subject`, `body`, `answers` and `references`. Without `draft` it is a new one. If the draft is not at that `revision` any more, this becomes a draft of its own with the same files|
+|`{"ask":"drafts"}`|`revision` and `drafts` with `id`, `account`, `to`, `subject` and `edited`, last edited first|
+|`{"ask":"draft","draft":3}`|`draft` as `typed` above, `revision` and `files` with `id`, `name`, `kind`, `size` and `whole`. Null if it is gone|
+|`{"ask":"attach","draft":3,"name":"…","kind":"text/plain","size":9}`|`file`, a number for the next two, or null if the draft cannot be changed any more|
+|`{"ask":"fill","file":4,"from":0}`, and **then the content as a second question:** its length in the same four bytes and at most 1 MiB, not JSON|`next`, the `from` for the next piece, or null if the file is gone. A file that is not complete keeps its draft from being sent|
+|`{"ask":"detach","file":4}`|`done`|
+|`{"ask":"discard","draft":3,"on":true}`|`done`. With `false` it comes back, for 10 seconds|
+|`{"ask":"send","draft":3,"revision":2}`|`sent`, once it is in the outbox. It leaves 10 seconds later. False without `why` if the draft is not at that `revision` any more. `why` is `address` (with the `address` that is none), `nobody`, `file`, `too-large` or `other`|
+|`{"ask":"outbox"}`|`revision` and `outbox`, all sent drafts that need time or the user, oldest first. Each has the fields of `drafts`, `recipients` with `address`, `state`, `sending`, `due` and the server's `code`, `untouched` (nothing was sent yet) and `uncopied` (there is no copy in the folder for sent mail). `state` is `queued`, `accepted`, `refused`, `deferred`, `unknown` or `canceled`|
+|`{"ask":"recall","draft":3}`|`undone`. The sent draft is a draft again, without recipients who have it already. False while it is being sent, or while nobody knows whether it arrived|
+|`{"ask":"decide","draft":3,"how":"sent"}`|`done`. What the user knows or wants: `sent` (it did arrive), `cancel` or `again` (it may arrive twice)|
+|`{"ask":"sender","account":1,"name":"…","copies":true}`|`stored`. Null leaves a value as it is|
 |`{"ask":"files","account":1,"folder":2,"remote":"…"}`|`files`, all attachments as the server has them now, with `name`, `kind`, `size` as above, `part` and `most`, the most bytes it can have|
 |`{"ask":"piece","account":1,"folder":2,"remote":"…","part":"…","from":0}`|`next` and `damaged`, and **then the content as a second answer:** its length in the same four bytes and at most 1000 KiB, not JSON. `next` is the `from` for the next piece, or null after the last one. `damaged` says that something in it could not be read|
 
@@ -68,6 +81,7 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 - `flags` contains changes that the server does not have yet. `order` leaves out messages that are about to leave all of its mailboxes.
 - While a move of a message waits, `flag` answers that it is gone.
 - `files` and `piece` ask the server and can take over a minute, so a window uses a connection of its own for them. Closing it stops the download. `part` and `from` mean nothing to the client. `from` is not a length. A piece can be empty although more follows ([design](saving-attachments.md#built)).
-- Errors are `{"error":…}` with `locked` or `busy` (more than 8 connections) before the first question, and `invalid` or `storage` as an answer. `files` and `piece` can also answer `interrupted` (worth another try with the same `from`), `unreachable` (no connection to the server now), `gone` (not on the server any more) and `protocol` (an answer that makes no sense).
+- Errors are `{"error":…}` with `locked` or `busy` (more than 8 connections) before the first question, and `invalid` or `storage` as an answer. `files` and `piece` can also answer `interrupted` (worth another try with the same `from`), `unreachable` (no connection to the server now), `gone` (not on the server any more) and `protocol` (an answer that makes no sense). `save` and `attach` can answer `too-large`.
+- `change` also tells about the outbox and new drafts, but not about every `save`.
 
 A lock interrupts a running question, closes the second connection to the profile and ends every client's connection before it replies `locked`.

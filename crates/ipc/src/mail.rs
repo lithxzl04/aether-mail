@@ -1,6 +1,6 @@
 //! Questions about mail, on mail.sock. Both directions carry JSON with its length in front, as
 //! four big-endian bytes. Only the content of a file is not JSON. It follows its answer in the same
-//! way.
+//! way, or its question if it is for a draft.
 use crate::{check_peer, invalid, read_until};
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +29,8 @@ pub const INTERRUPTED: &str = "interrupted";
 pub const UNREACHABLE: &str = "unreachable";
 pub const GONE: &str = "gone";
 pub const PROTOCOL: &str = "protocol";
+/// Error in an answer about a draft: more than a message can hold.
+pub const TOO_LARGE: &str = "too-large";
 
 pub fn send(socket: &UnixStream, message: &Value) -> io::Result<()> {
     send_bytes(socket, message.to_string().as_bytes())
@@ -74,10 +76,19 @@ pub struct Mailbox {
     pub role: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub id: u64,
+    pub address: String,
+    /// The name that recipients see, or empty.
+    pub name: String,
+    /// Whether Aether files the copies of sent mail. `None` if the server does it in any case.
+    pub copies: Option<bool>,
+}
+
 pub struct Mailboxes {
     pub revision: u64,
-    /// The address of each account.
-    pub accounts: Vec<(u64, String)>,
+    pub accounts: Vec<Account>,
     pub mailboxes: Vec<Mailbox>,
     pub refused: Refused,
 }
@@ -152,6 +163,114 @@ pub enum Moved {
     NoFolder(u64),
 }
 
+/// What was typed. Nothing in it has to be valid before it is sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Typed {
+    pub account: u64,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    /// The message that it answers, and its conversation, as [`Mail::reply`] gave them.
+    pub answers: String,
+    pub references: String,
+}
+
+/// Who gets the answer to a message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reply {
+    Sender,
+    All,
+    Forward,
+}
+
+/// A stored draft, and how often it was saved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub draft: i64,
+    revision: i64,
+}
+
+/// A file of a draft.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attached {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    /// All of its content is there.
+    pub whole: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    pub kept: Kept,
+    pub typed: Typed,
+    pub files: Vec<Attached>,
+}
+
+/// A draft in a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heading {
+    pub draft: i64,
+    pub account: u64,
+    pub to: String,
+    pub subject: String,
+    /// Seconds since 1970.
+    pub edited: i64,
+}
+
+/// What became of a request to send a draft.
+#[derive(Debug, PartialEq)]
+pub enum Sent {
+    /// It leaves soon, and can be taken back until then.
+    Queued,
+    /// The draft was changed meanwhile, for example in another window.
+    Changed,
+    /// This is no address.
+    Address(String),
+    Nobody,
+    /// A file is not completely there.
+    File,
+    TooLarge,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recipient {
+    pub address: String,
+    /// `queued`, `accepted`, `refused`, `deferred`, `unknown` or `canceled`.
+    pub state: String,
+    /// It is being sent right now.
+    pub sending: bool,
+    /// When it is sent, or tried again, in seconds since 1970.
+    pub due: u64,
+    /// The last answer of the server.
+    pub code: Option<u16>,
+}
+
+/// A sent message that did not reach everybody yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Departing {
+    pub heading: Heading,
+    pub recipients: Vec<Recipient>,
+    /// There is no copy in the folder for sent mail.
+    pub uncopied: bool,
+    /// Nothing of it was sent yet.
+    pub untouched: bool,
+}
+
+/// What the user knows or wants about a message that did not reach everybody.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decision {
+    /// It did arrive.
+    Arrived,
+    GiveUp,
+    /// It may arrive twice.
+    Again,
+}
+
 impl Row {
     pub fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|other| other == flag)
@@ -215,6 +334,29 @@ fn list<T>(value: &Value, each: impl Fn(&Value) -> io::Result<T>) -> io::Result<
     list.iter().map(each).collect()
 }
 
+fn heading(value: &Value) -> io::Result<Heading> {
+    Ok(Heading {
+        draft: number(value["id"].as_i64())?,
+        account: number(value["account"].as_u64())?,
+        to: text(&value["to"])?,
+        subject: text(&value["subject"])?,
+        edited: number(value["edited"].as_i64())?,
+    })
+}
+
+fn typed(value: &Value) -> io::Result<Typed> {
+    Ok(Typed {
+        account: number(value["account"].as_u64())?,
+        to: text(&value["to"])?,
+        cc: text(&value["cc"])?,
+        bcc: text(&value["bcc"])?,
+        subject: text(&value["subject"])?,
+        body: text(&value["body"])?,
+        answers: text(&value["answers"])?,
+        references: text(&value["references"])?,
+    })
+}
+
 impl Mail {
     pub fn open(path: &Path) -> io::Result<Self> {
         let socket = UnixStream::connect(path)?;
@@ -223,12 +365,16 @@ impl Mail {
     }
 
     fn ask(&mut self, question: &Value, patience: Option<Duration>) -> io::Result<Value> {
-        // A daemon that is locked answers at once and closes, so the question may not get out.
         let sent = send(&self.0, question);
-        let answer = match receive(&mut self.0, ANSWER, patience) {
-            Err(error) => return Err(sent.err().unwrap_or(error)),
-            Ok(answer) => serde_json::from_slice::<Value>(&answer)?,
-        };
+        self.hear(sent, patience)
+    }
+
+    /// A daemon that is locked answers at once and closes, so the question may not get out. Its
+    /// answer still counts.
+    fn hear(&mut self, sent: io::Result<()>, patience: Option<Duration>) -> io::Result<Value> {
+        let answer = receive(&mut self.0, ANSWER, patience);
+        let answer = answer.map_err(|error| sent.err().unwrap_or(error))?;
+        let answer: Value = serde_json::from_slice(&answer)?;
         match answer["error"].as_str() {
             Some(error) => Err(io::Error::other(error.to_owned())),
             None => Ok(answer),
@@ -244,8 +390,12 @@ impl Mail {
         Ok(Mailboxes {
             revision: number(answer["revision"].as_u64())?,
             accounts: list(&answer["accounts"], |account| {
-                let id = number(account["id"].as_u64())?;
-                Ok((id, text(&account["address"])?))
+                Ok(Account {
+                    id: number(account["id"].as_u64())?,
+                    address: text(&account["address"])?,
+                    name: text(&account["name"])?,
+                    copies: account["copies"].as_bool(),
+                })
             })?,
             mailboxes: list(&answer["mailboxes"], |mailbox| {
                 let role = &mailbox["role"];
@@ -427,6 +577,179 @@ impl Mail {
         Ok(())
     }
 
+    /// The beginning of an answer to a message, which is stored nowhere yet. False if Aether does
+    /// not know enough about the message: until more of it was [fetched](Self::fetch), a reply goes
+    /// to whom the list names and stands outside the conversation. `None` if the message is gone.
+    pub fn reply(&mut self, message: i64, to: Reply) -> io::Result<Option<(Typed, bool)>> {
+        let to = match to {
+            Reply::Sender => "sender",
+            Reply::All => "all",
+            Reply::Forward => "forward",
+        };
+        let answer = self.get(&json!({"ask":"reply","message":message,"to":to}))?;
+        match &answer["typed"] {
+            Value::Null if answer.get("typed").is_some() => Ok(None),
+            value => Ok(Some((typed(value)?, number(answer["known"].as_bool())?))),
+        }
+    }
+
+    /// Stores what was typed. If `over` was changed, sent or thrown away meanwhile, this becomes a
+    /// draft of its own.
+    pub fn save(&mut self, over: Option<Kept>, typed: &Typed) -> io::Result<Kept> {
+        let Typed {
+            account,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            answers,
+            references,
+        } = typed;
+        let (draft, revision) = (over.map(|o| o.draft), over.map(|o| o.revision));
+        let answer = self.get(
+            &json!({"ask":"save","draft":draft,"revision":revision,"typed":{
+            "account":account,"to":to,"cc":cc,"bcc":bcc,"subject":subject,"body":body,
+            "answers":answers,"references":references}}),
+        )?;
+        Ok(Kept {
+            draft: number(answer["draft"].as_i64())?,
+            revision: number(answer["revision"].as_i64())?,
+        })
+    }
+
+    /// Announces a file for a draft, whose content has to follow. `None` if the draft was sent or
+    /// thrown away.
+    pub fn attach(
+        &mut self,
+        draft: i64,
+        name: &str,
+        kind: &str,
+        size: u64,
+    ) -> io::Result<Option<i64>> {
+        let question = json!({"ask":"attach","draft":draft,"name":name,"kind":kind,"size":size});
+        Ok(self.get(&question)?["file"].as_i64())
+    }
+
+    /// Adds at most 1 MiB to a file, which has to begin where the last piece ended. Returns where
+    /// the next one begins, or `None` if the file was removed.
+    pub fn fill(&mut self, file: i64, from: u64, content: &[u8]) -> io::Result<Option<u64>> {
+        let sent = send(&self.0, &json!({"ask":"fill","file":file,"from":from}));
+        let sent = sent.and_then(|()| send_bytes(&self.0, content));
+        Ok(self.hear(sent, Some(Duration::from_secs(15)))?["next"].as_u64())
+    }
+
+    /// Removes a file from a draft.
+    pub fn detach(&mut self, file: i64) -> io::Result<bool> {
+        let answer = self.get(&json!({"ask":"detach","file":file}))?;
+        number(answer["done"].as_bool())
+    }
+
+    /// Throws a draft away, or brings it back shortly after. False if it was too late.
+    pub fn discard(&mut self, draft: i64, on: bool) -> io::Result<bool> {
+        let answer = self.get(&json!({"ask":"discard","draft":draft,"on":on}))?;
+        number(answer["done"].as_bool())
+    }
+
+    /// The drafts that were not sent, last edited first.
+    pub fn drafts(&mut self) -> io::Result<Vec<Heading>> {
+        list(&self.get(&json!({"ask":"drafts"}))?["drafts"], heading)
+    }
+
+    /// `None` if it is gone. A draft that was sent is still there.
+    pub fn draft(&mut self, draft: i64) -> io::Result<Option<Saved>> {
+        let answer = self.get(&json!({"ask":"draft","draft":draft}))?;
+        if answer.get("draft").is_some_and(Value::is_null) {
+            return Ok(None);
+        }
+        let file = |file: &Value| {
+            Ok(Attached {
+                id: number(file["id"].as_i64())?,
+                name: text(&file["name"])?,
+                kind: text(&file["kind"])?,
+                size: number(file["size"].as_u64())?,
+                whole: number(file["whole"].as_bool())?,
+            })
+        };
+        Ok(Some(Saved {
+            kept: Kept {
+                draft,
+                revision: number(answer["revision"].as_i64())?,
+            },
+            typed: typed(&answer["draft"])?,
+            files: list(&answer["files"], file)?,
+        }))
+    }
+
+    /// Sends a draft as it was saved. It leaves after ten seconds, or after the next unlock.
+    pub fn send(&mut self, kept: Kept) -> io::Result<Sent> {
+        // A large message takes a while to build and to store.
+        let question = json!({"ask":"send","draft":kept.draft,"revision":kept.revision});
+        let answer = self.ask(&question, Some(Duration::from_secs(120)))?;
+        if number(answer["sent"].as_bool())? {
+            return Ok(Sent::Queued);
+        }
+        Ok(match answer["why"].as_str() {
+            None => Sent::Changed,
+            Some("address") => Sent::Address(text(&answer["address"])?),
+            Some("nobody") => Sent::Nobody,
+            Some("file") => Sent::File,
+            Some(TOO_LARGE) => Sent::TooLarge,
+            Some(_) => Sent::Other,
+        })
+    }
+
+    /// The sent messages that need time or the user, oldest first.
+    pub fn outbox(&mut self) -> io::Result<Vec<Departing>> {
+        let recipient = |one: &Value| {
+            Ok(Recipient {
+                address: text(&one["address"])?,
+                state: text(&one["state"])?,
+                sending: number(one["sending"].as_bool())?,
+                due: number(one["due"].as_u64())?,
+                code: one["code"].as_u64().and_then(|code| code.try_into().ok()),
+            })
+        };
+        let answer = self.get(&json!({"ask":"outbox"}))?;
+        list(&answer["outbox"], |one| {
+            Ok(Departing {
+                heading: heading(one)?,
+                recipients: list(&one["recipients"], recipient)?,
+                uncopied: number(one["uncopied"].as_bool())?,
+                untouched: number(one["untouched"].as_bool())?,
+            })
+        })
+    }
+
+    /// Makes a sent message a draft again. Whoever has it already is no recipient any more. False
+    /// while it is being sent, or while nobody knows whether it arrived.
+    pub fn recall(&mut self, draft: i64) -> io::Result<bool> {
+        let answer = self.get(&json!({"ask":"recall","draft":draft}))?;
+        number(answer["undone"].as_bool())
+    }
+
+    /// False if there was nothing to decide.
+    pub fn decide(&mut self, draft: i64, decision: Decision) -> io::Result<bool> {
+        let how = match decision {
+            Decision::Arrived => "sent",
+            Decision::GiveUp => "cancel",
+            Decision::Again => "again",
+        };
+        let answer = self.get(&json!({"ask":"decide","draft":draft,"how":how}))?;
+        number(answer["done"].as_bool())
+    }
+
+    /// Changes how an account sends. `None` leaves it as it is. False if the account is gone.
+    pub fn sender(
+        &mut self,
+        account: u64,
+        name: Option<&str>,
+        copies: Option<bool>,
+    ) -> io::Result<bool> {
+        let question = json!({"ask":"sender","account":account,"name":name,"copies":copies});
+        number(self.get(&question)?["stored"].as_bool())
+    }
+
     /// Waits until the mail is not as it was at `revision`, however long that takes. Needs a
     /// connection of its own.
     pub fn change(&mut self, revision: u64) -> io::Result<u64> {
@@ -452,6 +775,24 @@ mod tests {
             answers.iter().map(answer).collect()
         };
         (Mail(client), thread::spawn(talk))
+    }
+
+    #[test]
+    fn a_refusal_counts_although_the_question_did_not_get_out() {
+        let refused = || {
+            let (client, server) = UnixStream::pair().unwrap();
+            send(&server, &json!({"error":"locked"})).unwrap();
+            Mail(client)
+        };
+        assert_eq!(refused().mailboxes().err().unwrap().to_string(), "locked");
+        assert_eq!(
+            refused().fill(1, 0, b"a").unwrap_err().to_string(),
+            "locked"
+        );
+        // Without an answer, the reason is that it could not be sent.
+        let (client, _) = UnixStream::pair().unwrap();
+        let error = Mail(client).drafts().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

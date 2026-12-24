@@ -9,6 +9,7 @@ mod reading;
 mod session;
 mod smtp;
 mod tls;
+mod writing;
 
 use accounts::Change;
 use aether_ipc::{
@@ -375,8 +376,8 @@ fn serve_mail(listener: &UnixListener, vault: &Vault) {
     std::process::exit(1);
 }
 
-/// `sync` lets stored accounts contact their IMAP or JMAP server. It is off by default until
-/// real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts with that
+/// `sync` lets stored accounts contact their servers, to fetch and to send. It is off by default
+/// until real accounts are supported (ADR-0011). `synthetic` adds the fixture accounts with that
 /// many messages each, for tests.
 fn serve(path: &Path, sync: bool, synthetic: u32) -> io::Result<()> {
     let profile = profile()?;

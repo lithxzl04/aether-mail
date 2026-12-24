@@ -147,7 +147,7 @@ Differences from the text above:
 
 Limits:
 - A failed connection counts as an attempt, so a laptop that stays offline for about a day uses up all 8. The user can then send again. Detecting that the host is offline is left to step 3.
-- An empty queue is checked every 30 s, because no Send command exists yet to wake the task.
+- A new message wakes the task, which then knows when the next one is due. Otherwise it looks every 30 s.
 - Opening is bounded at 5 minutes in total. The transport bounds the content (step 3).
 - A storage error during a step shows as `outbox=storage-error` in status until the next unlock.
 

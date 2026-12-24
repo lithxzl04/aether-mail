@@ -118,3 +118,8 @@ Each step is committed on its own and usable for the next one.
 3. **Window:** writing, replying, drafts, the outbox and taking back.
 4. **Attachments** and forwarding.
 5. **A check** with Dovecot and Stalwart: crash, lock and a broken connection at every point, and each mail arrives exactly once or is shown as unclear.
+
+## Built
+
+1. **Storage** is done: schema v10.
+2. **Daemon** is done: the questions are in [ipc.md](ipc.md#mailsock). Found on the way: a mail that everybody has could be made a draft again, without anybody to send it to. That is refused now.

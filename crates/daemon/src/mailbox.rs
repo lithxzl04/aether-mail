@@ -6,11 +6,12 @@ use crate::{
     hold,
     outbox::{self, Outbox, Step, Transport, since_1970},
     session::Event,
+    writing::Letterhead,
 };
 use aether_core::Scope;
 use aether_storage::{
-    Attachment, Change, Envelope, Error, Goal, Marks, OperationState, Page, Place, Refusal, Store,
-    Wish,
+    Attachment, Change, Envelope, Error, Filed, Goal, Marks, OperationState, Page, Place, Refusal,
+    Store, Wish,
 };
 pub use aether_storage::{Move, Mutation};
 use std::{
@@ -32,7 +33,7 @@ use tokio::{
 
 pub mod imap;
 pub mod jmap;
-mod text;
+pub mod text;
 
 /// Time between looks at an account that is up to date.
 const POLL: Duration = Duration::from_secs(30);
@@ -71,28 +72,32 @@ const WINDOW: usize = if cfg!(test) { 4 } else { 1000 };
 /// Reads spent on a change with an unknown outcome before it is given up (D21, ADR-0019).
 const CHECKS: u32 = 3;
 
-/// What the archive and the trash are called where the server does not mark them, in lower case.
-const NAMES: [(Goal, &[&str]); 2] = [
-    (Goal::Archive, &["archive", "archives"]),
-    (Goal::Trash, &["trash"]),
+/// What some folders are called where the server does not mark them, in lower case, by the role
+/// that they get.
+const NAMES: [(&str, &[&str]); 3] = [
+    ("archive", &["archive", "archives"]),
+    ("trash", &["trash"]),
+    (SENT, &["sent", "sent items", "sent mail", "sent messages"]),
 ];
+/// The role of the folder for sent mail.
+const SENT: &str = "sent";
 /// The archive that Aether creates. It has to be one of the names above.
 const ARCHIVE: &str = "Archive";
 
 /// Gives a mailbox the role that its name stands for, if the server marks none for it. The names
 /// are those at the top level. If several fit, all of them get it, so that nobody picks one.
 fn recognize(found: Vec<(Option<String>, Place)>) -> Vec<Place> {
-    let marked = |goal: &Goal| {
-        let role = Some(goal.role());
-        found.iter().any(|(_, place)| place.role.as_deref() == role)
+    let marked = |role: &str| {
+        let has = |(_, place): &(_, Place)| place.role.as_deref() == Some(role);
+        found.iter().any(has)
     };
-    let open = NAMES.iter().filter(|(goal, _)| !marked(goal));
+    let open = NAMES.iter().filter(|(role, _)| !marked(role));
     let open: Vec<_> = open.collect();
     let places = found.into_iter().map(|(name, mut place)| {
         if let (Some(name), None) = (name, &place.role) {
             let name = name.to_ascii_lowercase();
             let fits = open.iter().find(|(_, names)| names.contains(&&*name));
-            place.role = fits.map(|(goal, _)| goal.role().to_owned());
+            place.role = fits.map(|(role, _)| (*role).to_owned());
         }
         place
     });
@@ -214,6 +219,7 @@ pub struct Parts {
     pub html: Vec<String>,
     pub attachments: Vec<Attachment>,
     pub cut: bool,
+    pub head: Box<Letterhead>,
 }
 
 /// A file inside a message.
@@ -310,6 +316,16 @@ pub trait Mailbox: Send + 'static {
     ) -> impl Future<Output = Result<Option<Piece>, Failure>> + Send {
         async { Ok(None) }
     }
+    /// Keeps a message that the user has sent in the folder for those, marked as read. With `again`
+    /// an earlier try may have done it already. False if the server has no such folder, or several,
+    /// or does not take the message. By default the server does it on its own.
+    fn keep(
+        &mut self,
+        _message: &[u8],
+        _again: bool,
+    ) -> impl Future<Output = Result<bool, Failure>> + Send {
+        async { Ok(false) }
+    }
     /// Forgets the connection and anything read ahead on it, which may belong to a position
     /// that no longer applies. The next call connects again.
     fn disconnect(&mut self);
@@ -390,6 +406,8 @@ fn random() -> u64 {
 #[derive(Default)]
 pub struct Wishes {
     wake: Notify,
+    /// For the task that sends over SMTP: there is a new message in the outbox.
+    pub mail: Notify,
     /// A change waits to be sent.
     changed: AtomicBool,
     /// Messages that were opened before all of their text was there, the last one at the end.
@@ -434,6 +452,12 @@ impl Wishes {
     pub fn change(&self) {
         self.changed.store(true, Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    /// A message was put into the outbox. Its account has one of two tasks for that.
+    pub fn send(&self) {
+        self.mail.notify_one();
+        self.change();
     }
 
     /// Whether a change was queued since the last call.
@@ -503,7 +527,7 @@ pub async fn sync<M: Mailbox, T: Transport>(
         // Share the login serially. A pause on either path precedes the next claim.
         let step = match &mut submission {
             Some((transport, outbox)) => outbox::send_one(account, transport, outbox).await,
-            None => Step::Idle,
+            None => Step::Idle(None),
         };
         let result = match step {
             Step::Locked => return,
@@ -511,19 +535,25 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 mailbox.disconnect();
                 Err(Stop::Server(error))
             }
-            Step::Attempted => {
+            Step::Attempted(_) => {
                 due = Instant::now();
                 round(&db, &mut mailbox, true).await
             }
-            Step::Idle => round(&db, &mut mailbox, Instant::now() >= due).await,
+            Step::Idle(_) => round(&db, &mut mailbox, Instant::now() >= due).await,
+        };
+        // The round has shown that the server answers, so this try is not wasted.
+        let result = match result {
+            Ok(round) => copy(&db, &mut mailbox).await.map(|copied| (round, copied)),
+            Err(stop) => Err(stop),
         };
         let stop = match result {
-            Ok(Round {
-                state,
-                held,
-                moved,
-                folders,
-            }) => {
+            Ok((round, copied)) => {
+                let Round {
+                    state,
+                    held,
+                    moved,
+                    folders,
+                } = round;
                 failures = 0;
                 if let Some(state) = state {
                     texts.folders = folders;
@@ -531,13 +561,14 @@ pub async fn sync<M: Mailbox, T: Transport>(
                     db.show(state).await;
                 }
                 // The message is in another folder now, which should show it soon.
-                if moved {
+                if moved || copied {
                     due = Instant::now();
                 }
-                let next = held.map_or(due, |left| due.min(Instant::now() + left));
-                if !matches!(step, Step::Idle) {
+                let Step::Idle(leaves) = step else {
                     continue;
-                }
+                };
+                let waits = held.into_iter().chain(leaves).min();
+                let next = waits.map_or(due, |left| due.min(Instant::now() + left));
                 match rest(&db, &mut mailbox, &mut texts, &wishes, next).await {
                     Ok(()) => continue,
                     Err(stop) => stop,
@@ -749,6 +780,26 @@ async fn get<M: Mailbox>(
     // Only the opened message is on the screen.
     let event = if opened { Event::Store } else { Event::Quiet };
     db.send(event, keep).await
+}
+
+/// Files the copy of a message that was sent over SMTP. True if one was.
+async fn copy<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<bool, Stop> {
+    let account = db.account;
+    let claimed = db.ask(move |store| store.claim_copy(account)).await?;
+    let Some(filing) = claimed else {
+        return Ok(false);
+    };
+    let kept = call(mailbox.keep(&filing.message, filing.tries > 1)).await;
+    let filed = match kept {
+        Ok(true) => Filed::Yes,
+        Ok(false) => Filed::Never,
+        Err(_) => Filed::NotYet,
+    };
+    if kept.is_err() {
+        mailbox.disconnect();
+    }
+    db.ask(move |store| store.end_copy(&filing, filed)).await?;
+    Ok(kept?)
 }
 
 /// Nothing is sent to the server until the pause is over.

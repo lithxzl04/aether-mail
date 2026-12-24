@@ -20,9 +20,9 @@ serde_json = "=1.0.157"
 # passwords through tracing, which is switched off.
 imap-next = { version = "=0.3.4", default-features = false, features = ["ext_condstore_qresync"] }
 tracing = { version = "0.1", default-features = false, features = ["max_level_off"] }
-# See ADR-0007 for the TLS choices. Without the default features there is no builder,
-# native-tls, connection pool or lookup of the host name.
-lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+# See ADR-0007 for the TLS choices and ADR-0026 for the builder. Without the default features there
+# is no native-tls, connection pool or lookup of the host name.
+lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 # Reads mail (ADR-0022). `cargo audit` does not know its security notices. They are on
 # https://github.com/stalwartlabs/mail-parser/security/advisories.
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }

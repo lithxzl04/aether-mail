@@ -1,10 +1,11 @@
 //! Reads mail with `mail-parser` (ADR-0022). Nothing else uses the library, so it can be replaced
 //! here. `cargo audit` does not know its security notices, see the decision.
 use super::{Body, Parts, label, sender};
+use crate::writing::{Letterhead, Person, origin};
 use aether_storage::{Attachment, Text};
 use mail_parser::{
-    Encoding, Message, MessageParser, MessagePart, PartFlags, PartKind, PartRole,
-    decoders::html::html_to_text,
+    AddressList, Encoding, Message, MessageParser, MessagePart, PartFlags, PartKind, PartRole,
+    TextList, decoders::html::html_to_text,
 };
 use std::{num::NonZeroU32, panic::catch_unwind};
 
@@ -64,7 +65,7 @@ pub fn message(body: Body) -> Option<Text> {
             html: (!html.is_empty()).then(|| shorten(html)),
             cut,
             attachments,
-            origin: Default::default(),
+            origin: origin(&parts.head),
         })
     })
     .ok()
@@ -107,7 +108,32 @@ fn take_apart(bytes: &[u8], cut: bool) -> Option<Parts> {
             .collect(),
         attachments,
         cut: cut_text,
+        head: head(&mail).into(),
     })
+}
+
+fn head(mail: &Message<'_>) -> Letterhead {
+    let people = |list: Option<AddressList<'_>>| -> Vec<Person> {
+        let people = list.iter().flat_map(|list| list.mailboxes());
+        let people = people
+            .filter_map(|one| Some((one.name().unwrap_or("").to_owned(), one.address()?.into())));
+        people.collect()
+    };
+    let ids = |list: Option<TextList<'_>>| -> Vec<String> {
+        list.iter()
+            .flat_map(|l| l.iter())
+            .map(str::to_owned)
+            .collect()
+    };
+    Letterhead {
+        id: mail.message_id().map(str::to_owned),
+        references: ids(mail.references()),
+        in_reply_to: ids(mail.in_reply_to()),
+        reply_to: people(mail.reply_to()),
+        from: people(mail.from()),
+        to: people(mail.to()),
+        cc: people(mail.cc()),
+    }
 }
 
 /// All that is not shown as text. The library's own list leaves out pictures between the texts, as
@@ -135,10 +161,13 @@ fn described(part: &MessagePart<'_>) -> Attachment {
     }
 }
 
+/// Such a sign turns the letters after it around. It can show `gpj.exe` as `exe.jpg`.
+pub fn turns(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Without what has no place in a list.
 pub fn tidy(one: Attachment) -> Attachment {
-    // Such a sign can show `gpj.exe` as `exe.jpg`.
-    let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     Attachment {
         name: line(&label(&one.name.replace(turns, ""))),
         kind: line(&label(&one.kind)),
@@ -356,6 +385,7 @@ pub fn time(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_storage::Origin;
 
     #[test]
     fn names_and_subjects_are_readable() {
@@ -640,12 +670,41 @@ Content-Transfer-Encoding: quoted-printable
     }
 
     #[test]
+    fn what_a_reply_needs_is_kept() {
+        let mail = raw(
+            "From: \"Ann, B.\" <ann@b.test>\nReply-To: list@b.test, =?utf-8?q?J=C3=BC?=\n \
+            <j@b.test>\nTo: team: x@b.test, Y <y@b.test>;, z@b.test\nCc: undisclosed:;\n\
+            Message-ID:\n <id@b.test>\nReferences: <1@b.test>\n\t<2@b.test> <3 4@b.test>\n\
+            In-Reply-To: <2@b.test>\n\nHi\n",
+        );
+        let expected = Origin {
+            id: "id@b.test".into(),
+            references: "1@b.test 2@b.test".into(),
+            author: "list@b.test, Jü <j@b.test>".into(),
+            to: "x@b.test, Y <y@b.test>, z@b.test".into(),
+            cc: String::new(),
+        };
+        assert_eq!(mail.unwrap().origin, expected);
+        let old = raw("From: ann@b.test\nIn-Reply-To: <2@b.test>\n\nHi\n").unwrap();
+        let expected = Origin {
+            references: "2@b.test".into(),
+            author: "ann@b.test".into(),
+            ..Origin::default()
+        };
+        assert_eq!(old.origin, expected);
+        // A lone carriage return in an ID passes the parser (D50).
+        let odd = "From: a@b.test\r\nMessage-ID: <a@b.test\rBcc: x@b.test>\r\n\r\nHi";
+        let odd = message(Body::Raw(odd.into(), false)).unwrap();
+        assert_eq!(odd.origin.id, "");
+    }
+
+    #[test]
     fn what_the_server_took_apart_is_treated_alike() {
         let parts = Parts {
             text: vec![("a\r\nb\0".into(), false), ("<p>c</p>".into(), true)],
             html: vec!["<p>\0</p>".into()],
-            attachments: Vec::new(),
             cut: true,
+            ..Parts::default()
         };
         let found = message(Body::Parts(parts)).unwrap();
         assert_eq!(found.body.trim_end(), "a\nb \nc");

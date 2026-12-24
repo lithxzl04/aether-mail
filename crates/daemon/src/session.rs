@@ -63,7 +63,11 @@ fn write_events(
     let mut dirty = true;
     while !lock.load(Ordering::Acquire) {
         // Submissions go first, so a final reply waits for at most one sync page.
+        let before = store.writes();
         if outbox.step(&mut store) {
+            if store.writes() != before {
+                desk.notify();
+            }
             // A finished message leaves its bytes to clean up.
             dirty = true;
             continue;
@@ -171,7 +175,8 @@ impl Tasks {
 
     /// Sends an account's mail over a login of its own.
     pub fn send(&mut self, account: u64, transport: impl Transport) {
-        let task = outbox::submit(account, transport, self.outbox.clone());
+        let wishes = self.desk.wishes(account);
+        let task = outbox::submit(account, transport, self.outbox.clone(), wishes);
         self.tasks.push(Box::pin(task));
     }
 
@@ -196,29 +201,29 @@ impl Tasks {
     }
 }
 
-/// Makes the tasks of the stored accounts. Opens no connection. Without `tls` no IMAP or JMAP
-/// server is ever contacted.
+/// Makes the tasks of the stored accounts. Opens no connection. Without `tls` no server is ever
+/// contacted, and what the user sends waits in the outbox.
 pub fn connect(
     accounts: Vec<(u64, Account)>,
     tasks: &mut Tasks,
     tls: Option<Arc<ClientConfig>>,
 ) -> aether_storage::Result<()> {
+    let Some(tls) = tls else {
+        return Ok(());
+    };
     for (id, account) in accounts {
         let Account { secret, token, .. } = account;
-        match (account.servers, &tls) {
-            (Servers::Imap { imap, smtp }, Some(tls)) => {
+        match account.servers {
+            Servers::Imap { imap, smtp } => {
                 tasks.sync(id, Imap::new(tls.clone(), imap, secret.clone()));
                 tasks.send(id, Smtp::stored(smtp, secret)?);
             }
-            (Servers::Jmap(server), Some(tls)) => {
+            Servers::Jmap(server) => {
                 let mailbox = Jmap::new(tls.clone(), server, secret, token);
                 let sender = mailbox.sender();
                 tasks.share(id, mailbox, sender);
             }
-            (Servers::Smtp(smtp) | Servers::Imap { smtp, .. }, _) => {
-                tasks.send(id, Smtp::stored(smtp, secret)?);
-            }
-            (Servers::Jmap(_), None) => {}
+            Servers::Smtp(smtp) => tasks.send(id, Smtp::stored(smtp, secret)?),
         }
     }
     Ok(())

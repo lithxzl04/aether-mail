@@ -38,7 +38,7 @@ const FIRST: [&str; 6] = [INBOX, "drafts", "sent", "archive", "junk", TRASH];
 pub fn views(all: Mailboxes) -> Vec<View> {
     let (accounts, mut mailboxes) = (all.accounts, all.mailboxes);
     mailboxes.sort_by_cached_key(|mailbox| {
-        let account = accounts.iter().position(|(id, _)| *id == mailbox.account);
+        let account = accounts.iter().position(|one| one.id == mailbox.account);
         let role = mailbox.role.as_deref();
         let rank = FIRST.iter().position(|first| role == Some(first));
         (
@@ -49,7 +49,7 @@ pub fn views(all: Mailboxes) -> Vec<View> {
         )
     });
     let view = |mailbox: Mailbox| {
-        let account = accounts.iter().find(|(id, _)| *id == mailbox.account);
+        let account = accounts.iter().find(|one| one.id == mailbox.account);
         let role = mailbox.role.as_deref();
         View {
             id: Some(mailbox.id),
@@ -60,7 +60,7 @@ pub fn views(all: Mailboxes) -> Vec<View> {
                 _ => mailbox.name,
             },
             account: match account {
-                Some((_, address)) => address.clone(),
+                Some(account) => account.address.clone(),
                 None => format!("account {}", mailbox.account),
             },
         }
@@ -72,6 +72,7 @@ pub fn views(all: Mailboxes) -> Vec<View> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_ipc::Account;
 
     #[test]
     fn mailboxes_are_listed_by_account_and_use() {
@@ -81,9 +82,15 @@ mod tests {
             name: name.into(),
             role: role.map(str::to_owned),
         };
+        let account = |id, address: &str| Account {
+            id,
+            address: address.into(),
+            name: String::new(),
+            copies: None,
+        };
         let all = Mailboxes {
             revision: 1,
-            accounts: vec![(2, "b@example.test".into()), (1, "a@example.test".into())],
+            accounts: vec![account(2, "b@example.test"), account(1, "a@example.test")],
             mailboxes: vec![
                 mailbox(1, 1, "INBOX", Some("inbox")),
                 mailbox(2, 2, "work", None),

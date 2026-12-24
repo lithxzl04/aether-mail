@@ -21,7 +21,7 @@ fn reply(code: u16) -> Reply {
 }
 
 // The composer supplies a single unfolded Message-ID. Never upload a Bcc header.
-fn message_id(bytes: &[u8]) -> Option<&str> {
+pub fn message_id(bytes: &[u8]) -> Option<&str> {
     let header = &bytes[..bytes.len().min(64 << 10)];
     let end = header.windows(4).position(|part| part == b"\r\n\r\n")?;
     let mut found = None;

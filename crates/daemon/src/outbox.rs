@@ -1,6 +1,10 @@
 //! Sends queued mail: one task per account on the network thread, and the storage thread's
 //! side of each step. See ADR-0007 and .agents/design/submission.md.
-use crate::{hold, mailbox::Failure, session::Event};
+use crate::{
+    hold,
+    mailbox::{Failure, Wishes},
+    session::Event,
+};
 use aether_storage::{Attempt, Ended, Error, Interrupter, Reply, Store};
 use std::{
     collections::BTreeMap,
@@ -10,15 +14,14 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 /// How long a lock waits for the final reply to content that may already have been sent
 /// (ADR-0006: 1–2 s to start with).
 pub const LOCK_GRACE: Duration = Duration::from_secs(2);
 
-/// Time between looks at an empty queue.
-// shortcut: no Send command exists yet. Wake the task from it once it does.
+/// Longest time between looks at the queue. A new message ends the wait.
 const POLL: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
@@ -78,7 +81,8 @@ pub enum Outcome {
 
 /// A step the storage thread must make durable. A dropped answer means the session locked.
 pub enum Request {
-    Claim(u64, oneshot::Sender<Option<Arc<Attempt>>>),
+    /// Without one that is due now, answers when the next one is.
+    Claim(u64, oneshot::Sender<Result<Arc<Attempt>, Option<u64>>>),
     /// Answers whether content may be sent.
     Begin(Arc<Attempt>, Replies, oneshot::Sender<bool>),
     End(Arc<Attempt>, Outcome),
@@ -108,8 +112,10 @@ impl Outbox {
 }
 
 pub enum Step {
-    Idle,
-    Attempted,
+    /// How long until the next message is due, if there is one.
+    Idle(Option<Duration>),
+    /// Whether the server took the message for somebody.
+    Attempted(bool),
     Locked,
     Failed(Failure),
 }
@@ -117,8 +123,12 @@ pub enum Step {
 /// Run at most one attempt. The login owner must honor server pauses before calling this.
 pub async fn send_one<T: Transport>(account: u64, transport: &mut T, outbox: &Outbox) -> Step {
     let attempt = match outbox.ask(|answer| Request::Claim(account, answer)).await {
-        Some(Some(attempt)) => attempt,
-        Some(None) => return Step::Idle,
+        Some(Ok(attempt)) => attempt,
+        Some(Err(due)) => {
+            // At least a second, whatever the clock does.
+            let left = |due: u64| Duration::from_secs(due.saturating_sub(now()).max(1));
+            return Step::Idle(due.map(left));
+        }
         None => return Step::Locked,
     };
     let outcome = match timeout(OPEN_LIMIT, transport.open(&attempt)).await {
@@ -141,18 +151,29 @@ pub async fn send_one<T: Transport>(account: u64, transport: &mut T, outbox: &Ou
         }
         Err(_) => Outcome::NotSent(Vec::new()),
     };
+    let accepted = matches!(outcome, Outcome::Final(reply) if reply.code / 100 == 2);
     outbox.send(Request::End(attempt, outcome));
     transport
         .take_failure()
-        .map_or(Step::Attempted, Step::Failed)
+        .map_or(Step::Attempted(accepted), Step::Failed)
 }
 
 /// A separate SMTP login runs until lock or a refused login.
-pub async fn submit<T: Transport>(account: u64, mut transport: T, outbox: Outbox) {
+pub async fn submit<T: Transport>(
+    account: u64,
+    mut transport: T,
+    outbox: Outbox,
+    wishes: Arc<Wishes>,
+) {
     loop {
         match send_one(account, &mut transport, &outbox).await {
-            Step::Idle => sleep(POLL).await,
-            Step::Attempted => {}
+            Step::Idle(left) => {
+                let most = left.map_or(POLL, |left| left.min(POLL));
+                let _ = timeout(most, wishes.mail.notified()).await;
+            }
+            // Its copy may be missing in the Sent folder.
+            Step::Attempted(true) => wishes.change(),
+            Step::Attempted(false) => {}
             Step::Locked | Step::Failed(_) => return,
         }
     }
@@ -217,10 +238,13 @@ impl Queue {
         };
         let result = match request {
             Request::Claim(account, answer) => {
-                let claimed = store.claim_submission(account, now());
-                let (attempt, result) = match claimed {
-                    Ok(attempt) => (attempt.map(Arc::new), Ok(())),
-                    Err(error) => (None, Err(error)),
+                let mut claim = || match store.claim_submission(account, now())? {
+                    Some(attempt) => Ok(Ok(Arc::new(attempt))),
+                    None => store.next_submission(account).map(Err),
+                };
+                let (attempt, result) = match claim() {
+                    Ok(attempt) => (attempt, Ok(())),
+                    Err(error) => (Err(None), Err(error)),
                 };
                 let _ = answer.send(attempt);
                 result

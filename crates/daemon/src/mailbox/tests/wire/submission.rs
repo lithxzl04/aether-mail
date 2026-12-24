@@ -108,7 +108,7 @@ async fn attempt_step(
     enqueue(bench, account, MESSAGE).await;
     let (mut transport, server) = peer(script).await;
     let step = outbox::send_one(account, &mut transport, &bench.outbox()).await;
-    assert!(matches!(step, Step::Attempted | Step::Failed(_)));
+    assert!(matches!(step, Step::Attempted(_) | Step::Failed(_)));
     let calls = server.await.unwrap();
     bench
         .db(account)

@@ -423,12 +423,13 @@ impl Window {
             let page = &this.accounts;
             page.list.remove_all();
             page.none.set_visible(accounts.is_empty());
-            let lines = accounts.into_iter().filter_map(|(id, address)| {
+            let lines = accounts.into_iter().filter_map(|account| {
+                let address = account.address;
                 let row = row_of(&address, "", &address);
                 page.list.append(&row);
                 let state = row.child()?.last_child().and_downcast()?;
                 Some(Line {
-                    id,
+                    id: account.id,
                     address,
                     state,
                     row,

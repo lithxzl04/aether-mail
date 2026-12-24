@@ -28,6 +28,8 @@ use zeroize::Zeroizing;
 pub(super) type Script = Vec<(&'static str, String)>;
 
 pub(super) const END: &str = "END";
+/// An empty line from the client. An empty command means that it sends nothing.
+const BLANK: &str = "BLANK";
 /// The user `me` with the password `synthetic password`.
 const LOGIN: &str = "AUTHENTICATE PLAIN AG1lAHN5bnRoZXRpYyBwYXNzd29yZA==";
 
@@ -68,7 +70,11 @@ pub(super) fn serve_text(scripts: Vec<Script>) -> (u16, JoinHandle<()>) {
                 } else if !expected.is_empty() {
                     let mut line = String::new();
                     stream.read_line(&mut line).unwrap();
-                    let line = line.trim_end();
+                    let line = if expected == BLANK && line == "\r\n" {
+                        BLANK
+                    } else {
+                        line.trim_end()
+                    };
                     let (sent, command) = line.split_once(' ').unwrap_or((&tag, line));
                     assert_eq!(command, expected);
                     tag = sent.to_owned();
@@ -1394,6 +1400,76 @@ fn a_lost_write_is_read_back_on_a_new_connection() {
         assert_eq!(imap.observe("INBOX", "41/7").await, Err(Failure::Expired));
     });
     server.join().unwrap();
+}
+
+#[test]
+fn the_copy_of_a_sent_message_is_filed_once() {
+    let message = b"Message-ID:<a@b.test>\r\n\r\nHi";
+    let folders = |list: &[&str]| {
+        let mut script = hello(false);
+        let list: String = list.iter().map(|one| format!("* LIST {one}\r\n")).collect();
+        script.push(("LIST \"\" *", format!("{list}TAG OK done\r\n")));
+        script
+    };
+    let one = ["() \"/\" INBOX", "(\\Sent) \"/\" Gesendet"];
+    let append = |answer: &str| {
+        vec![
+            ("APPEND Gesendet (\\Seen) {27}", "+ go\r\n".to_owned()),
+            ("Message-ID:<a@b.test>", String::new()),
+            (BLANK, String::new()),
+            ("Hi", format!("* 4 EXISTS\r\nTAG {answer}\r\n")),
+        ]
+    };
+    let search = |found: &str| {
+        let find = "UID SEARCH HEADER Message-ID <a@b.test>";
+        vec![
+            ("SELECT Gesendet", selected(7, 9, None, "")),
+            (find, format!("* SEARCH{found}\r\nTAG OK done\r\n")),
+        ]
+    };
+    let mut script = folders(&one);
+    script.extend(append("OK [APPENDUID 7 9] done"));
+    // The answer to an earlier try was lost, but not the message.
+    script.extend(search(" 9"));
+    // Or the message too.
+    script.extend(search(""));
+    script.extend(append("OK done"));
+    script.extend(append("NO [UNAVAILABLE] later"));
+    script.extend(append("NO [OVERQUOTA] full"));
+    // It does not even want to see it.
+    let refused = "TAG NO [OVERQUOTA] full\r\n".to_owned();
+    script.push(("APPEND Gesendet (\\Seen) {27}", refused));
+    script.push((END, String::new()));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        imap.folders().await.unwrap();
+        for (again, expected) in [
+            (false, Ok(true)),
+            (true, Ok(true)),
+            (true, Ok(true)),
+            (false, Err(Failure::Interrupted)),
+            (false, Ok(false)),
+            (false, Ok(false)),
+        ] {
+            assert_eq!(imap.keep(message, again).await, expected);
+        }
+    });
+    drop(imap);
+    server.join().unwrap();
+
+    // None, or nobody knows which.
+    let two = ["() \"/\" Sent", "() \"/\" \"Sent Items\""];
+    for list in [&one[..1], &two] {
+        let mut script = folders(list);
+        script.push((END, String::new()));
+        let (mut imap, server) = peer(vec![script]);
+        run(async {
+            imap.folders().await.unwrap();
+            assert_eq!(imap.keep(message, false).await, Ok(false));
+        });
+        drop(imap);
+        server.join().unwrap();
+    }
 }
 
 #[test]

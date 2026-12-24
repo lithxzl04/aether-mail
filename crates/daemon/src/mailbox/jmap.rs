@@ -6,7 +6,10 @@ use super::{
     label, recognize, sender, target,
     text::{self, ATTACHMENTS},
 };
-use crate::tls::{self, CONNECT_LIMIT};
+use crate::{
+    tls::{self, CONNECT_LIMIT},
+    writing::{Letterhead, Person},
+};
 use Failure::{AccessLost, Expired, Interrupted, LoginRefused, Paused, Protocol, Untrusted};
 use aether_storage::{Attachment, Server};
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect, retry};
@@ -20,7 +23,7 @@ use std::{
 use tokio_rustls::rustls::ClientConfig;
 use zeroize::Zeroizing;
 
-mod submission;
+pub mod submission;
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -951,11 +954,32 @@ fn parts(email: &Value) -> Parts {
     let html = values("htmlBody").into_iter().filter(|(_, html)| *html);
     let html = html.map(|(text, _)| text).collect();
     let attachments = enclosed(email).into_iter().map(attachment);
+    let ids = |name: &str| -> Vec<String> {
+        let ids = list(name).filter_map(Value::as_str);
+        ids.map(str::to_owned).collect()
+    };
+    let people = |name: &str| -> Vec<Person> {
+        let people = list(name).filter_map(|one| {
+            let name = one["name"].as_str().unwrap_or("");
+            Some((name.to_owned(), one["email"].as_str()?.to_owned()))
+        });
+        people.collect()
+    };
+    let head = Letterhead {
+        id: ids("messageId").pop(),
+        references: ids("references"),
+        in_reply_to: ids("inReplyTo"),
+        reply_to: people("replyTo"),
+        from: people("from"),
+        to: people("to"),
+        cc: people("cc"),
+    };
     Parts {
         text,
         html,
         attachments: attachments.collect(),
         cut,
+        head: head.into(),
     }
 }
 
@@ -1150,7 +1174,8 @@ impl Mailbox for Jmap {
         for keys in keys.chunks(session.max_get) {
             let args = json!({
                 "ids": keys,
-                "properties": ["id", "bodyValues", "textBody", "htmlBody", "attachments"],
+                "properties": ["id", "bodyValues", "textBody", "htmlBody", "attachments",
+                    "messageId", "references", "inReplyTo", "replyTo", "from", "to", "cc"],
                 "bodyProperties": ["partId", "type", "name", "size"],
                 "fetchTextBodyValues": true,
                 "fetchHTMLBodyValues": true,

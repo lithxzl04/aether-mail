@@ -370,7 +370,8 @@ impl Store {
 
     /// Makes a sent draft a draft again and calls off whatever did not leave. `without` takes the
     /// addresses that accepted the message out of an address line, so that they do not get it
-    /// twice. False while it is being sent, or while it is unknown whether somebody has it.
+    /// twice. False while it is being sent, while it is unknown whether somebody has it, or once
+    /// everybody has it.
     pub fn reopen(
         &mut self,
         draft: i64,
@@ -380,13 +381,14 @@ impl Store {
         let Some((seq, ..)) = sent(&tx, draft)? else {
             return Ok(false);
         };
-        let unclear: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=?
-            AND (sending=1 OR state='unknown'))",
+        let too_late: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM submission_recipient WHERE submission=?1
+            AND (sending=1 OR state='unknown')) OR NOT EXISTS(SELECT 1 FROM submission_recipient
+            WHERE submission=?1 AND state!='accepted')",
             [seq],
             |r| r.get(0),
         )?;
-        if unclear {
+        if too_late {
             return Ok(false);
         }
         let accepted: Vec<String> = tx
@@ -774,6 +776,9 @@ mod tests {
         assert!(store.claim_copy(7).unwrap().is_none());
         outbox::recover(&store.db).unwrap();
         assert!(reader.departing().unwrap()[0].uncopied);
+        // Everybody has it, so there is nobody left to send it to.
+        let same = |line: &str, _: &[String]| line.to_owned();
+        assert_eq!(store.reopen(2, same), Ok(false));
         assert_eq!(store.decide(2, Resolution::Cancel, 6), Ok(true));
         assert_eq!(states(&reader), [Queued, Queued]);
 

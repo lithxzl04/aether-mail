@@ -2,8 +2,9 @@
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
     ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item, Mailbox,
-    Marks, Move, Mutation, PIECE, Piece, Place, Position, Refusal, TEXT_BYTES, Written, label,
-    recognize, target,
+    Marks, Move, Mutation, PIECE, Piece, Place, Position, Refusal, SENT, TEXT_BYTES, Written,
+    jmap::submission::message_id,
+    label, recognize, target,
     text::{self, ATTACHMENTS, Address, Behind, Found, Header, Part, time},
 };
 use crate::{
@@ -20,6 +21,7 @@ use imap_next::{
         command::{Command, CommandBody, FetchModifier, SelectParameter},
         core::{AString, Atom, Vec1},
         extensions::{
+            binary::LiteralOrLiteral8,
             enable::CapabilityEnable,
             uidplus::{UidElement, UidSet},
         },
@@ -27,6 +29,7 @@ use imap_next::{
         flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreResponse, StoreType},
         mailbox::Mailbox as Name,
         response::{Capability, Code, Data, GreetingKind, Status, StatusBody, StatusKind},
+        search::SearchKey,
         secret::Secret,
         sequence::{SeqOrUid, Sequence, SequenceSet},
     },
@@ -793,6 +796,14 @@ impl Connection {
                     Status::Tagged(_) => return Err(Protocol),
                     Status::Bye(_) => return Err(Interrupted),
                 },
+                // The server heard how long a message is, and does not want it.
+                Event::CommandRejected {
+                    status: Status::Tagged(end),
+                    ..
+                } if end.tag.as_ref() == tag => {
+                    self.busy = false;
+                    return Ok(Reply::End(end.body));
+                }
                 _ => return Err(Protocol),
             }
         }
@@ -1370,6 +1381,42 @@ impl Connection {
         }
     }
 
+    /// Whether a folder has a message with this Message-ID.
+    async fn has(&mut self, folder: &str, id: &str) -> Result<bool> {
+        // Anew, because the copy may have arrived after the folder was opened.
+        self.select(folder, None).await?;
+        let name = "Message-ID".try_into().map_err(|_| Protocol)?;
+        let id = id.to_owned().try_into().map_err(|_| Protocol)?;
+        let key = SearchKey::Header(name, id);
+        let mut found = false;
+        let each = |reply| {
+            found |= matches!(reply, Reply::Data(Data::Search(uids, _)) if !uids.is_empty());
+            Ok(())
+        };
+        self.run(CommandBody::search(None, key.into(), true), each)
+            .await?;
+        Ok(found)
+    }
+
+    /// Adds a message that counts as read. False if the server does not take it.
+    async fn append(&mut self, folder: &str, message: &[u8]) -> Result<bool> {
+        let mailbox = Name::try_from(folder.to_owned());
+        let (Ok(mailbox), Ok(message)) = (mailbox, message.to_vec().try_into()) else {
+            return Ok(false);
+        };
+        let append = CommandBody::Append {
+            mailbox,
+            flags: vec![Flag::Seen],
+            date: None,
+            message: LiteralOrLiteral8::Literal(message),
+        };
+        let end = self.end(append).await?;
+        match end.kind {
+            StatusKind::No if passing(end.code.as_ref()) => Err(Interrupted),
+            kind => Ok(kind == StatusKind::Ok),
+        }
+    }
+
     /// Makes the archive. The move itself was not sent yet, so any error leaves it as it was.
     async fn create(&mut self, folder: &str) -> std::result::Result<(), Written> {
         let refused = Err(Written::Refused(Refusal::Unsupported));
@@ -1748,6 +1795,22 @@ impl Mailbox for Imap {
             role: Some(wish.to.role().to_owned()),
         });
         written
+    }
+
+    async fn keep(&mut self, message: &[u8], again: bool) -> Result<bool> {
+        let role = |place: &&Place| place.role.as_deref() == Some(SENT);
+        let mut sent = self.places.iter().filter(role);
+        let (Some(place), None) = (sent.next(), sent.next()) else {
+            return Ok(false);
+        };
+        let folder = place.name.clone();
+        let connection = self.connect().await?;
+        if let (true, Some(id)) = (again, message_id(message))
+            && connection.has(&folder, id).await?
+        {
+            return Ok(true);
+        }
+        connection.append(&folder, message).await
     }
 
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>> {
