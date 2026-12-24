@@ -49,3 +49,5 @@
 [ADR-0024](ADR-0024-first-hosted-account.md) allows the first account at a hosted provider: a new Gmail account without real mail, over IMAP with an app password.
 
 [ADR-0025](ADR-0025-accounts-in-the-window.md) lets the window add and remove accounts through the control socket, with the passphrase each time, and changes the socket rule of ADR-0008.
+
+[ADR-0026](ADR-0026-writing-mail.md) lets the user write mail: drafts only on this computer, any program of the user may send, 10 seconds to take a mail back, `lettre` as the builder, and the profile v10.

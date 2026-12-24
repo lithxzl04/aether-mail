@@ -10,12 +10,11 @@ Nothing is half done and nothing is claimed.
 
 **The Gmail trial has the build of T59** since 2026-12-24, as the user asked. `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. Its daemon was not running then. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
-**The biggest thing that is missing** is writing mail (backlog J). The [proposal](design/writing-mail.md) is written and waits for the user's answers to its four questions. Do not build any of it before.
+**The biggest thing that is missing** is writing mail (backlog J). The [design](design/writing-mail.md) is approved ([ADR-0026](decisions/ADR-0026-writing-mail.md)) and built in five steps. Its last section says which are done.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
-- the [proposal for writing mail](design/writing-mail.md) (backlog J)
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
 - a new Gmail account without real mail, to try stars, moves and deletions
 - who owns the OAuth registration

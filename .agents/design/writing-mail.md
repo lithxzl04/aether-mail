@@ -1,6 +1,6 @@
-# Writing mail • proposal • 2026-12-24
+# Writing mail • 2026-12-24
 
-**Not approved yet.** Nothing of it is built. It adds the missing half of backlog J: new mail, replies, forwarding, drafts and a view of what is being sent. The queue behind it is [done](submission.md) and stays as it is. It needs three small packages, a new profile version (v10) and new questions on [mail.sock](ipc.md#mailsock).
+Approved as recommended ([ADR-0026](../decisions/ADR-0026-writing-mail.md)). It adds the missing half of backlog J: new mail, replies, forwarding, drafts and a view of what is being sent. The queue behind it is [done](submission.md) and stays as it is. It needs three small packages, a new profile version (v10) and new questions on [mail.sock](ipc.md#mailsock).
 
 ## Problem
 
