@@ -45,3 +45,5 @@
 [ADR-0022](ADR-0022-message-text.md) has `mail-parser` read the text of messages, keeps the text of all mail and the HTML of the last 90 days, and changes the profile to v9.
 
 [ADR-0023](ADR-0023-saving-attachments.md) has the window save attachments into the download folder, fetched by the daemon in pieces, and lets the login of a Fastmail account go to Fastmail's download domain.
+
+[ADR-0024](ADR-0024-first-hosted-account.md) allows the first account at a hosted provider: a new Gmail account without real mail, over IMAP with an app password.
