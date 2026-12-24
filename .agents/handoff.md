@@ -8,7 +8,7 @@ Nothing is half done and nothing is claimed.
 
 **Done last:** accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Before that, everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
-**The Gmail trial still uses the build from before T59.** `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
+**The Gmail trial has the build of T59** since 2026-12-24, as the user asked. `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. Its daemon was not running then. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
 **The biggest thing that is missing** is writing mail (backlog J). It needs a design and the user's approval first.
 
