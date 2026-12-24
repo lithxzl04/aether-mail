@@ -1,5 +1,7 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
+mod accounts;
+
 use crate::{
     command::{ATTACHMENTS, COMMANDS, Command, FORMAT, Place, STOP},
     html,
@@ -8,6 +10,7 @@ use crate::{
     saving::{self, Download, patiently, short, why},
     show,
 };
+use accounts::Accounts;
 use aether_ipc::{
     ARCHIVE, Attachment, File, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED,
     STATUS, State, Stopper, Text, UNLOCK, control, endpoint,
@@ -42,7 +45,7 @@ type Shared = Arc<Mutex<Mail>>;
 
 pub struct Window {
     window: gtk::ApplicationWindow,
-    /// `start`, `mailboxes`, `list`, `message` or `files`.
+    /// `start`, `mailboxes`, `accounts`, `form`, `list`, `message` or `files`.
     pages: gtk::Stack,
     title: gtk::Label,
     pass: gtk::PasswordEntry,
@@ -119,6 +122,7 @@ pub struct Window {
     fetching: RefCell<Option<Stopper>>,
     /// How far it is, for the bottom line.
     progress: RefCell<String>,
+    accounts: Accounts,
 }
 
 async fn elsewhere<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -370,6 +374,7 @@ impl Window {
             saving: Cell::new(false),
             fetching: RefCell::default(),
             progress: RefCell::default(),
+            accounts: Accounts::new(),
         });
         this.arrange();
         this.connect();
@@ -412,6 +417,8 @@ impl Window {
 
         self.pages.add_named(&start, Some("start"));
         self.pages.add_named(&mailboxes, Some("mailboxes"));
+        self.pages.add_named(&self.accounts.page, Some("accounts"));
+        self.pages.add_named(&self.accounts.form, Some("form"));
         self.pages.add_named(&list, Some("list"));
         self.pages.add_named(&self.message, Some("message"));
         let files = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -551,6 +558,8 @@ impl Window {
             }
         });
 
+        self.accounts.connect(self);
+
         let keys = gtk::ShortcutController::new();
         // Before the mail, because a field in it can take the focus by itself and with it every key.
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -601,6 +610,8 @@ impl Window {
     fn place(&self) -> Option<Place> {
         match self.pages.visible_child_name().as_deref() {
             Some("mailboxes") => Some(Place::Mailboxes),
+            Some("accounts") => Some(Place::Accounts),
+            Some("form") => Some(Place::Form),
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
             Some("files") => Some(Place::Files),
@@ -776,7 +787,10 @@ impl Window {
                 glib::spawn_future_local(async move {
                     // It ends with an error in any case.
                     let _ = this.follow(&mail, changes, order.revision).await;
-                    this.forget();
+                    // Otherwise that was done already, and this could be another session.
+                    if this.is_current(&mail) {
+                        this.forget();
+                    }
                     this.look();
                 });
             }
@@ -944,7 +958,9 @@ impl Window {
         self.turn_view(View::inboxes());
         self.order.set(Vec::new());
         self.show_refused(Refused::default());
+        self.accounts.forget();
         self.start("Aether is locked", "", true);
+        self.show_changing();
     }
 
     fn close(&self) {

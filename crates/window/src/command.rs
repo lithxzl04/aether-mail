@@ -6,6 +6,9 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
     Mailboxes,
+    Accounts,
+    /// Adds or removes an account. Most keys write into its fields.
+    Form,
     List,
     Message,
     /// The attachments of a message.
@@ -81,6 +84,7 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Mailboxes, "j", "next", |w| w.go_mailbox(1)),
     on(Place::Mailboxes, "k", "previous", |w| w.go_mailbox(-1)),
     on(Place::Mailboxes, "l|o", "open", |w| w.open_mailbox()),
+    on(Place::Mailboxes, "a", "accounts", Window::show_accounts).button("Accounts"),
     on(Place::Mailboxes, "g", "first", |w| w.go_mailbox(i32::MIN)),
     on(Place::Mailboxes, "<Shift>g", "last", |w| {
         w.go_mailbox(i32::MAX);
@@ -88,6 +92,19 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Mailboxes, "<Control>l", "lock", Window::lock).button("Lock"),
     // At the end, because it comes and goes. It must not move the others.
     on(Place::Mailboxes, "x", "", Window::stop).button(STOP),
+    on(Place::Accounts, "h|q|Escape", "back", |w| w.back()).button("Back"),
+    on(Place::Accounts, "a", "add", |w| w.add_account()).button("Add"),
+    on(Place::Accounts, "d", "remove", Window::remove_account).button("Remove"),
+    on(Place::Accounts, "j", "next", |w| w.go_account(1)),
+    on(Place::Accounts, "k", "previous", |w| w.go_account(-1)),
+    on(Place::Accounts, "g", "first", |w| w.go_account(i32::MIN)),
+    on(Place::Accounts, "<Shift>g", "last", |w| {
+        w.go_account(i32::MAX);
+    }),
+    on(Place::Accounts, "<Control>l", "lock", Window::lock).button("Lock"),
+    on(Place::Accounts, "x", "", Window::stop).button(STOP),
+    on(Place::Form, "Escape", "back", |w| w.leave_form()).button("Back"),
+    on(Place::Form, "<Control>l", "lock", Window::lock).button("Lock"),
     on(Place::List, "j", "next", |w| w.go(1)),
     on(Place::List, "k", "previous", |w| w.go(-1)),
     on(Place::List, "l|o", "open", |w| w.open_selected()),
