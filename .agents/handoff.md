@@ -4,7 +4,7 @@
 
 Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to 63c5ede, on 2026-12-24, as the user asked. Writing mail is only committed here. Ask before the next push. A normal push is enough.
+**Pushed:** everything up to and with writing mail, on 2026-12-25, as the user asked. The user then said to stop for now, so nothing new was started. Ask before the next push. A normal push is enough.
 
 **Done last:** writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
