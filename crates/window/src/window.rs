@@ -1,7 +1,7 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 use crate::{
-    command::{COMMANDS, Command, Place},
+    command::{ATTACHMENTS, COMMANDS, Command, FORMAT, Place, STOP},
     html,
     list::{Entry, Order, follow},
     places::{View, views},
@@ -31,6 +31,8 @@ const ROWS: usize = 200;
 const MAILBOXES: usize = 100;
 /// Where a message goes that is deleted for good.
 pub const NOWHERE: &str = "nowhere";
+/// The mouse waits this long after another page came. GTK takes two clicks within it as one.
+const TWICE: Duration = Duration::from_millis(400);
 /// How long a sentence stays in place of the key hints.
 const SAID: Duration = Duration::from_secs(10);
 /// How long WebKit may take to draw a mail. Some need all the memory there is, or never end.
@@ -74,6 +76,11 @@ pub struct Window {
     /// Whether the user wants HTML where there is some.
     formatted: Cell<bool>,
     hints: gtk::Label,
+    /// What the mouse can do on this page. All buttons are always in it, and most are hidden.
+    bar: gtk::FlowBox,
+    buttons: RefCell<Vec<(&'static Command, gtk::Button)>>,
+    /// Whether the open message has HTML.
+    has_html: Cell<bool>,
     /// How many sentences were shown there.
     said: Cell<u32>,
     /// Says how many changes were refused, and has a button to hide it.
@@ -297,7 +304,6 @@ impl Window {
             again: gtk::Button::builder()
                 .label("Try again")
                 .halign(gtk::Align::Center)
-                .visible(false)
                 .build(),
             problem: gtk::Label::builder()
                 .css_classes(["error"])
@@ -330,6 +336,17 @@ impl Window {
             drawn: RefCell::default(),
             formatted: Cell::new(true),
             hints: label("hints"),
+            // In a narrow window the buttons need more than one line.
+            bar: gtk::FlowBox::builder()
+                .accessible_role(gtk::AccessibleRole::Toolbar)
+                .selection_mode(gtk::SelectionMode::None)
+                .max_children_per_line(COMMANDS.len() as u32)
+                .column_spacing(6)
+                .row_spacing(6)
+                .halign(gtk::Align::Start)
+                .build(),
+            buttons: RefCell::default(),
+            has_html: Cell::new(false),
             said: Cell::new(0),
             notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             notice_text: label("notice-text"),
@@ -403,6 +420,8 @@ impl Window {
         self.pages.add_named(&files, Some("files"));
         let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
         self.pages.set_vexpand(true);
+        self.bar.add_css_class("bar");
+        all.append(&self.bar);
         all.append(&self.pages);
         self.notice.add_css_class("notice");
         self.notice.set_visible(false);
@@ -428,12 +447,34 @@ impl Window {
 
     fn connect(self: &Rc<Self>) {
         let factory = gtk::SignalListItemFactory::new();
-        factory.connect_setup(|_, item| {
+        let this = Rc::downgrade(self);
+        let weak = this.clone();
+        factory.connect_setup(move |_, item| {
             if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-                item.set_child(Some(&line()));
+                let line = line();
+                let click = gtk::GestureClick::new();
+                let (weak, clicked) = (weak.clone(), item.downgrade());
+                // GTK could open with one click too, but then the selection follows the pointer,
+                // and `d` would delete whatever is below it.
+                click.connect_released(move |click, times, x, y| {
+                    if let (Some(this), Some(item), Some(line)) =
+                        (weak.upgrade(), clicked.upgrade(), click.widget())
+                        && times == 1
+                        && line.contains(x, y)
+                    {
+                        this.selection.set_selected(item.position());
+                        let star = line.first_child();
+                        let star = star.is_some_and(|star| x < f64::from(star.width()));
+                        match star {
+                            true => this.mark(STARRED, None),
+                            false => this.open_selected(),
+                        }
+                    }
+                });
+                line.add_controller(click);
+                item.set_child(Some(&line));
             }
         });
-        let this = Rc::downgrade(self);
         let weak = this.clone();
         factory.connect_bind(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>();
@@ -471,6 +512,8 @@ impl Window {
             }
         });
         let weak = this.clone();
+        // Or a click would put a file on the disk that was only looked at.
+        self.file_list.set_activate_on_single_click(false);
         self.file_list.connect_row_activated(move |_, _| {
             if let Some(this) = weak.upgrade() {
                 this.save_selected();
@@ -485,7 +528,10 @@ impl Window {
         let weak = this.clone();
         self.again.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.look();
+                match this.pass.is_visible() {
+                    true => this.unlock(),
+                    false => this.look(),
+                }
             }
         });
         let weak = this.clone();
@@ -521,6 +567,26 @@ impl Window {
             keys.add_shortcut(gtk::Shortcut::new(trigger, Some(run)));
         }
         self.window.add_controller(keys);
+        for command in COMMANDS.iter().filter(|c| !c.button.is_empty()) {
+            let button = gtk::Button::with_label(command.button);
+            // The selection keeps the focus, so keys go on working after a click.
+            button.set_focus_on_click(false);
+            button.set_tooltip_text(self.key(command).as_deref());
+            let weak = this.clone();
+            button.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    (command.run)(&this);
+                }
+            });
+            // GTK would make one that can have the focus too, so Tab would stop twice.
+            let place = gtk::FlowBoxChild::builder()
+                .accessible_role(gtk::AccessibleRole::Generic)
+                .focusable(false)
+                .child(&button)
+                .build();
+            self.bar.append(&place);
+            self.buttons.borrow_mut().push((command, button));
+        }
         // The window has to stay as long as GTK shows it. Not until `destroy`, which only comes once
         // nobody holds it any more.
         let this = RefCell::new(Some(self.clone()));
@@ -550,17 +616,42 @@ impl Window {
     }
 
     fn turn_to(&self, page: &str) {
+        let turned = self.pages.visible_child_name().as_deref() != Some(page);
         self.pages.set_visible_child_name(page);
+        // Or the second half of a double-click would hit what is there now, such as a message
+        // that is then marked as read.
+        if let (true, Some(all)) = (turned, self.window.child()) {
+            all.set_can_target(false);
+            glib::timeout_add_local_once(TWICE, move || all.set_can_target(true));
+        }
         self.show_hints();
     }
 
+    /// The first key of a command, as the keyboard names it.
+    fn key(&self, command: &Command) -> Option<String> {
+        let key = gtk::ShortcutTrigger::parse_string(command.keys.split('|').next()?)?;
+        Some(key.to_label(&WidgetExt::display(&self.window)).into())
+    }
+
+    fn show_bar(&self) {
+        for (command, button) in &*self.buttons.borrow() {
+            let useful = match command.button {
+                STOP => !self.progress.borrow().is_empty(),
+                // More may be found on the server.
+                ATTACHMENTS => self.partial.get() || !self.known.borrow().is_empty(),
+                FORMAT => self.has_html.get(),
+                _ => true,
+            };
+            if let Some(place) = button.parent() {
+                place.set_visible(useful && self.takes(command));
+            }
+        }
+        self.bar.set_visible(self.place().is_some());
+    }
+
     fn show_hints(&self) {
-        let display = WidgetExt::display(&self.window);
-        let hint = |command: &Command| {
-            let key = command.keys.split('|').next()?;
-            let key = gtk::ShortcutTrigger::parse_string(key)?.to_label(&display);
-            Some(format!("{key} {}", command.label))
-        };
+        self.show_bar();
+        let hint = |command: &Command| Some(format!("{} {}", self.key(command)?, command.label));
         let commands = COMMANDS.iter();
         let commands = commands.filter(|c| self.takes(c) && !c.label.is_empty());
         let progress = self.progress.borrow().clone();
@@ -580,7 +671,8 @@ impl Window {
         self.problem.set_text(problem);
         self.pass.set_visible(locked);
         self.pass.set_sensitive(true);
-        self.again.set_visible(!locked);
+        self.again
+            .set_label(if locked { "Unlock" } else { "Try again" });
         self.turn_to("start");
         match locked {
             true => self.pass.grab_focus(),
@@ -1089,6 +1181,7 @@ impl Window {
 
     /// Shows a sentence in place of the key hints for a while.
     fn say(self: &Rc<Self>, text: &str) {
+        self.show_bar();
         self.hints.set_text(text);
         self.hints.add_css_class("said");
         self.announce(text);
@@ -1362,6 +1455,8 @@ impl Window {
         let Found { row, text, .. } = found;
         self.partial.set(found.partial);
         self.known.replace(text.attachments.clone());
+        self.has_html.set(text.html);
+        self.show_bar();
         // Before the text is there, IMAP gives nothing but the subject, which is above already.
         let known = text.state == State::Waiting || text.state == State::Unreadable;
         let body = match &*text.text {
@@ -1577,6 +1672,7 @@ impl Window {
             let written = glib::format_size(written);
             self.progress
                 .replace(format!("Saving {name}, {written}{size}   x stop"));
+            self.show_bar();
             // A sentence stays for its time.
             if !self.hints.has_css_class("said") {
                 self.show_hints();
