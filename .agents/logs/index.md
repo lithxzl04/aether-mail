@@ -644,4 +644,4 @@ T64 • 2026-12-26 • The [new look](../design/user-interface.md#the-look) of t
 
 **Mistakes of the trial:** two runs looked at old pictures, because zsh did not overwrite a log and the run never started. `wtype` sends a capital letter without Shift, so `Shift+S` seemed broken. The trials now hold Shift.
 
-Not covered: a real screen, Orca itself, and the new window at Gmail.
+The user then opened it on the real screen with the Gmail account and said that it works. Not covered: Orca itself.

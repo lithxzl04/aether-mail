@@ -2,13 +2,13 @@
 
 ## Start here
 
-**The new look of the window is on the local branch `nicer-window`,** complete and not pushed ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)). The user has asked for it and has not seen it on their own screen yet. Nothing else is half done.
+**The new look of the window is on the branch `nicer-window`,** complete and pushed on 2026-12-26, as the user asked ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)). It is not merged into `master`, which is for the user to do or to ask for. Nothing else is half done.
 
-**The Gmail trial still has the old window.** It gets the new one only when the user says so, and needs `gmail.sh stop` and `start` by the user then, because the daemon changed too. An old daemon ignores the chosen order.
+**The Gmail trial has the new window** since 2026-12-26, and the user said that it works. `.cargo/gmail-trial/aether` links to that build, and `aether-t63` to the one before. To go back, link `aether` to that one again. The user then runs `gmail.sh stop` and opens Aether.
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 
-**Pushed:** everything up to and with the [Gmail trial](research/protocol-trials.md#d53--changes-and-sending-at-gmail) (6f21080), on 2026-12-26, as the user asked. Ask before the next push. A normal push is enough. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
+**Pushed to `master`:** everything up to and with the [Gmail trial](research/protocol-trials.md#d53--changes-and-sending-at-gmail) (6f21080), on 2026-12-26, as the user asked. Ask before the next push. A normal push is enough. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
 
 **Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
 
@@ -16,7 +16,7 @@
 
 `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
-**The Gmail account may now be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
+**The Gmail account may now be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether-t63` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
