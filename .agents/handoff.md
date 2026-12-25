@@ -4,7 +4,7 @@
 
 **The new look of the window is on the branch `nicer-window`,** complete and pushed on 2026-12-26, as the user asked ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)). It is not merged into `master`, which is for the user to do or to ask for. Nothing else is half done.
 
-**The Gmail trial has the new window** since 2026-12-26, and the user said that it works. `.cargo/gmail-trial/aether` links to that build, and `aether-t63` to the one before. To go back, link `aether` to that one again. The user then runs `gmail.sh stop` and opens Aether.
+**The Gmail trial has the new window** since 2026-12-26, and the user said that it works. The user added a second Gmail account of their own on the same day. The rules of [ADR-0024](decisions/ADR-0024-first-hosted-account.md) count for both, and `try.py` is only for the first. `.cargo/gmail-trial/aether` links to that build, and `aether-t63` to the one with the old window. To go back, link `aether` to that one again. The user then runs `gmail.sh stop` and opens Aether.
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 

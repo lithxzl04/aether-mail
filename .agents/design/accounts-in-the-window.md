@@ -50,7 +50,7 @@ The terminal and the socket use the same code for the checks and the change.
 ## In the window
 
 - **`a` on the page with the mailboxes shows the accounts,** each with its state in words. While this page is open the window asks for the status every 2 seconds, because a refused login changes nothing in the profile that could tell it.
-- **`a` there adds one.** The form has IMAP with SMTP, JMAP with a password and JMAP with a token. A user name that is left out is the address.
+- **`a` there adds one.** The form has IMAP with SMTP, JMAP with a password and JMAP with a token. A user name that is left out is the address. An address at `gmail.com` or `googlemail.com` fills in the servers if both are empty, and another address takes them out again. What somebody typed stays.
 - **`d` removes the selected one.** It says what is lost and asks for the passphrase, which is the confirmation.
 - **A lock empties the form.** The passphrase is dropped after every try.
 - The daemon gets one more state, `fetching`, from the first answer about the folders until everything is here. So a new account shows that its login worked long before a large mailbox is complete.

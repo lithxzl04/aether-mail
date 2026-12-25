@@ -645,3 +645,14 @@ T64 • 2026-12-26 • The [new look](../design/user-interface.md#the-look) of t
 **Mistakes of the trial:** two runs looked at old pictures, because zsh did not overwrite a log and the run never started. `wtype` sends a capital letter without Shift, so `Shift+S` seemed broken. The trials now hold Shift.
 
 The user then opened it on the real screen with the Gmail account and said that it works. Not covered: Orca itself.
+
+T65 • 2026-12-26 • What the user met when adding a second Gmail account in the [new window](../design/user-interface.md#the-look): a list at the side that was too long, and a form that did not say which passphrase it wants.
+
+- **Accounts fold** at the side, one is open at most. The user chose this over hiding the folders of Gmail and over one list for all accounts.
+- **The form** fills in the servers of Gmail, asks for "Your Aether passphrase (the one you unlock with)", and says "that is not your Aether passphrase" instead of "wrong passphrase or damaged profile". The user had taken that for a bug. A passphrase with every printable sign worked in the form and on the start page, so no key is lost there.
+- fmt, clippy and all 250 tests passed, one of them new, one more ignored as before. `nix flake check` passed in 19 minutes.
+- Tried on the invisible screen with two invented accounts, by keys and by mouse, with one real one at a local Dovecot, and the form without a network.
+
+**Mistake of the trial:** two runs failed because `nix flake check` was compiling at the same time. The trials type at a fixed speed, so nothing else may run beside them. They passed afterwards with the package that the check had built.
+
+Two Gmail accounts sync beside each other in one profile, as the accounts page of the user shows.
