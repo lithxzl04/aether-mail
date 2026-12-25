@@ -1,4 +1,6 @@
-# Handoff • 2026-12-24
+# Handoff • 2026-12-25
+
+Claimed • Claude in a cloud session • [new mail without the wait](design/new-mail.md) • crates/daemon/src/mailbox*, its tests, and the notes about it • 2026-12-25 11:50 UTC
 
 ## Start here
 

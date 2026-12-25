@@ -22,7 +22,7 @@ Settled with the user while building step 5: `aetherd serve` contacts no IMAP or
 
 ## Consequences
 
-- No approval of real accounts, OAuth, push or message bodies.
+- No approval of real accounts, OAuth, push or message bodies. Push was approved later in [ADR-0027](ADR-0027-new-mail.md).
 - The migration took 7 s for a 153 MB profile (T31). `aetherd unlock` stops waiting after 15 s, so a profile of several hundred MB would report an error although the daemon finishes the work.
 - An older Aether refuses a v7 profile.
 
