@@ -1,7 +1,7 @@
 use aether_core::Scope;
 use aether_ipc::{
     ADD, ARCHIVE, Decision, INBOX, Mail, Mailbox, Moved, REMOVE, Reply, Row, SEEN, STARRED, Sent,
-    State, TRASH, Typed, control, lines,
+    Sort, State, TRASH, Typed, control, lines,
 };
 use aether_storage::{Error, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
@@ -224,7 +224,7 @@ fn mail_is_read_until_the_next_lock() {
         let mailboxes = mail.mailboxes().unwrap().mailboxes;
         let inbox = |b: &&Mailbox| b.role.as_deref() == Some("inbox");
         let ids: Vec<_> = mailboxes.iter().filter(inbox).map(|b| b.id).collect();
-        let order = mail.order(&ids).unwrap();
+        let order = mail.order(&ids, Sort::Newest).unwrap();
         // Both have 300 messages and send them in pages.
         if order.messages.len() == 600 {
             inboxes = ids;
@@ -267,7 +267,7 @@ fn mail_is_read_until_the_next_lock() {
 
     // A move hides the message at once, and is not sent for some seconds.
     let listed = |mail: &mut Mail, row: &Row| {
-        let order = mail.order(&inboxes).unwrap();
+        let order = mail.order(&inboxes, Sort::Newest).unwrap();
         order.messages.contains(&row.id)
     };
     assert_eq!(mail.relocate(&rows[7], TRASH).unwrap(), Moved::Stored);

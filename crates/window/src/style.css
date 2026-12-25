@@ -1,42 +1,67 @@
-/* Gruvbox by Pavel Pertsev (MIT). Everything below uses only these names. */
-@define-color surface #282828;
-@define-color raised #3c3836;
-@define-color text #ebdbb2;
-@define-color quiet #a89984;
-@define-color accent #fabd2f;
-@define-color on-accent #282828;
-@define-color error #fb4934;
+/* Flat and dark. Everything below uses only these names. */
+@define-color surface #141414;
+@define-color raised #1c1c1e;
+@define-color line #2b2b2e;
+@define-color text #ececee;
+@define-color quiet #9d9da5;
+@define-color accent #7cb0ff;
+@define-color on-accent #0b1526;
+@define-color error #ff7b72;
 
 window, listview, list, textview, textview text { background: @surface; color: @text; }
-list row { min-height: 26px; padding: 0 12px; border-radius: 0; }
+list row { min-height: 34px; padding: 0 12px; border-radius: 0; }
 /* The line itself has the space at its sides, so that a click there counts too. */
 listview row { padding: 0; border-radius: 0; }
-listview row > box { min-height: 26px; padding: 0 12px; }
+listview row > box { min-height: 34px; padding: 0 16px; }
 listview row:hover, list row:hover { background: @raised; }
-listview row:selected, list row:selected { background: @accent; color: @on-accent; }
-listview row:focus-visible, list row:focus-visible { outline: 2px solid @text; outline-offset: -2px; }
-.letter { padding: 4px 0; }
-.unread { font-weight: bold; }
-.quiet, .hints { color: @quiet; }
-.star { color: @accent; }
-row:selected .quiet, row:selected .star { color: @on-accent; }
-.hints, .notice { background: @raised; padding: 3px 12px; }
+listview row:selected, list row:selected { background: alpha(@accent, 0.16); color: @text; box-shadow: inset 3px 0 @accent; }
+listview row:focus-visible, list row:focus-visible { outline: 1px solid alpha(@accent, 0.6); outline-offset: -1px; }
+/* What was read steps back. */
+listview .sender, listview .title-line { color: @quiet; }
+.unread, listview .unread { color: @text; font-weight: bold; }
+.quiet, .hints, listview .quiet.unread { color: @quiet; }
+row:selected .quiet, listview row:selected label { color: @text; }
+listview label.star { color: alpha(@quiet, 0.45); font-weight: normal; }
+listview label.star.starred { color: @accent; }
+.letter { padding: 6px 0; }
+
+.side { background: @raised; padding: 10px 8px; border-right: 1px solid @line; }
+.side list, .side list row { background: none; }
+.side list row { min-height: 30px; padding: 0 10px; border-radius: 6px; }
+.side list row:hover { background: alpha(@text, 0.05); }
+.side list row:selected { background: alpha(@accent, 0.18); box-shadow: none; }
+.side image { color: @quiet; }
+.side row:selected image { color: @accent; }
+.group { color: @quiet; font-size: 0.85em; padding: 14px 10px 4px 10px; }
+
+.bar { padding: 7px 12px; min-height: 34px; border-bottom: 1px solid @line; }
+.bar .apart { margin-left: 14px; }
+.heading { font-weight: bold; font-size: 1.1em; padding: 0 4px; }
 .hints.said { color: @text; }
-.heading { padding: 6px 12px; font-weight: bold; background: @raised; }
-.header { padding: 12px; background: @raised; }
-.about { padding: 12px 12px 0 12px; color: @accent; }
-.subject { font-size: 1.2em; font-weight: bold; }
+.notice { background: @raised; border-top: 1px solid @line; padding: 6px 16px; }
+.header { padding: 18px 24px 14px 24px; border-bottom: 1px solid @line; }
+.about { padding: 14px 24px 0 24px; color: @accent; }
+.subject { font-size: 1.35em; font-weight: bold; }
 .title { font-size: 1.4em; font-weight: bold; }
 .error { color: @error; }
-.form { padding: 12px; min-width: 440px; }
-.bar { padding: 6px 12px; }
-.bar > flowboxchild { padding: 0; }
-entry, passwordentry, button { background: @raised; color: @text; }
-button { min-height: 22px; padding: 2px 10px; border: 1px solid alpha(@quiet, 0.4); box-shadow: none; }
+.form { padding: 24px 16px; min-width: 400px; }
+.keys { padding: 18px; }
+.keys > flowboxchild { padding: 6px 12px 18px 12px; }
+textview { padding: 18px 24px; }
+
+entry, passwordentry { background: @raised; color: @text; min-height: 32px; border: 1px solid @line; box-shadow: none; }
+entry:focus-within, passwordentry:focus-within { outline: 2px solid @accent; }
+button { background: @raised; color: @text; min-height: 24px; padding: 3px 12px; border: 1px solid @line; border-radius: 6px; box-shadow: none; }
+button:hover { background: @line; }
+button:active { background: alpha(@accent, 0.3); }
+button:focus-visible { outline: 2px solid @accent; }
+button.main { background: @accent; border-color: @accent; color: @on-accent; font-weight: bold; }
+button.main:hover { background: shade(@accent, 1.08); }
+/* With an icon instead of words they need no frame. */
+button.image-button { padding: 3px 7px; }
+button.image-button:not(.main) { background: none; border-color: transparent; color: @quiet; }
+button.image-button:not(.main):hover { background: @line; color: @text; }
+dropdown > button { background: none; }
+popover > contents { background: @raised; color: @text; border: 1px solid @line; }
 check, radio { background: @raised; border: 1px solid @quiet; }
 check:checked, radio:checked { background: @accent; color: @on-accent; }
-button:hover { background: @surface; border-color: @quiet; }
-button:active { background: @accent; color: @on-accent; }
-button:focus-visible { outline: 2px solid @accent; }
-entry:focus-within, passwordentry:focus-within { outline: 2px solid @accent; }
-textview { padding: 12px; }

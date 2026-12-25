@@ -5,9 +5,9 @@ mod letters;
 mod writing;
 
 use crate::{
-    command::{ATTACHMENTS, COMMANDS, Command, FORMAT, Place, STOP},
+    command::{ATTACHMENTS, COMMANDS, Command, FORMAT, MAILBOXES as OPEN_SIDE, Place, WRITE},
     html,
-    list::{Entry, Order, follow},
+    list::{Entry, Order, follow, settle},
     places::{View, views},
     saving::{self, Download, patiently, short, why},
     show,
@@ -15,7 +15,7 @@ use crate::{
 use accounts::Accounts;
 use aether_ipc::{
     ARCHIVE, Attachment, File, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED,
-    STATUS, State, Stopper, Text, UNLOCK, control, endpoint,
+    STATUS, Sort, State, Stopper, Text, UNLOCK, control, endpoint, name,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use letters::{Letters, stuck};
@@ -45,6 +45,32 @@ const SAID: Duration = Duration::from_secs(10);
 /// How long WebKit may take to draw a mail. Some need all the memory there is, or never end.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// Below this width the mailboxes and the page do not fit beside each other.
+const NARROW: i32 = 800;
+/// Below this one the buttons need a line of their own.
+const CRAMPED: i32 = 660;
+/// How wide the mailboxes are, and how wide a line of text may get.
+const SIDE: i32 = 220;
+const LINE: i32 = 840;
+/// The orders of the list, as the menu above it names them.
+const SORTS: [(Sort, &str); 4] = [
+    (Sort::Newest, "Newest first"),
+    (Sort::Unread, "Unread first"),
+    (Sort::Sender, "By sender"),
+    (Sort::Subject, "By subject"),
+];
+/// The pages whose keys are listed.
+const EXPLAINED: [(Place, &str); 8] = [
+    (Place::List, "Mail"),
+    (Place::Message, "An open mail"),
+    (Place::Mailboxes, "Mailboxes"),
+    (Place::Files, "Attachments"),
+    (Place::Write, "Writing"),
+    (Place::Drafts, "Drafts"),
+    (Place::Outbox, "Outbox"),
+    (Place::Accounts, "Accounts"),
+];
+
 type Shared = Arc<Mutex<Mail>>;
 
 /// What `z` takes back.
@@ -66,8 +92,28 @@ struct Trouble {
     stuck: usize,
 }
 
+/// What the window shows of all mail, at one moment.
+struct News {
+    revision: u64,
+    messages: Vec<i64>,
+    views: Vec<View>,
+    /// How many drafts there are on this computer, and how many mails in the outbox.
+    kept: [usize; 2],
+    trouble: Trouble,
+}
+
 pub struct Window {
     window: gtk::ApplicationWindow,
+    /// The mailboxes, and buttons that are always there.
+    side: gtk::Box,
+    /// Leads from there to the page if only one of them fits.
+    side_back: gtk::Button,
+    side_buttons: [gtk::Button; 4],
+    /// The page and what is above and below it.
+    main: gtk::Box,
+    narrow: Cell<bool>,
+    /// Whether the keys go to the mailboxes and not to the page.
+    choosing: Cell<bool>,
     /// One for each [`Place`], and `start`.
     pages: gtk::Stack,
     title: gtk::Label,
@@ -75,10 +121,13 @@ pub struct Window {
     again: gtk::Button,
     problem: gtk::Label,
     mailboxes: gtk::ListBox,
-    /// The same ones.
+    /// The same ones, and the numbers behind the drafts and the outbox, which come after them.
     views: RefCell<Vec<View>>,
-    /// What the list shows, and its name above it.
+    kept: Cell<[usize; 2]>,
+    /// What the list shows, and in which order.
     view: RefCell<View>,
+    sorter: gtk::DropDown,
+    /// The name of the page.
     heading: gtk::Label,
     empty: gtk::Label,
     list: gtk::ListView,
@@ -101,10 +150,19 @@ pub struct Window {
     drawn: RefCell<String>,
     /// Whether the user wants HTML where there is some.
     formatted: Cell<bool>,
+    /// A sentence or how far something is, with a button that belongs to it. Hidden otherwise.
+    status: gtk::Box,
     hints: gtk::Label,
+    undo: gtk::Button,
+    stop: gtk::Button,
     /// What the mouse can do on this page. All buttons are always in it, and most are hidden.
-    bar: gtk::FlowBox,
+    bar: gtk::Box,
+    lead: gtk::Box,
+    acts: gtk::Box,
     buttons: RefCell<Vec<(&'static Command, gtk::Button)>>,
+    /// All keys, and the page before.
+    keys: gtk::ScrolledWindow,
+    before_keys: RefCell<(String, Option<gtk::Widget>)>,
     /// Whether the open message has HTML.
     has_html: Cell<bool>,
     /// How many sentences were shown there.
@@ -135,7 +193,6 @@ pub struct Window {
     /// The same as the server names them now, which is needed to save them.
     files: RefCell<Vec<File>>,
     file_list: gtk::ListBox,
-    file_heading: gtk::Label,
     /// The connection that asks the server for them.
     asking: RefCell<Option<Rc<Stopper>>>,
     /// What is saved next, with its message.
@@ -188,7 +245,9 @@ fn select(list: &gtk::ListBox, at: i32) {
 
 /// Moves the selection by some lines, at most to either end.
 fn step(list: &gtk::ListBox, by: i32) {
-    let last = list.observe_children().n_items() as i32 - 1;
+    // Headings are children of the list too.
+    let last = (0..).take_while(|at| list.row_at_index(*at).is_some());
+    let last = last.count() as i32 - 1;
     let at = list.selected_row().map_or(0, |row| row.index());
     select(list, at.saturating_add(by).clamp(0, last.max(0)));
 }
@@ -205,6 +264,44 @@ fn row_of(name: &str, more: &str, spoken: &str) -> gtk::ListBoxRow {
     line.append(&right);
     let row = gtk::ListBoxRow::builder().child(&line).build();
     row.update_property(&[gtk::accessible::Property::Label(spoken)]);
+    row
+}
+
+/// The first of these icons that the user's theme has.
+fn icon(names: &str) -> Option<gtk::Image> {
+    let theme = gtk::IconTheme::for_display(&gdk::Display::default()?);
+    let mut names = names.split_whitespace();
+    names
+        .find(|name| theme.has_icon(name))
+        .map(gtk::Image::from_icon_name)
+}
+
+/// Puts an icon on a button, or its name if there is none. The tip says the rest.
+fn face(button: &gtk::Button, name: &str, image: &str, key: &str) {
+    match icon(image) {
+        Some(image) => {
+            button.set_child(Some(&image));
+            button.set_tooltip_text(Some(&format!("{name} ({key})")));
+            button.update_property(&[gtk::accessible::Property::Label(name)]);
+        }
+        None => {
+            button.set_label(name);
+            button.set_tooltip_text(Some(key));
+        }
+    }
+}
+
+/// A line of the mailboxes. Those of one `group` stand together below its name.
+fn side_row(image: &str, name: &str, count: usize, group: &str, spoken: &str) -> gtk::ListBoxRow {
+    let count = match count {
+        0 => String::new(),
+        count => count.to_string(),
+    };
+    let row = row_of(name, &count, spoken);
+    if let (Some(line), Some(image)) = (row.child().and_downcast::<gtk::Box>(), icon(image)) {
+        line.prepend(&image);
+    }
+    row.set_widget_name(group);
     row
 }
 
@@ -250,8 +347,8 @@ fn fill(item: &gtk::ListItem, row: Option<&Row>) {
     let starred = row.is_some_and(|row| row.has(STARRED));
     let texts = match (row, now()) {
         (Some(row), Some(now)) => [
-            if starred { "★" } else { "" }.to_owned(),
-            show::name(&row.sender).to_owned(),
+            if starred { "★" } else { "☆" }.to_owned(),
+            name(&row.sender).to_owned(),
             row.subject.clone(),
             show::date(row.received, &now),
         ],
@@ -266,6 +363,10 @@ fn fill(item: &gtk::ListItem, row: Option<&Row>) {
         match unread {
             true => label.add_css_class("unread"),
             false => label.remove_css_class("unread"),
+        }
+        match starred {
+            true => label.add_css_class("starred"),
+            false => label.remove_css_class("starred"),
         }
         next = label.next_sibling();
     }
@@ -295,6 +396,9 @@ fn line() -> gtk::Box {
             label.set_max_width_chars(1);
         }
         line.append(&label);
+        if class == "quiet" {
+            label.set_xalign(1.0);
+        }
     }
     line
 }
@@ -307,6 +411,21 @@ pub fn open(app: &gtk::Application) {
 
 impl Window {
     fn build(app: &gtk::Application) -> Rc<Self> {
+        // The colours are dark. GTK's own parts, such as menus, have to fit to them.
+        if let Some(settings) = gtk::Settings::default() {
+            // The name since GTK 4.20, where the old one is only a warning.
+            let new = "gtk-interface-color-scheme";
+            let dark = settings.find_property(new).and_then(|scheme| {
+                glib::EnumClass::with_type(scheme.value_type())?.to_value_by_nick("dark")
+            });
+            match dark {
+                Some(dark) => settings.set_property_from_value(new, &dark),
+                None => settings.set_gtk_application_prefer_dark_theme(true),
+            }
+        }
+        if let Some(name) = app.application_id() {
+            gtk::Window::set_default_icon_name(&name);
+        }
         if let Some(display) = gdk::Display::default() {
             let css = gtk::CssProvider::new();
             css.load_from_string(include_str!("style.css"));
@@ -323,6 +442,12 @@ impl Window {
                 .default_width(1100)
                 .default_height(700)
                 .build(),
+            side: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            side_back: gtk::Button::new(),
+            side_buttons: Default::default(),
+            main: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            narrow: Cell::new(false),
+            choosing: Cell::new(false),
             pages: gtk::Stack::new(),
             title: gtk::Label::builder().css_classes(["title"]).build(),
             pass: gtk::PasswordEntry::builder()
@@ -340,7 +465,9 @@ impl Window {
                 .build(),
             mailboxes: gtk::ListBox::new(),
             views: RefCell::default(),
+            kept: Cell::default(),
             view: RefCell::new(View::inboxes()),
+            sorter: gtk::DropDown::from_strings(&SORTS.map(|(_, name)| name)),
             heading: label("heading"),
             empty: gtk::Label::builder()
                 .css_classes(["quiet"])
@@ -364,17 +491,20 @@ impl Window {
             canvas: RefCell::default(),
             drawn: RefCell::default(),
             formatted: Cell::new(true),
+            status: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             hints: label("hints"),
-            // In a narrow window the buttons need more than one line.
-            bar: gtk::FlowBox::builder()
+            undo: gtk::Button::with_label("Undo (z)"),
+            stop: gtk::Button::with_label("Stop (x)"),
+            bar: gtk::Box::new(gtk::Orientation::Horizontal, 6),
+            lead: gtk::Box::new(gtk::Orientation::Horizontal, 2),
+            acts: gtk::Box::builder()
                 .accessible_role(gtk::AccessibleRole::Toolbar)
-                .selection_mode(gtk::SelectionMode::None)
-                .max_children_per_line(COMMANDS.len() as u32)
-                .column_spacing(6)
-                .row_spacing(6)
-                .halign(gtk::Align::Start)
+                .spacing(2)
+                .halign(gtk::Align::End)
                 .build(),
             buttons: RefCell::default(),
+            keys: gtk::ScrolledWindow::builder().focusable(true).build(),
+            before_keys: RefCell::default(),
             has_html: Cell::new(false),
             said: Cell::new(0),
             notice: gtk::Box::new(gtk::Orientation::Horizontal, 12),
@@ -393,7 +523,6 @@ impl Window {
             known: RefCell::default(),
             files: RefCell::default(),
             file_list: gtk::ListBox::new(),
-            file_heading: label("heading"),
             asking: RefCell::default(),
             queue: RefCell::default(),
             saving: Cell::new(false),
@@ -413,6 +542,14 @@ impl Window {
         start.set_valign(gtk::Align::Center);
         start.set_halign(gtk::Align::Center);
         start.set_width_request(360);
+        let name = self
+            .window
+            .application()
+            .and_then(|app| app.application_id());
+        if let Some(image) = icon(name.as_deref().unwrap_or_default()) {
+            image.set_pixel_size(96);
+            start.append(&image);
+        }
         start.append(&self.title);
         start.append(&self.pass);
         start.append(&self.problem);
@@ -420,20 +557,45 @@ impl Window {
 
         let scrolled = || gtk::ScrolledWindow::builder().vexpand(true);
         let mailboxes = scrolled().child(&self.mailboxes).build();
+        mailboxes.set_hscrollbar_policy(gtk::PolicyType::Never);
+        self.mailboxes.set_header_func(|row, before| {
+            let group = row.widget_name();
+            let same = before.is_some_and(|before| before.widget_name() == group);
+            let name = (!same && !group.is_empty()).then(|| {
+                let name = label("group");
+                name.set_text(&group);
+                name
+            });
+            row.set_header(name.as_ref());
+        });
+        let [write, accounts, keys, lock] = &self.side_buttons;
+        write.add_css_class("main");
+        let below = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        for button in [accounts, keys, lock] {
+            button.set_hexpand(true);
+            below.append(button);
+        }
+        self.side.add_css_class("side");
+        self.side.set_width_request(SIDE);
+        self.side.append(&self.side_back);
+        self.side.append(write);
+        self.side.append(&mailboxes);
+        self.side.append(&below);
         let mail = gtk::Overlay::new();
         mail.set_child(Some(&scrolled().child(&self.list).build()));
         self.empty.set_valign(gtk::Align::Center);
         self.empty.set_can_target(false);
         mail.add_overlay(&self.empty);
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        list.append(&self.heading);
-        list.append(&mail);
 
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
         header.add_css_class("header");
-        for label in [&self.subject, &self.sender, &self.date, &self.attached] {
-            header.append(label);
-        }
+        let whom = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        self.sender.set_hexpand(true);
+        whom.append(&self.sender);
+        whom.append(&self.date);
+        header.append(&self.subject);
+        header.append(&whom);
+        header.append(&self.attached);
         self.attached.set_wrap(true);
         self.attached.set_lines(3);
         self.about.set_wrap(true);
@@ -443,31 +605,50 @@ impl Window {
         self.message.append(&self.scrolled);
 
         self.pages.add_named(&start, Some("start"));
-        self.pages.add_named(&mailboxes, Some("mailboxes"));
         self.pages.add_named(&self.accounts.page, Some("accounts"));
         self.pages.add_named(&self.accounts.form, Some("form"));
         self.pages.add_named(&self.accounts.sender, Some("sender"));
         self.pages.add_named(&self.writing.page, Some("write"));
         self.pages.add_named(&self.letters.page, Some("letters"));
-        self.pages.add_named(&list, Some("list"));
+        self.pages.add_named(&mail, Some("list"));
         self.pages.add_named(&self.message, Some("message"));
-        let files = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        files.append(&self.file_heading);
-        files.append(&scrolled().child(&self.file_list).build());
+        let files = scrolled().child(&self.file_list).build();
         self.pages.add_named(&files, Some("files"));
-        let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        self.pages.add_named(&self.keys, Some("keys"));
         self.pages.set_vexpand(true);
+        // Or the widest page would set how narrow the window can be.
+        self.pages.set_hhomogeneous(false);
         self.bar.add_css_class("bar");
-        all.append(&self.bar);
-        all.append(&self.pages);
+        self.heading.set_hexpand(true);
+        self.sorter.set_valign(gtk::Align::Center);
+        self.sorter
+            .update_property(&[gtk::accessible::Property::Label("Order of the list")]);
+        let place = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        place.append(&self.lead);
+        place.append(&self.heading);
+        place.append(&self.sorter);
+        self.bar.append(&place);
+        self.bar.append(&self.acts);
+        self.main.set_hexpand(true);
+        self.main.append(&self.bar);
+        self.main.append(&self.pages);
         self.notice.add_css_class("notice");
         self.notice.set_visible(false);
         self.notice_text.set_hexpand(true);
         self.notice_text.set_wrap(true);
         self.notice.append(&self.notice_text);
         self.notice.append(&self.hide);
-        all.append(&self.notice);
-        all.append(&self.hints);
+        self.main.append(&self.notice);
+        self.status.add_css_class("notice");
+        self.status.set_visible(false);
+        self.hints.set_hexpand(true);
+        self.status.append(&self.hints);
+        self.status.append(&self.undo);
+        self.status.append(&self.stop);
+        self.main.append(&self.status);
+        let all = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        all.append(&self.side);
+        all.append(&self.main);
         self.window.set_child(Some(&all));
 
         let name = |widget: &gtk::Widget, name| {
@@ -588,6 +769,58 @@ impl Window {
             }
         });
 
+        let weak = this.clone();
+        // With Tab or a click too.
+        self.window.connect_focus_widget_notify(move |window| {
+            let focus = gtk::prelude::GtkWindowExt::focus(window);
+            if let (Some(this), Some(focus)) = (weak.upgrade(), focus) {
+                this.choose(focus.is_ancestor(&this.side));
+            }
+        });
+        let weak = this.clone();
+        self.window.connect_realize(move |window| {
+            let weak = weak.clone();
+            if let Some(surface) = window.surface() {
+                surface.connect_layout(move |_, width, _| {
+                    // Nothing may change while GTK still lays out the window.
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(this) = weak.upgrade() {
+                            this.fit(width);
+                        }
+                    });
+                });
+            }
+        });
+        let weak = this.clone();
+        self.sorter.connect_selected_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.announce(SORTS[this.sorter.selected() as usize].1);
+                this.reload();
+            }
+        });
+        let [write, accounts, keys, lock] = &self.side_buttons;
+        write.set_label(WRITE);
+        write.set_tooltip_text(Some("C"));
+        face(&self.side_back, "Back", "go-previous-symbolic", "H");
+        self.side_back.set_halign(gtk::Align::Start);
+        face(
+            accounts,
+            "Accounts",
+            "avatar-default-symbolic",
+            "A in the mailboxes",
+        );
+        face(keys, "All keys", "input-keyboard-symbolic", "?");
+        face(lock, "Lock", "system-lock-screen-symbolic", "Ctrl+L");
+        self.press(&self.side_back, |w| w.leave_mailboxes());
+        self.press(write, Window::write);
+        self.press(accounts, Window::show_accounts);
+        self.press(keys, Window::show_keys);
+        self.press(lock, Window::lock);
+        self.press(&self.undo, Window::take_back);
+        self.press(&self.stop, Window::stop);
+        self.explain_keys();
+
         self.accounts.connect(self);
         self.writing.connect(self);
         self.letters.connect(self);
@@ -609,23 +842,20 @@ impl Window {
         }
         self.window.add_controller(keys);
         for command in COMMANDS.iter().filter(|c| !c.button.is_empty()) {
-            let button = gtk::Button::with_label(command.button);
-            // The selection keeps the focus, so keys go on working after a click.
-            button.set_focus_on_click(false);
-            button.set_tooltip_text(self.key(command).as_deref());
-            let weak = this.clone();
-            button.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    (command.run)(&this);
-                }
-            });
-            // GTK would make one that can have the focus too, so Tab would stop twice.
-            let place = gtk::FlowBoxChild::builder()
-                .accessible_role(gtk::AccessibleRole::Generic)
-                .focusable(false)
-                .child(&button)
-                .build();
-            self.bar.append(&place);
+            let button = gtk::Button::new();
+            let key = self.key(command).unwrap_or_default();
+            face(&button, command.button, command.icon, &key);
+            if command.button == WRITE || command.button == "Send" {
+                button.add_css_class("main");
+            }
+            self.press(&button, command.run);
+            if command.apart {
+                button.add_css_class("apart");
+            }
+            match command.leads() {
+                true => self.lead.append(&button),
+                false => self.acts.append(&button),
+            }
             self.buttons.borrow_mut().push((command, button));
         }
         // The window has to stay as long as GTK shows it. Not until `destroy`, which only comes once
@@ -642,9 +872,83 @@ impl Window {
         });
     }
 
+    /// Lets a button do something.
+    fn press(self: &Rc<Self>, button: &gtk::Button, run: fn(&Rc<Self>)) {
+        // The selection keeps the focus, so keys go on working after a click.
+        button.set_focus_on_click(false);
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                run(&this);
+            }
+        });
+    }
+
+    /// Gives the keys to the page that is shown, unless it has them. The page before may have them
+    /// still, and GTK would soon give them to the next button.
+    fn focus_page(&self) {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        if let Some(page) = self.pages.visible_child()
+            && !focus.is_some_and(|one| one.is_ancestor(&page))
+        {
+            page.child_focus(gtk::DirectionType::TabForward);
+        }
+    }
+
+    /// Lets the keys go to the mailboxes, or to the page again.
+    fn choose(&self, on: bool) {
+        if self.choosing.replace(on) != on {
+            self.show_side();
+        }
+    }
+
+    /// Shows the mailboxes beside the page, or only one of the two if there is no room for both.
+    fn show_side(&self) {
+        let (place, narrow) = (self.place(), self.narrow.get());
+        let choosing = self.choosing.get() && place.is_some();
+        self.side
+            .set_visible(place.is_some() && (choosing || !narrow));
+        self.side.set_hexpand(narrow);
+        self.side_back.set_visible(narrow);
+        self.main.set_visible(!(choosing && narrow));
+        // What is typed there has to be finished or left first.
+        let typing = matches!(place, Some(Place::Form | Place::Sender | Place::Write));
+        self.side.set_sensitive(!typing);
+        if choosing {
+            return;
+        }
+        // Marks what is on the screen.
+        let (views, view) = (self.views.borrow(), self.view.borrow());
+        let at = match place {
+            Some(Place::Drafts) => Some(views.len()),
+            Some(Place::Outbox) => Some(views.len() + 1),
+            Some(Place::Accounts | Place::Form | Place::Sender) => None,
+            _ => views.iter().position(|other| other.id == view.id),
+        };
+        let row = at.and_then(|at| self.mailboxes.row_at_index(at as i32));
+        self.mailboxes.select_row(row.as_ref());
+    }
+
+    /// Arranges everything for the width of the window.
+    fn fit(&self, width: i32) {
+        let narrow = width < NARROW;
+        if self.narrow.replace(narrow) != narrow {
+            self.show_side();
+            self.show_bar();
+        }
+        self.bar.set_orientation(match width < CRAMPED {
+            true => gtk::Orientation::Vertical,
+            false => gtk::Orientation::Horizontal,
+        });
+        let room = if narrow { width } else { width - SIDE };
+        for text in [&self.text, self.writing.text()] {
+            text.set_right_margin((room - LINE).max(0));
+        }
+    }
+
+    /// The page on the screen.
     fn place(&self) -> Option<Place> {
         match self.pages.visible_child_name().as_deref() {
-            Some("mailboxes") => Some(Place::Mailboxes),
             Some("accounts") => Some(Place::Accounts),
             Some("form") => Some(Place::Form),
             Some("sender") => Some(Place::Sender),
@@ -654,27 +958,50 @@ impl Window {
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
             Some("files") => Some(Place::Files),
+            Some("keys") => Some(Place::Keys),
             _ => None,
         }
     }
 
-    /// Whether a command works with what is on the screen.
+    /// Where the keys go.
+    fn target(&self) -> Option<Place> {
+        let place = self.place()?;
+        Some(if self.choosing.get() {
+            Place::Mailboxes
+        } else {
+            place
+        })
+    }
+
+    /// Whether a command works with what has the keys. An open menu has all of them.
     fn takes(&self, command: &Command) -> bool {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        let menu = focus.is_some_and(|one| one.ancestor(gtk::Popover::static_type()).is_some());
         let view = self.view.borrow();
-        self.place()
-            .is_some_and(|place| command.works(place, view.role.as_deref()))
+        let target = self.target().filter(|_| !menu);
+        target.is_some_and(|place| command.works(place, view.role.as_deref()))
     }
 
     fn turn_to(&self, page: &str) {
-        let turned = self.pages.visible_child_name().as_deref() != Some(page);
+        let mut turned = self.pages.visible_child_name().as_deref() != Some(page);
+        if self.choosing.replace(false) {
+            turned |= self.narrow.get();
+            // GTK complains if something that has the focus is switched off.
+            gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        }
         self.pages.set_visible_child_name(page);
+        self.show_side();
         // Or the second half of a double-click would hit what is there now, such as a message
         // that is then marked as read.
         if let (true, Some(all)) = (turned, self.window.child()) {
             all.set_can_target(false);
             glib::timeout_add_local_once(TWICE, move || all.set_can_target(true));
         }
-        self.show_hints();
+        // What can be undone stays, on any page but the first.
+        match self.undo.is_visible() && page != "start" {
+            true => self.show_bar(),
+            false => self.show_hints(),
+        }
     }
 
     /// The first key of a command, as the keyboard names it.
@@ -684,35 +1011,99 @@ impl Window {
     }
 
     fn show_bar(&self) {
+        let (place, view) = (self.place(), self.view.borrow());
         for (command, button) in &*self.buttons.borrow() {
             let useful = match command.button {
-                STOP => !self.progress.borrow().is_empty(),
+                // Wide windows have them at the side.
+                OPEN_SIDE | WRITE => self.narrow.get(),
                 // More may be found on the server.
                 ATTACHMENTS => self.partial.get() || !self.known.borrow().is_empty(),
                 FORMAT => self.has_html.get(),
                 _ => true,
             };
-            if let Some(place) = button.parent() {
-                place.set_visible(useful && self.takes(command));
-            }
+            let works = place.is_some_and(|place| command.works(place, view.role.as_deref()));
+            button.set_visible(useful && works);
         }
-        self.bar.set_visible(self.place().is_some());
+        self.heading.set_text(&match place {
+            Some(Place::List) => view.title(),
+            Some(Place::Accounts) => "Accounts".into(),
+            Some(Place::Drafts) => "Drafts on this computer".into(),
+            Some(Place::Outbox) => "Outbox".into(),
+            Some(Place::Files) if self.asking.borrow().is_some() => {
+                "Attachments (asking the server)".into()
+            }
+            Some(Place::Files) => "Attachments".into(),
+            Some(Place::Keys) => "All keys".into(),
+            _ => String::new(),
+        });
+        self.sorter.set_visible(place == Some(Place::List));
+        self.bar.set_visible(place.is_some());
     }
 
+    /// Shows how far something is that is being saved, or nothing.
     fn show_hints(&self) {
         self.show_bar();
-        let hint = |command: &Command| Some(format!("{} {}", self.key(command)?, command.label));
-        let commands = COMMANDS.iter();
-        let commands = commands.filter(|c| self.takes(c) && !c.label.is_empty());
-        let progress = self.progress.borrow().clone();
-        let progress = (!progress.is_empty()).then_some(progress);
-        let hints: Vec<_> = progress
-            .into_iter()
-            .chain(commands.filter_map(hint))
-            .collect();
-        self.hints.set_text(&hints.join("   "));
+        let progress = self.progress.borrow();
+        self.hints.set_text(&progress);
         self.hints.remove_css_class("said");
-        self.hints.set_visible(self.place().is_some());
+        self.undo.set_visible(false);
+        self.stop.set_visible(!progress.is_empty());
+        self.status.set_visible(!progress.is_empty());
+    }
+
+    /// Fills the page with all keys.
+    fn explain_keys(&self) {
+        let groups = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(3)
+            .valign(gtk::Align::Start)
+            .css_classes(["keys"])
+            .build();
+        for (place, name) in EXPLAINED {
+            let lines = gtk::Grid::builder()
+                .column_spacing(12)
+                .row_spacing(4)
+                .build();
+            let title = label("title-line");
+            title.add_css_class("unread");
+            title.set_text(name);
+            lines.attach(&title, 0, 0, 2, 1);
+            let commands = COMMANDS.iter().filter(|command| command.place == place);
+            for (at, command) in (1..).zip(commands) {
+                let (key, does) = (label("quiet"), label("title-line"));
+                key.set_text(&self.key(command).unwrap_or_default());
+                does.set_text(command.label);
+                lines.attach(&key, 0, at, 1, 1);
+                lines.attach(&does, 1, at, 1, 1);
+            }
+            let place = gtk::FlowBoxChild::builder().focusable(false).child(&lines);
+            groups.append(&place.build());
+        }
+        self.keys.set_child(Some(&groups));
+    }
+
+    pub fn show_keys(self: &Rc<Self>) {
+        if let Some(page) = self.pages.visible_child_name()
+            && page != "keys"
+        {
+            let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+            self.before_keys.replace((page.into(), focus));
+            self.turn_to("keys");
+            self.keys.grab_focus();
+        }
+    }
+
+    pub fn leave_keys(&self) {
+        let (page, focus) = self.before_keys.take();
+        self.turn_to(&page);
+        if !focus.is_some_and(|one| one.is_ancestor(&self.pages) && one.grab_focus()) {
+            self.focus_page();
+        }
+    }
+
+    pub fn scroll_keys(&self, part: f64) {
+        let place = self.keys.vadjustment();
+        place.set_value(place.value() + part * place.page_size());
     }
 
     /// The first page: a title, and a passphrase or a button to try again.
@@ -796,8 +1187,7 @@ impl Window {
             let _ = glib::future_with_timeout(Duration::from_secs(1), stored).await;
             // The connections end as soon as Aether is locked, which clears the window.
             if let Err(error) = command(LOCK, Zeroizing::default()).await {
-                this.hints
-                    .set_text(&format!("Aether is not locked: {error}"));
+                this.say(&format!("Aether is not locked: {error}"));
             }
         });
     }
@@ -814,22 +1204,25 @@ impl Window {
         let first = async {
             let (mail, changes) = elsewhere(open).await?;
             let mail = Arc::new(Mutex::new(mail));
-            Ok::<_, io::Error>((Self::messages(&mail, None).await?, mail, changes))
+            let news = Self::messages(&mail, (None, self.sort())).await?;
+            Ok::<_, io::Error>((news, mail, changes))
         };
         match first.await {
-            Ok(((order, trouble), mail, changes)) => {
+            Ok((news, mail, changes)) => {
                 // Someone may have been typing while Aether was unlocked elsewhere.
                 self.pass.set_text("");
                 self.mail.replace(Some(mail.clone()));
                 self.turn_view(View::inboxes());
-                self.show_order(order.messages);
-                self.show_trouble(trouble);
+                let revision = news.revision;
+                self.show_order(news.messages);
+                self.show_mailboxes(news.views, news.kept);
+                self.show_trouble(news.trouble);
                 self.turn_to("list");
                 self.list.grab_focus();
                 let this = self.clone();
                 glib::spawn_future_local(async move {
                     // It ends with an error in any case.
-                    let _ = this.follow(&mail, changes, order.revision).await;
+                    let _ = this.follow(&mail, changes, revision).await;
                     // Otherwise that was done already, and this could be another session.
                     if this.is_current(&mail) {
                         this.forget();
@@ -843,28 +1236,37 @@ impl Window {
         }
     }
 
-    /// The messages of a mailbox, or of all inboxes.
-    async fn messages(
-        mail: &Shared,
-        mailbox: Option<i64>,
-    ) -> io::Result<(aether_ipc::Order, Trouble)> {
+    fn sort(&self) -> Sort {
+        SORTS[self.sorter.selected() as usize].0
+    }
+
+    /// What the list shows: the mailbox, or `None` for all inboxes, and the order.
+    fn asked(&self) -> (Option<i64>, Sort) {
+        (self.view.borrow().id, self.sort())
+    }
+
+    async fn messages(mail: &Shared, (mailbox, sort): (Option<i64>, Sort)) -> io::Result<News> {
         ask(mail, move |mail| {
             let all = mail.mailboxes()?;
-            let mailboxes = all.mailboxes.into_iter();
-            let shown = mailboxes.filter(|other| match mailbox {
+            let shown = all.mailboxes.iter().filter(|other| match mailbox {
                 Some(id) => other.id == id,
                 None => other.role.as_deref() == Some(INBOX),
             });
             // shortcut: only the first 100 accounts, ask more than once when someone has more.
             let ids: Vec<_> = shown.map(|mailbox| mailbox.id).take(MAILBOXES).collect();
-            // The first revision counts, so a change in between is not missed.
-            let messages = mail.order(&ids)?.messages;
-            let revision = all.revision;
-            let trouble = Trouble {
-                refused: all.refused,
-                stuck: mail.outbox()?.iter().filter(|one| stuck(one)).count(),
-            };
-            Ok((aether_ipc::Order { revision, messages }, trouble))
+            let messages = mail.order(&ids, sort)?.messages;
+            let outbox = mail.outbox()?;
+            Ok(News {
+                // The first revision counts, so a change in between is not missed.
+                revision: all.revision,
+                messages,
+                kept: [mail.drafts()?.len(), outbox.len()],
+                trouble: Trouble {
+                    refused: all.refused,
+                    stuck: outbox.iter().filter(|one| stuck(one)).count(),
+                },
+                views: views(all),
+            })
         })
         .await
     }
@@ -879,14 +1281,18 @@ impl Window {
             let waited = elsewhere(move || (changes.change(revision), changes)).await;
             waited.0?;
             changes = waited.1;
-            let id = self.view.borrow().id;
-            let (order, trouble) = Self::messages(mail, id).await?;
-            revision = order.revision;
+            let asked = self.asked();
+            let news = Self::messages(mail, asked).await?;
+            revision = news.revision;
             // Otherwise another mailbox was opened meanwhile, which asks for its own.
-            if self.view.borrow().id == id {
-                self.show_order(order.messages);
+            if self.asked() == asked {
+                self.show_order(match asked.1 {
+                    Sort::Unread => settle(&self.order.ids(), news.messages),
+                    _ => news.messages,
+                });
             }
-            self.show_trouble(trouble);
+            self.show_mailboxes(news.views, news.kept);
+            self.show_trouble(news.trouble);
             self.look_at_letters(mail).await?;
             // Flags may have changed without a new order.
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
@@ -907,7 +1313,7 @@ impl Window {
         if let Some(position) = position {
             self.selection.set_selected(position);
             // The line that had the focus is gone.
-            if self.order.id(position) != selected && self.place() == Some(Place::List) {
+            if self.order.id(position) != selected && self.target() == Some(Place::List) {
                 self.go(0);
             }
         }
@@ -915,9 +1321,8 @@ impl Window {
 
     /// Lets the list show something else. Its messages come later.
     fn turn_view(&self, view: View) {
-        let title = view.title();
-        self.heading.set_text(&title);
-        let name = gtk::accessible::Property::Label(&title);
+        let name = view.title();
+        let name = gtk::accessible::Property::Label(&name);
         self.list.update_property(&[name]);
         self.view.replace(view);
         self.order.set(Vec::new());
@@ -925,43 +1330,46 @@ impl Window {
         self.empty.set_visible(false);
     }
 
-    /// Shows the mailboxes to choose from.
-    pub fn show_mailboxes(self: &Rc<Self>) {
-        let Some(mail) = self.mail.borrow().clone() else {
+    /// Lists the mailboxes at the side, if they are others than before.
+    fn show_mailboxes(&self, views: Vec<View>, kept: [usize; 2]) {
+        if *self.views.borrow() == views && self.kept.get() == kept {
             return;
-        };
-        let this = self.clone();
-        glib::spawn_future_local(async move {
-            let question = |mail: &mut Mail| {
-                let kept = [mail.drafts()?.len(), mail.outbox()?.len()];
-                Ok((mail.mailboxes()?, kept))
-            };
-            let answer = ask(&mail, question).await;
-            if !this.is_current(&mail) || this.place() != Some(Place::List) {
-                return;
-            }
-            let (views, kept) = match answer {
-                Ok((all, kept)) => (views(all), kept),
-                Err(error) => {
-                    return this.say(&format!("The mailboxes cannot be shown: {error}"));
-                }
-            };
-            this.mailboxes.remove_all();
-            for view in &views {
-                let row = row_of(&view.name, &view.account, &view.title());
-                this.mailboxes.append(&row);
-            }
-            // After all others, so `G` leads there.
-            for (name, count) in ["Drafts here", "Outbox"].into_iter().zip(kept) {
-                let row = row_of(name, &count.to_string(), &format!("{name}, {count}"));
-                this.mailboxes.append(&row);
-            }
-            let now = this.view.borrow().id;
-            let at = views.iter().position(|view| view.id == now);
-            this.views.replace(views);
-            this.turn_to("mailboxes");
-            select(&this.mailboxes, at.unwrap_or(0) as i32);
-        });
+        }
+        let at = self.mailboxes.selected_row().map(|row| row.index());
+        self.mailboxes.remove_all();
+        for view in &views {
+            let row = side_row(view.icon(), &view.name, 0, &view.account, &view.title());
+            self.mailboxes.append(&row);
+        }
+        // After all others, so `G` leads there.
+        let own = [
+            ("document-edit-symbolic", "Drafts here"),
+            ("mail-send-symbolic", "Outbox"),
+        ];
+        for ((image, name), count) in own.into_iter().zip(kept) {
+            let spoken = format!("{name}, {count}");
+            let row = side_row(image, name, count, "This computer", &spoken);
+            self.mailboxes.append(&row);
+        }
+        self.views.replace(views);
+        self.kept.set(kept);
+        self.show_side();
+        if let (true, Some(at)) = (self.choosing.get(), at) {
+            step(&self.mailboxes, at);
+        }
+    }
+
+    /// Lets the keys go to the mailboxes.
+    pub fn enter_mailboxes(&self) {
+        let at = self.mailboxes.selected_row().map_or(0, |row| row.index());
+        self.choose(true);
+        select(&self.mailboxes, at);
+    }
+
+    /// Back to the page, as it was.
+    pub fn leave_mailboxes(&self) {
+        self.choose(false);
+        self.focus_page();
     }
 
     pub fn go_mailbox(&self, by: i32) {
@@ -973,34 +1381,50 @@ impl Window {
             .mailboxes
             .selected_row()
             .map(|row| row.index() as usize);
-        match at.and_then(|at| at.checked_sub(self.views.borrow().len())) {
+        let own = at.and_then(|at| at.checked_sub(self.views.borrow().len()));
+        let view = at.and_then(|at| self.views.borrow().get(at).cloned());
+        self.close();
+        match own {
             Some(0) => return self.show_drafts(),
             Some(_) => return self.show_outbox(),
             None => {}
         }
-        let view = at.and_then(|at| self.views.borrow().get(at).cloned());
-        let (Some(view), Some(mail)) = (view, self.mail.borrow().clone()) else {
+        let Some(view) = view else {
             return;
         };
-        let id = view.id;
         self.turn_view(view);
         self.turn_to("list");
         self.list.grab_focus();
-        let this = self.clone();
+        self.reload();
+    }
+
+    /// Asks for the messages of the list and shows them from the top.
+    fn reload(self: &Rc<Self>) {
+        let Some(mail) = self.mail.borrow().clone() else {
+            return;
+        };
+        let (this, asked) = (self.clone(), self.asked());
         glib::spawn_future_local(async move {
             // Without a connection there is nothing to show, and `follow` notices that.
-            let answer = Self::messages(&mail, id).await;
-            if let Ok((order, trouble)) = answer
+            let answer = Self::messages(&mail, asked).await;
+            if let Ok(news) = answer
                 && this.is_current(&mail)
-                && this.view.borrow().id == id
+                && this.asked() == asked
             {
-                this.show_order(order.messages);
-                this.show_trouble(trouble);
-                if this.place() == Some(Place::List) {
+                this.show_order(news.messages);
+                this.show_mailboxes(news.views, news.kept);
+                this.show_trouble(news.trouble);
+                if this.target() == Some(Place::List) {
                     this.go(i64::MIN);
                 }
             }
         });
+    }
+
+    /// Sorts the list in the next way.
+    pub fn sort_next(&self) {
+        let next = (self.sorter.selected() + 1) % SORTS.len() as u32;
+        self.sorter.set_selected(next);
     }
 
     /// Drops all mail.
@@ -1016,6 +1440,7 @@ impl Window {
             self.message.remove(&canvas);
         }
         self.views.take();
+        self.kept.take();
         self.mailboxes.remove_all();
         self.turn_view(View::inboxes());
         self.order.set(Vec::new());
@@ -1210,11 +1635,11 @@ impl Window {
                     ids.retain(|id| *id != row.id);
                     this.show_order(ids);
                     this.moved.borrow_mut().push(Undo::Moved(row));
-                    this.say(match to {
-                        ARCHIVE => "Archived. Press z to undo.",
-                        INBOX => "Moved to the inbox. Press z to undo.",
-                        NOWHERE => "Deleted for good in 10 seconds. Press z to undo.",
-                        _ => "Moved to the trash. Press z to undo.",
+                    this.say_undo(match to {
+                        ARCHIVE => "Archived",
+                        INBOX => "Moved to the inbox",
+                        NOWHERE => "Deleted for good in 10 seconds",
+                        _ => "Moved to the trash",
                     });
                 }
                 Ok(Moved::Gone) if to == NOWHERE => {
@@ -1252,6 +1677,8 @@ impl Window {
             if !this.is_current(&mail) {
                 return;
             }
+            // The line that offered this is no longer true.
+            this.show_hints();
             match (answer, &last) {
                 // The list will show it.
                 (Ok(true), Undo::Moved(_)) => this.say("The message is back"),
@@ -1269,12 +1696,24 @@ impl Window {
         });
     }
 
-    /// Shows a sentence in place of the key hints for a while.
+    /// Says what was done, with a button that takes it back.
+    fn say_undo(self: &Rc<Self>, text: &str) {
+        self.tell(text);
+        self.undo.set_visible(true);
+        self.announce(&format!("{text}. Press z to undo."));
+    }
+
+    /// Says something for a while.
     fn say(self: &Rc<Self>, text: &str) {
-        self.show_bar();
+        self.tell(text);
+        self.announce(text);
+    }
+
+    fn tell(self: &Rc<Self>, text: &str) {
+        self.show_hints();
         self.hints.set_text(text);
         self.hints.add_css_class("said");
-        self.announce(text);
+        self.status.set_visible(true);
         let said = self.said.get().wrapping_add(1);
         self.said.set(said);
         let this = self.clone();
@@ -1599,8 +2038,6 @@ impl Window {
         }
         self.files.take();
         self.fill_files(&known);
-        self.file_heading
-            .set_text("Attachments (asking the server)");
         self.turn_to("files");
         select(&self.file_list, 0);
         let this = self.clone();
@@ -1609,12 +2046,12 @@ impl Window {
             let (mut mail_of_its_own, mine) = match connect().await {
                 Ok((mail, stopper)) => (mail, Rc::new(stopper)),
                 Err(error) => {
-                    this.file_heading.set_text("Attachments");
                     return this.say(&format!("The server cannot be asked: {}", why(&error)));
                 }
             };
             // This ends an older question.
             this.asking.replace(Some(mine.clone()));
+            this.show_bar();
             let answer = elsewhere(move || patiently(|| mail_of_its_own.files(&row))).await;
             // Meanwhile it may have been locked, or left.
             let asking = this.asking.borrow().clone();
@@ -1625,7 +2062,7 @@ impl Window {
                 return;
             }
             this.asking.take();
-            this.file_heading.set_text("Attachments");
+            this.show_bar();
             match answer {
                 Ok(files) => {
                     let all: Vec<_> = files.iter().map(|one| one.attachment.clone()).collect();
@@ -1777,7 +2214,7 @@ impl Window {
         let far = |written| {
             let written = glib::format_size(written);
             self.progress
-                .replace(format!("Saving {name}, {written}{size}   x stop"));
+                .replace(format!("Saving {name}, {written}{size}"));
             self.show_bar();
             // A sentence stays for its time.
             if !self.hints.has_css_class("said") {

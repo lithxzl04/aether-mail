@@ -1,5 +1,5 @@
 //! The page with the accounts, and the form that adds or removes one (ADR-0025).
-use super::{Window, ask, command, label, row_of, select, step};
+use super::{Window, ask, command, row_of, select, step};
 use crate::command::Place;
 use aether_ipc::{ADD, Account, Mail, REMOVE, STATUS, lines};
 use gtk4::{self as gtk, glib, prelude::*};
@@ -207,14 +207,11 @@ impl Accounts {
     }
 
     fn arrange(&mut self) {
-        let heading = label("heading");
-        heading.set_text("Accounts");
         let lines = gtk::Overlay::new();
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         lines.set_child(Some(&scrolled.child(&self.list).build()));
         self.none.set_can_target(false);
         lines.add_overlay(&self.none);
-        self.page.append(&heading);
         self.page.append(&lines);
         let name = gtk::accessible::Property::Label("Accounts");
         self.list.update_property(&[name]);

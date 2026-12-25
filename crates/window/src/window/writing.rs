@@ -265,6 +265,10 @@ impl Writing {
         self.page.add_controller(drop);
     }
 
+    pub fn text(&self) -> &gtk::TextView {
+        &self.text
+    }
+
     fn asks_path(&self) -> bool {
         self.path_line[0].is_visible()
     }
@@ -689,7 +693,7 @@ impl Window {
                 }
                 this.moved.borrow_mut().push(Undo::Thrown(kept.draft));
                 this.close_writing();
-                this.say("Thrown away. Press z to undo.");
+                this.say_undo("Thrown away");
             } else if this.place() == Some(Place::Write) {
                 this.close_writing();
             }
@@ -732,7 +736,7 @@ impl Window {
                 Some((kept, Ok(Sent::Queued))) => {
                     this.moved.borrow_mut().push(Undo::Sent(kept.draft));
                     this.close_writing();
-                    return this.say("It is sent in 10 seconds. Press z to take it back.");
+                    return this.say_undo("It is sent in 10 seconds");
                 }
                 Some((_, Ok(Sent::Changed))) => {
                     // The next time it is stored as one of its own.
