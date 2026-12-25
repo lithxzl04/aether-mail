@@ -2,11 +2,11 @@
 
 ## Start here
 
-Nothing is half done and nothing is claimed.
+Nothing is half done and nothing is claimed. The user said to stop for now after new mail without the wait, so nothing new was started.
 
 **Pushed:** everything up to and with writing mail (31f11b7), on 2026-12-25, as the user asked. Ask before the next push. A normal push is enough.
 
-**Not pushed:** [new mail without the wait](design/new-mail.md#built), on the branch `new-mail`, made in a cloud session that had no remote. The user got it as a git bundle.
+**Not pushed:** [new mail without the wait](design/new-mail.md#built), on the branch `new-mail`, made in a cloud session that had no remote. The user got it as a git bundle, `aether-new-mail.bundle`, which needs 31f11b7. `git merge --ff-only new-mail` on `master` takes it over.
 
 **To do on the laptop before it is pushed or used:**
 1. `nix flake check`. The cloud session had no WebKit, so the window was not built and its tests did not run. Its code did not change. Three tests that depend on timing [can fail](logs/index.md), also without this work.
@@ -20,7 +20,7 @@ Nothing is half done and nothing is claimed.
 
 **What is missing most now** is a trial of sending at a hosted provider, which needs an account without real mail. The same account could show how a provider behaves with `IDLE`.
 
-**Small and open:** the three tests that depend on timing ([T61](logs/index.md)). One of them shows a real limit: a change that waits during a full scan is sent up to 30 seconds later.
+**Offered, not approved:** making the three tests that depend on timing reliable ([T61](logs/index.md)), and with them a real limit that one of them shows: a change that waits during a full scan is sent up to 30 seconds later. The user was asked and said to stop, so ask again first.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own
@@ -63,6 +63,8 @@ Do not lock the user's screen or suspend the laptop without asking.
 The next migration has to treat its copy like [this one](design/migration-copy.md).
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
+
+**Without the window,** for example in a cloud session: `--workspace --exclude aether-window` for clippy and the tests, with cargo, SQLCipher, D-Bus and pkg-config from the pinned nixpkgs and a build folder outside the repository. Run the tests as an ordinary user. As root `lock_disconnect_retry_and_restart` fails.
 
 When checking with Nix, confirm that the log is new and that the built source equals the tree. In steps 2 and 4 an old log looked like a new one, because zsh does not overwrite files with `>`.
 
