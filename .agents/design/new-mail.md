@@ -85,4 +85,6 @@ What to know about it:
 - **After a broken connection** the account waits for the next look, as before, so up to 30 seconds. If the connection only went silent, 10 more are needed to notice it.
 - **An account that nobody writes to costs more than before,** but little: about 1.3 KB per minute more over IMAP, and one more open connection over JMAP. The processor time of the daemon was the same.
 - **A change of the user over JMAP** opens the event request again, which is one request more.
+- **In the real window** ([T62](../logs/index.md)) a new mail shows after 1.6 s over IMAP and 1.2 s over JMAP. The chosen line stays chosen, an open message stays open, and nothing typed is lost.
+- **Behind a proxy that holds back the event stream,** new mail comes with the look every 30 seconds, as before, and the account shows no error.
 - **Not tried at a hosted provider.** How often Gmail or others end `IDLE` or stay silent there is not known yet.

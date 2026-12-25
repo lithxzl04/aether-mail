@@ -929,7 +929,7 @@ High confidence for these servers. Not covered: a hosted provider, several recip
 |A flag of the other client, IMAP and JMAP|28.3 s|1.51 to 1.53 s and 1.01 to 1.03 s|
 |A star of the user reaches the server|1.0 s|1.0 s|
 
-The one value before is not an average. It depends on when the last look was, with 30 seconds as the worst case. Of the 1.5 seconds with Dovecot, one is Aether's wait for more changes. The rest was not traced.
+The one value before is not an average. It depends on when the last look was, with 30 seconds as the worst case. Of the 1.5 seconds with Dovecot, one is Aether's wait for more changes. The rest was not traced here. A probe on the laptop without Aether found it later the same day: Dovecot 2.4.5 itself tells an idling connection only after 0.50 s, in 4 of 4 cases (a new mail, two at once, a flag, a removed mail).
 
 **What an idle account costs** in 60 seconds, inside TCP, with TLS:
 

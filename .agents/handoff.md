@@ -2,15 +2,11 @@
 
 ## Start here
 
-Nothing is half done and nothing is claimed. The user said to stop for now after new mail without the wait, so nothing new was started.
+Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to and with writing mail (31f11b7), on 2026-12-25, as the user asked. Ask before the next push. A normal push is enough.
+**Pushed:** everything up to and with [new mail without the wait](design/new-mail.md#built) (4b1f6ba), on 2026-12-25, as the user asked. Ask before the next push. A normal push is enough. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
 
-**Not pushed:** [new mail without the wait](design/new-mail.md#built), on the branch `new-mail`, made in a cloud session that had no remote. The user got it as a git bundle, `aether-new-mail.bundle`, which needs 31f11b7. `git merge --ff-only new-mail` on `master` takes it over.
-
-**To do on the laptop before it is pushed or used:**
-1. `nix flake check`. The cloud session had no WebKit, so the window was not built and its tests did not run. Its code did not change. Three tests that depend on timing [can fail](logs/index.md), also without this work.
-2. A look at the window while a mail arrives at a local server.
+**Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
 
 **Done last:** new mail without the wait, all four steps ([T61](logs/index.md), [ADR-0027](decisions/ADR-0027-new-mail.md)). Before that, writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
@@ -34,7 +30,7 @@ Nothing is half done and nothing is claimed. The user said to stop for now after
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
 - The buttons act on the real Gmail account. It is approved for reading only, so never try them there.
 
-**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. `nix flake check` takes about 20 minutes on this laptop.
+**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
 
 ## WebKit is compiled here
 

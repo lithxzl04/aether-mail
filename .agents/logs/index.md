@@ -602,3 +602,24 @@ They were left as they are, because they are not part of this.
 **Mistakes on the way:** tests as root fail where the daemon hides something from others. The first copies for the breaks shared one build folder, because the Nix shell sets a variable called `name`. One break had a typing error and counted as caught.
 
 Not covered: `nix flake check`, the window with this daemon, and any hosted provider.
+
+T62 • 2026-12-25 • The checks of [new mail without the wait](../design/new-mail.md) that the cloud session could not do, on the laptop.
+
+- `nix flake check` passed in 18 minutes: 246 tests, one more ignored as before. It ran at a7b58f9, whose files are the same as those of 4b1f6ba. The three tests that depend on timing (T61) passed.
+- **The real window** on an invisible screen, with the package from that check. IMAP with a local Dovecot 2.4.5 and a second client, JMAP with a local Stalwart 0.15.5 and mail that another account sent. One run each:
+
+|What|IMAP|JMAP|
+|---|---|---|
+|New mail while the list is open|1.58 s|1.17 and 1.06 s|
+|A star of the other client|1.60 s|1.05 s|
+|Removed by the other client|1.60 s|1.08 s|
+|New mail after 34 quiet seconds|1.56 s|1.15 s|
+|New mail after a star of the user|not tried|1.19 s|
+|Mail that came while locked, counted from the unlock|0.71 s|0.83 s|
+
+- The chosen line stayed on its message when a new one came above it. An open message stayed open. A mail that came while typing changed nothing in the draft.
+- **A probe of Stalwart without Aether,** one run: `Email/import` caused no event within 4 seconds, twice, and `Email/set` did at once. Mail that Stalwart delivers does cause one, as the table shows. So what another program imports over JMAP may take up to 30 seconds.
+
+**Mistake of the trial:** the first JMAP run took 23 to 30 seconds for everything. The proxy of the trials waited for the end of each answer, and the event stream has none. It passes the stream on now. That run shows what a user behind such a proxy gets: no error, and mail as late as before.
+
+Not covered: a hosted provider, a real screen, Orca itself, and a laptop that slept.
