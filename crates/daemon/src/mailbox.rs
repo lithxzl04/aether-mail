@@ -19,10 +19,12 @@ use std::{
     future::Future,
     io::Write,
     os::unix::net::UnixStream,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -39,6 +41,9 @@ pub mod text;
 const POLL: Duration = Duration::from_secs(30);
 /// After a change was queued, time for more of them and for taking it back.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How often a hint of the server may start a look between two looks at everything, so one that
+/// reports without end costs little (ADR-0027).
+const HINTS: u32 = if cfg!(test) { 3 } else { 10 };
 /// How long a move waits before it is sent, so that it can be taken back (ADR-0020).
 pub const HOLD: Duration = Duration::from_secs(10);
 /// Bound on one adapter call, so a server that stops answering cannot hold an account forever.
@@ -326,6 +331,19 @@ pub trait Mailbox: Send + 'static {
     ) -> impl Future<Output = Result<bool, Failure>> + Send {
         async { Ok(false) }
     }
+    /// Waits until the server says that a folder changed, and names it. `None` once `stop` ends.
+    /// Only a hint: the caller looks for itself, and one that got lost shows at the next look. It
+    /// has no time limit from outside, so an adapter bounds every step but the waiting. By default
+    /// the server says nothing (ADR-0027).
+    fn listen(
+        &mut self,
+        stop: Pin<&mut (impl Future<Output = ()> + Send)>,
+    ) -> impl Future<Output = Result<Option<String>, Failure>> + Send {
+        async {
+            stop.await;
+            Ok(None)
+        }
+    }
     /// Forgets the connection and anything read ahead on it, which may belong to a position
     /// that no longer applies. The next call connects again.
     fn disconnect(&mut self);
@@ -390,6 +408,21 @@ impl Db {
 async fn call<T>(answer: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
     let limited = timeout(CALL_LIMIT, answer).await;
     limited.unwrap_or(Err(Failure::Interrupted))
+}
+
+/// The result of `work`, or `None` if `stop` ended first. Then `work` is dropped, so it must be
+/// something that loses nothing by that.
+#[cfg_attr(not(test), expect(dead_code, reason = "the adapters use it next"))]
+async fn unless<T>(
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = pin!(work);
+    let first = std::future::poll_fn(|context| match work.as_mut().poll(context) {
+        Poll::Ready(done) => Poll::Ready(Some(done)),
+        Poll::Pending => stop.as_mut().poll(context).map(|()| None),
+    });
+    first.await
 }
 
 /// Doubles from a second to a minute, with jitter in the upper half.
@@ -523,6 +556,10 @@ pub async fn sync<M: Mailbox, T: Transport>(
     // When to look at every folder. Until then, only at those where a change waits.
     let mut due = Instant::now();
     let mut texts = Texts::default();
+    // The folder that the server gave a hint about, and how many hints there were since the last
+    // look at every folder.
+    let mut news: Option<String> = None;
+    let mut hints = 0;
     loop {
         // Share the login serially. A pause on either path precedes the next claim.
         let step = match &mut submission {
@@ -537,10 +574,14 @@ pub async fn sync<M: Mailbox, T: Transport>(
             }
             Step::Attempted(_) => {
                 due = Instant::now();
-                round(&db, &mut mailbox, true).await
+                round(&db, &mut mailbox, true, None).await
             }
-            Step::Idle(_) => round(&db, &mut mailbox, Instant::now() >= due).await,
+            Step::Idle(_) => {
+                let all = Instant::now() >= due;
+                round(&db, &mut mailbox, all, news.as_deref()).await
+            }
         };
+        news = None;
         // The round has shown that the server answers, so this try is not wasted.
         let result = match result {
             Ok(round) => copy(&db, &mut mailbox).await.map(|copied| (round, copied)),
@@ -558,7 +599,14 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 if let Some(state) = state {
                     texts.folders = folders;
                     due = Instant::now() + POLL;
+                    hints = 0;
                     db.show(state).await;
+                } else {
+                    // What is new there gets its text now.
+                    for folder in folders {
+                        texts.folders.retain(|other| *other != folder);
+                        texts.folders.push_front(folder);
+                    }
                 }
                 // The message is in another folder now, which should show it soon.
                 if moved || copied {
@@ -569,8 +617,13 @@ pub async fn sync<M: Mailbox, T: Transport>(
                 };
                 let waits = held.into_iter().chain(leaves).min();
                 let next = waits.map_or(due, |left| due.min(Instant::now() + left));
-                match rest(&db, &mut mailbox, &mut texts, &wishes, next).await {
-                    Ok(()) => continue,
+                let listens = hints < HINTS;
+                match rest(&db, &mut mailbox, &mut texts, &wishes, next, listens).await {
+                    Ok(hint) => {
+                        hints += u32::from(hint.is_some());
+                        news = hint;
+                        continue;
+                    }
                     Err(stop) => stop,
                 }
             }
@@ -614,26 +667,50 @@ struct Texts {
     opened: BTreeSet<(u64, String)>,
 }
 
-/// Fetches texts until the next round, which a change of the user starts early.
+/// Fetches texts until the next round, which a change of the user starts early. So does a hint of
+/// the server, if the task `listens`. Then this is the folder it is about.
 async fn rest<M: Mailbox>(
     db: &Db,
     mailbox: &mut M,
     texts: &mut Texts,
     wishes: &Wishes,
     next: Instant,
-) -> Result<(), Stop> {
+    mut listens: bool,
+) -> Result<Option<String>, Stop> {
     loop {
         let idle = texts.folders.is_empty()
             && hold(&wishes.opened).is_empty()
             && hold(&wishes.wanted).is_empty();
         let until = if idle { next } else { Instant::now() };
-        let woken = timeout_at(until, wishes.wake.notified()).await.is_ok();
-        if wishes.take_change() {
+        let mut woken = false;
+        let hint = {
+            let wait = async { woken = timeout_at(until, wishes.wake.notified()).await.is_ok() };
+            let mut wait = pin!(wait);
+            if idle && listens {
+                match mailbox.listen(wait.as_mut()).await {
+                    Ok(hint) => hint,
+                    Err(failure) => {
+                        mailbox.disconnect();
+                        if let Failure::Paused(_) = failure {
+                            return Err(failure.into());
+                        }
+                        // Whatever is wrong, the next round finds it out. Trying again before
+                        // that could mean a login every second.
+                        listens = false;
+                        None
+                    }
+                }
+            } else {
+                wait.await;
+                None
+            }
+        };
+        if wishes.take_change() || hint.is_some() {
             sleep(SETTLE).await;
-            return Ok(());
+            return Ok(hint);
         }
         if Instant::now() >= next {
-            return Ok(());
+            return Ok(None);
         }
         // One piece of a file at a time, so a long one holds nothing up.
         let done = if let Some((scope, id)) = wishes.take_opened() {
@@ -825,10 +902,15 @@ struct Round {
     folders: VecDeque<(String, Scope)>,
 }
 
-/// Brings every folder up to date once, or only those where a change waits. After any error the
-/// next round connects again.
-async fn round<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round, Stop> {
-    let result = visit(db, mailbox, all).await;
+/// Brings every folder up to date once, or only those where a change waits and the one with
+/// `news`. After any error the next round connects again.
+async fn round<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    all: bool,
+    news: Option<&str>,
+) -> Result<Round, Stop> {
+    let result = visit(db, mailbox, all, news).await;
     if result.is_err() {
         mailbox.disconnect();
     }
@@ -837,7 +919,12 @@ async fn round<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
 
 // shortcut: folders take turns, so a long first scan holds back the others and their queued
 // changes. Interleave them before real mailboxes.
-async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round, Stop> {
+async fn visit<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    all: bool,
+    news: Option<&str>,
+) -> Result<Round, Stop> {
     let account = db.account;
     let mut lost = 0;
     let mut broken = false;
@@ -848,7 +935,8 @@ async fn visit<M: Mailbox>(db: &Db, mailbox: &mut M, all: bool) -> Result<Round,
     for folder in folders {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
-        if !all && db.ask(move |s| s.outstanding(scope)).await?.is_none() {
+        let wanted = all || news == Some(&folder);
+        if !wanted && db.ask(move |s| s.outstanding(scope)).await?.is_none() {
             continue;
         }
         let places = call(mailbox.mailboxes(&folder)).await?;

@@ -551,7 +551,7 @@ impl Mailbox for Script {
 
 /// Looks at every folder.
 async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
-    Ok(super::round(db, mailbox, true).await?.state.unwrap())
+    Ok(super::round(db, mailbox, true, None).await?.state.unwrap())
 }
 
 /// Queues one change per payload, with IDs from 1.
@@ -1274,7 +1274,7 @@ fn a_move_waits_until_it_may_be_sent() {
             move_to_archive("a", HOLD).await,
             Ok(aether_storage::Asked::Stored)
         );
-        let waits = super::round(&db, &mut script, false).await.unwrap();
+        let waits = super::round(&db, &mut script, false, None).await.unwrap();
         let held = waits.held.unwrap();
         assert!(
             (HOLD / 2..=HOLD).contains(&held) && !waits.moved,
@@ -1285,12 +1285,12 @@ fn a_move_waits_until_it_may_be_sent() {
             store.take_back(scope, "a")
         };
         assert_eq!(db.ask(undo).await, Ok(true));
-        let nothing = super::round(&db, &mut script, false).await.unwrap();
+        let nothing = super::round(&db, &mut script, false, None).await.unwrap();
         assert_eq!((nothing.held, nothing.moved), (None, false));
         assert!(sent().is_empty());
         // The clock was set back since.
         move_to_archive("a", HOLD * 9).await.unwrap();
-        let done = super::round(&db, &mut script, false).await.unwrap();
+        let done = super::round(&db, &mut script, false, None).await.unwrap();
         assert_eq!((done.held, done.moved), (None, true));
         assert_eq!(sent(), ["move a archive"]);
 
@@ -1414,7 +1414,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
     run(async {
         queue(&db, &["+$seen a"]).await;
         assert!(
-            super::round(&db, &mut two, false)
+            super::round(&db, &mut two, false, None)
                 .await
                 .unwrap()
                 .state
@@ -1422,7 +1422,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
         );
         assert_eq!(two.0, ["INBOX"]);
         assert!(
-            super::round(&db, &mut two, false)
+            super::round(&db, &mut two, false, None)
                 .await
                 .unwrap()
                 .state
@@ -1430,7 +1430,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
         );
         assert_eq!(two.0, ["INBOX"]);
         assert!(
-            super::round(&db, &mut two, true)
+            super::round(&db, &mut two, true, None)
                 .await
                 .unwrap()
                 .state
@@ -1868,5 +1868,6 @@ fn retries_grow_with_jitter_and_saturate() {
 }
 
 mod imap;
+mod listening;
 mod stored;
 mod wire;
