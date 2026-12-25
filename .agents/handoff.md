@@ -2,9 +2,13 @@
 
 ## Start here
 
-**The new look of the window is on the branch `nicer-window`,** complete and pushed on 2026-12-26, as the user asked ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)). It is not merged into `master`, which is for the user to do or to ask for. Nothing else is half done.
+**The user said to stop for now** on 2026-12-26. Nothing is half done and nothing is claimed.
 
-**The Gmail trial has the new window** since 2026-12-26, and the user said that it works. The user added a second Gmail account of their own on the same day. The rules of [ADR-0024](decisions/ADR-0024-first-hosted-account.md) count for both, and `try.py` is only for the first. `.cargo/gmail-trial/aether` links to that build, and `aether-t63` to the one with the old window. To go back, link `aether` to that one again. The user then runs `gmail.sh stop` and opens Aether.
+**The work is on the branch `nicer-window`,** pushed as far as d0579fe, as the user asked: the new look, sorting and the entry for the launcher ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)), then accounts that fold at the side and a clearer form for a new account ([T65](logs/index.md)). Later commits are only this note, and not pushed. The branch is not merged into `master`, which is for the user to do or to ask for.
+
+**The user uses Aether with two Gmail accounts of their own,** the second one added by themselves in the window. Both were synced. The daemon has run the build of T65 since 05:19. The user said that the new window works, and has not said yet how the folding accounts are. Ask about that first.
+
+**Going back:** `.cargo/gmail-trial/aether` links to the build in use, which is `aether-t65`. `aether-t64` is the one before the folding, and `aether-t63` the one with the old window. Link `aether` to one of them. The user then runs `gmail.sh stop` and opens Aether.
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 
@@ -14,9 +18,9 @@
 
 **Done before that:** new mail without the wait, all four steps ([T61](logs/index.md), [ADR-0027](decisions/ADR-0027-new-mail.md)). Before that, writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
-`.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
+`.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. An agent adds no real account without the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). With the second account of the user an agent tries nothing: `try.py` is only for the first.
 
-**The Gmail account may now be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether-t63` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
+**The first Gmail account may be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether-t63` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
@@ -29,13 +33,14 @@
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
-- who owns the OAuth registration
+- who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review
+- `All Mail`, `Important` and `Starred` behind a line "More" at the side. It was offered, and the user chose only the folding
 
 **With the user's computer:**
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
 - The buttons act on the real Gmail account. An agent changes mail there only with `try.py`, never through the window.
 
-**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. `trials/look.sh` takes pictures of every page in 90 seconds, and `trials/order.py` measures sorting. Of the older ones only `window.sh mouse`, `drafts.sh` and `first.sh` were changed for the new window. `window.sh save|twice`, the accounts and the rest of `writing` still look for old buttons or sentences. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
+**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. `trials/look.sh` takes pictures of every page in 90 seconds, and `trials/order.py` measures sorting. Of the older ones only `window.sh mouse`, `drafts.sh` and `first.sh` were changed for the new window. `window.sh save|twice`, the accounts and the rest of `writing` still look for old buttons or sentences. `trials/accounts/run.sh gmail.sh` tries the form with a Gmail address, without a network. `odd-pass.sh` there needs `PASSPHRASE` and tries that passphrase. Run no build beside a trial, because the trials type at a fixed speed. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
 
 ## WebKit is compiled here
 

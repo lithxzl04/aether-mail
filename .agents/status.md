@@ -110,4 +110,4 @@ New mail shows after one to two seconds instead of up to 30 ([ADR-0027](decision
 
 ## A nicer window • 2026-12-26
 
-The mailboxes stay at the side, the colours are neutral and dark, buttons have icons, and `?` shows all keys ([ADR-0028](decisions/ADR-0028-look-and-order.md), [T64](logs/index.md), [design](design/user-interface.md#the-look)). The list can be sorted by time, unread first, by sender and by subject. The package has an icon and an entry for the launcher. No package and no profile version changed.
+The mailboxes stay at the side, the colours are neutral and dark, buttons have icons, and `?` shows all keys ([ADR-0028](decisions/ADR-0028-look-and-order.md), [T64](logs/index.md), [design](design/user-interface.md#the-look)). The list can be sorted by time, unread first, by sender and by subject. The package has an icon and an entry for the launcher. No package and no profile version changed. Accounts fold at the side, one is open at most, and the form for a new account fills in the servers of Gmail ([T65](logs/index.md)).
