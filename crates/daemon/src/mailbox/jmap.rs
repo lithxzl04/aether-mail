@@ -17,12 +17,14 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     mem,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_rustls::rustls::ClientConfig;
 use zeroize::Zeroizing;
 
+mod events;
 pub mod submission;
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -58,6 +60,8 @@ pub struct Jmap {
     /// The mailboxes that have a name, and when the server was asked.
     places: Vec<Place>,
     asked: Option<Instant>,
+    /// Where the last page ended, so an event about that is no news.
+    state: Option<String>,
 }
 
 /// Every request needs it.
@@ -91,6 +95,9 @@ struct Session {
     /// The address for downloads, with gaps to fill in.
     download: Option<String>,
     running: Option<Download>,
+    /// Where the server tells about changes, until it refuses.
+    events: Option<Url>,
+    open: Option<events::Events>,
 }
 
 /// A file that comes as one answer, because the server has no `Blob/get`.
@@ -310,6 +317,7 @@ impl Jmap {
             failure: None,
             places: Vec::new(),
             asked: None,
+            state: None,
         }
     }
 
@@ -323,6 +331,7 @@ impl Jmap {
             failure: None,
             places: Vec::new(),
             asked: None,
+            state: None,
         }
     }
 
@@ -466,6 +475,8 @@ impl Session {
         Ok(Self {
             http,
             login: login.clone(),
+            events: events::address(&home, &base, &doc["eventSourceUrl"]),
+            open: None,
             home,
             base,
             api,
@@ -1047,6 +1058,9 @@ impl Mailbox for Jmap {
                     self.asked = None;
                 }
             }
+            if let Coverage::Full(state) | Coverage::Delta { cursor: state, .. } = &batch.coverage {
+                self.state = Some(state.clone());
+            }
             return Ok(batch);
         }
         Err(Interrupted)
@@ -1237,6 +1251,18 @@ impl Mailbox for Jmap {
             true => session.blob(part, from).await,
             false => session.stream(part, from).await,
         }
+    }
+
+    async fn listen(
+        &mut self,
+        mut stop: Pin<&mut (impl Future<Output = ()> + Send)>,
+    ) -> Result<Option<String>> {
+        let Some(session) = self.session.as_mut().filter(|session| !session.stale) else {
+            stop.await;
+            return Ok(None);
+        };
+        let news = session.listen(self.state.as_deref(), stop.as_mut()).await?;
+        Ok(news.then(|| session.account.clone()))
     }
 
     fn disconnect(&mut self) {

@@ -26,6 +26,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use zeroize::Zeroizing;
 
+mod events;
 mod submission;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
