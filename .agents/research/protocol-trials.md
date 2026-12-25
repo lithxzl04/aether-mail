@@ -963,3 +963,29 @@ The new connection is the one for requests, because the event source keeps the f
 **Mistakes of the trial:** the proxy first had another port than the one Stalwart names in its session, and Aether rightly refused to go there with the login. Dovecot wanted IPv6, which the container has not. The old program needed so long for each mail that one run ended too early.
 
 High confidence for these servers. Not covered: a hosted provider, Dovecot without QRESYNC in this trial (scripted only), a server that really hangs up after some minutes of `IDLE`, a laptop that slept, and a large inbox.
+
+## D53 • Changes and sending at Gmail
+
+2026-12-26 • The first changes at a hosted provider ([ADR-0024](../decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)). The account of [D49](#d49--the-first-sync-with-gmail) with its real mail, the build of 4b1f6ba, IMAP and SMTP with an app password, on the laptop and its usual connection. The script `.cargo/gmail-trial/try.py` sent three mails from the account to itself, one with a file of 3 MB, and changed only those. It ran against a local Dovecot first, beside 40 other mails that were the same afterwards. One run each.
+
+|What|Result|
+|---|---|
+|The profile of the old build|became v10, and the account was up to date again without an error|
+|Sending|all three arrived once, with one copy in Sent, which Gmail made itself|
+|From "Gmail has taken it" to the line in the list|4.2, 1.2 and 2.6 s, so `IDLE` works there|
+|Star and read, on and off|taken. Read back from `All Mail`, which is only looked at every 30 s|
+|Archive|the mail is in `Archive`, `All Mail` and Sent, and not in the inbox|
+|Delete|it is only in the trash, and gone from `All Mail` and Sent|
+|Back to the inbox from both|everything as before|
+|Delete for good|gone from every folder, `All Mail` included|
+|A move until it shows in the other folder|23 and 17 s. 10 of them are the wait for taking it back, the rest is a look at all folders|
+|Changes that Aether gave up|none|
+|**The list of files of the mail with 3 MB**|**never worked,** 9 of 9 tries|
+
+**Why the list of files failed.** Aether asks for `BODY.PEEK[3.MIME]` to find out whether something follows a long file ([D46](#d46--fetching-one-attachment-over-imap)). Gmail answers `NO` if there is no such part. Aether took that for a broken connection. How this was found, without the password: a mail without a file worked, part 2 of the long one worked, and part 3 failed. The socket was in `FIN-WAIT-2` afterwards, so Aether had closed it and not Gmail. Only `NO` does that in the code. The text of the answer was not seen.
+
+This hit every mail longer than 256 KiB with a file as the last part that is seen, so nearly every mail with a photo. Corrected in 46606c7.
+
+**Again with the correction,** the same mail on the same day: the list came, and the file of 3,000,000 bytes was the same as the one that was sent. It took 5 pieces and 9.4 s. Gmail kept the Message-ID that Aether had given the mail.
+
+High confidence for this account. Not covered: a refused recipient, a full account, a day of use, a suspend, other networks, and more than one mail at a time.

@@ -10,11 +10,13 @@ Nothing is half done and nothing is claimed.
 
 **Done last:** new mail without the wait, all four steps ([T61](logs/index.md), [ADR-0027](decisions/ADR-0027-new-mail.md)). Before that, writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
-**The Gmail trial has the build of T59** since 2026-12-24, as the user asked. `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. Its daemon was not running then. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
+`.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
-**Do not give the Gmail trial the new build without asking.** It changes that profile to v10, which the old build refuses, its window could then really send, and it would keep `IDLE` open at Gmail. The old profile stays for 7 days as `profile.v9.db`. The user has to agree to both, because the account is approved for reading only.
+**The Gmail account may now be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
 
-**What is missing most now** is a trial of sending at a hosted provider, which needs an account without real mail. The same account could show how a provider behaves with `IDLE`.
+**The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail. It is not pushed.
+
+**What is missing most now** is a day of real use at Gmail: `IDLE` for hours, a suspend, another network.
 
 **Offered, not approved:** making the three tests that depend on timing reliable ([T61](logs/index.md)), and with them a real limit that one of them shows: a change that waits during a full scan is sent up to 30 seconds later. The user was asked and said to stop, so ask again first.
 
@@ -23,12 +25,11 @@ Nothing is half done and nothing is claimed.
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
-- a new Gmail account without real mail, to try stars, moves and deletions
 - who owns the OAuth registration
 
 **With the user's computer:**
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
-- The buttons act on the real Gmail account. It is approved for reading only, so never try them there.
+- The buttons act on the real Gmail account. An agent changes mail there only with `try.py`, never through the window.
 
 **Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
 
@@ -48,11 +49,10 @@ The pinned nixpkgs has WebKitGTK 2.54.3 with known holes ([why it matters](desig
 
 **Next:**
 1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). The text of a message is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). Attachments can be saved ([T57](logs/index.md)), the mouse can do what the keys can ([T58](logs/index.md)), and accounts can be added and removed ([T59](logs/index.md)). What comes next is the user's choice ([above](#start-here)).
-2. **The trial with Gmail** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). The first sync worked ([D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). **The account has real mail and is approved for reading only:** no changes, and only counts and errors for an agent. Open:
+2. **The trial with Gmail** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). The first sync worked ([D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). **The account has real mail:** an agent changes only mails that the trial sent itself, and looks only at those, counts and errors. Open:
    - The user compares the list and some mails with Gmail's website.
    - The user decides about `All Mail`, which brings every mail twice. Leaving it out hides mail that was archived on the website.
-   - Stars, moves and deletions need a new account without real mail.
-   - `.cargo/gmail-trial/gmail.sh` (local) starts and stops it. Never ask for its passwords. It uses the build that `.cargo/gmail-trial/aether` links to. Make that again after a change with `nix build --out-link`.
+   - `.cargo/gmail-trial/gmail.sh` (local) starts and stops it. Never ask for its passwords. It uses the build that `.cargo/gmail-trial/aether` links to. After a change: `nix-store --realise PACKAGE --add-root .cargo/gmail-trial/aether`, with the old link removed first.
 
 Do not lock the user's screen or suspend the laptop without asking.
 

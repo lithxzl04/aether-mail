@@ -102,7 +102,7 @@ The window shows the accounts with their state in words, and adds and removes th
 
 The window writes, answers, forwards and sends mail, with files ([ADR-0026](decisions/ADR-0026-writing-mail.md), [T60](logs/index.md), [design](design/writing-mail.md#built)). Drafts are saved while typing and stay on this computer. A sent mail can be taken back for 10 seconds, and only `serve --sync` sends. The outbox shows what has not reached everybody, and asks the user where it is unclear. Connections were cut, the daemon killed and Aether locked at every point, and no mail arrived twice ([D51](research/protocol-trials.md#d51--sending-while-things-break)). Only local servers were used. The profile is now v10.
 
-Nothing is left to build before a first test account at a hosted provider. The first one, at Gmail, synced completely ([ADR-0024](decisions/ADR-0024-first-hosted-account.md), [D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). It has real mail and is used for reading only. Changes at Gmail were not tried yet.
+Nothing is left to build before a first test account at a hosted provider. The first one, at Gmail, synced completely ([ADR-0024](decisions/ADR-0024-first-hosted-account.md), [D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). Since 2026-12-26 it is used for changes too, but only with mails that the trial sent itself. Sending, stars, moves, deleting for good and `IDLE` worked there. The files of a long mail did not, which is corrected ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)).
 
 ## New mail without the wait • 2026-12-25
 

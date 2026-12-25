@@ -95,6 +95,7 @@ What the proposal did not say:
 - **More than one file:** they wait in line, also from different messages. Closing the window or a lock stops all of them and deletes the unfinished one.
 - **Pictures between the texts are attachments too.** The parser and JMAP leave them out, and the first list of a phone's mail was therefore empty. Now everything counts that is not shown as text. The list above an open message has them as well, for mail that is fetched from now on.
 - **A damaged file** is one with gaps or wrong signs, with another length than the list said, or with nothing in it although its length was unknown. The last one is how Dovecot answers for a part that does not exist.
+- **Gmail refuses to tell about a part that does not exist** (`NO`), where Dovecot sends nothing. Until 46606c7 Aether took that for a broken connection, and the list of a long mail never came ([D53](../research/protocol-trials.md#d53--changes-and-sending-at-gmail)). A refusal with a code that only holds for now still counts as one.
 - **At Fastmail's kind of server** the window's pieces are cut out of one long answer that the daemon keeps open between them. After a break it starts again and skips what is there already. A download that nobody asks for any more is dropped.
 
 Limits:

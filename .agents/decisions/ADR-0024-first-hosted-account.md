@@ -19,6 +19,18 @@ The account that was connected is not new. It has a few thousand real mails. The
 - An agent looks only at counts and errors, never at a sender, a subject or a text. Numbers in the notes are rounded.
 - Opening a mail in the window still marks it as read at Gmail. The user knows that.
 
+## Changed on 2026-12-26: the same account for changes too
+
+An agent proposed a new Gmail account to try sending, moving, deleting and `IDLE`. The user decided to use the existing one instead ("use the current email address as the test subject"). This replaces "for reading only" and the wait in the section above. It needs the build with writing mail and `IDLE`, so the profile of the trial becomes v10.
+
+The mail in it is real, so these limits stay:
+
+- **A trial acts only on mails that it sent itself,** from the account to the same account, with a random code in the subject. A script checks the code and the sender right before every change.
+- **Nothing is sent to anybody else.**
+- **An agent still looks only at counts, errors and its own mails,** never at another sender, subject or text.
+- **The user types the passphrase.** Without that nothing starts.
+- **What stays behind** is told to the user: archiving makes a label `Archive`, which Aether cannot remove.
+
 ## Why not Fastmail first
 
 V5 recommended it, because it has JMAP and IMAP. Gmail has only IMAP and no QRESYNC. The user wants Gmail, it costs nothing, and it has something no local server has: labels.

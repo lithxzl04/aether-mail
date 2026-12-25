@@ -87,4 +87,4 @@ What to know about it:
 - **A change of the user over JMAP** opens the event request again, which is one request more.
 - **In the real window** ([T62](../logs/index.md)) a new mail shows after 1.6 s over IMAP and 1.2 s over JMAP. The chosen line stays chosen, an open message stays open, and nothing typed is lost.
 - **Behind a proxy that holds back the event stream,** new mail comes with the look every 30 seconds, as before, and the account shows no error.
-- **Not tried at a hosted provider.** How often Gmail or others end `IDLE` or stay silent there is not known yet.
+- **At Gmail** `IDLE` works: three mails were in the list 1.2 to 4.2 s after Gmail had taken them ([D53](../research/protocol-trials.md#d53--changes-and-sending-at-gmail)). How it behaves there over a day is not known yet.

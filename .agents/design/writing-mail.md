@@ -98,7 +98,7 @@ Step 4 tries dragging a file into the window too, and keeps it if it works.
 
 - **An external editor.** [PROJECT](../../PROJECT.md) asks for it, so it comes, but with a proposal of its own after step 4. It is the one part that puts a draft on the disk in the open: Neovim as it is kept the text in its own files in three of three trials, and with the right switches in none ([G6](../research/gui-frameworks.md#g6--what-an-editor-leaves-of-a-draft--2026-12-24)). What happens to an open editor at a lock is not solved either.
 - Suggestions for addresses, further sender addresses of an account, `mailto:` links, a spell checker, HTML, signing and encrypting.
-- **Sending from the Gmail account by an agent.** It is approved for reading only. All trials use local servers.
+- **Sending from the Gmail account by an agent.** This changed on 2026-12-26: it may send to itself ([ADR-0024](../decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), and that worked ([D53](../research/protocol-trials.md#d53--changes-and-sending-at-gmail)).
 
 ## The questions
 

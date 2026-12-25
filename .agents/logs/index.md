@@ -623,3 +623,10 @@ T62 • 2026-12-25 • The checks of [new mail without the wait](../design/new-m
 **Mistake of the trial:** the first JMAP run took 23 to 30 seconds for everything. The proxy of the trials waited for the end of each answer, and the event stream has none. It passes the stream on now. That run shows what a user behind such a proxy gets: no error, and mail as late as before.
 
 Not covered: a hosted provider, a real screen, Orca itself, and a laptop that slept.
+
+T63 • 2026-12-26 • Sending, flags, files, moves and deleting at [Gmail](../decisions/ADR-0024-first-hosted-account.md), with mails that the trial sent itself ([D53](../research/protocol-trials.md#d53--changes-and-sending-at-gmail)). Everything worked but the files of a long mail, which is corrected in 46606c7 and then worked there too.
+
+- fmt, clippy and all 247 tests passed with the correction, one more ignored as before. The new test has Gmail's refusal, one that only holds for now, and a refused piece of a listed file.
+- `nix flake check` passed at 46606c7 in 18 minutes. The Gmail trial has that build now.
+
+**Mistakes of the trial:** its first way of cleaning up trusted the lists right after asking, but Aether hides a mail 10 seconds before the server hears of the move. It also forgot that the copy in Sent is a mail of its own at Dovecot. Both showed in the rehearsal and not at Gmail. zsh did not overwrite an old log again.
