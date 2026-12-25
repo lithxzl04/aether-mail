@@ -229,6 +229,20 @@ fn prefixed(prefix: &str, subject: &str) -> String {
     }
 }
 
+/// A subject without what programs put in front of it when they answer or forward.
+pub fn topic(subject: &str) -> &str {
+    let mut topic = subject.trim();
+    // English, and what German and Scandinavian programs write.
+    while let Some((prefix, rest)) = topic.split_once(':')
+        && ["re", "fwd", "fw", "aw", "wg", "sv", "vs"]
+            .iter()
+            .any(|one| prefix.trim_end().eq_ignore_ascii_case(one))
+    {
+        topic = rest.trim_start();
+    }
+    topic
+}
+
 /// The beginning of a reply. `senders` are the user's own accounts. Without `origin` it goes to
 /// whom the list names, and stands outside the conversation.
 pub fn answer(

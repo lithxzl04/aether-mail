@@ -3,7 +3,7 @@
 use gtk4::{gio, glib, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
 };
 
 mod imp {
@@ -91,6 +91,16 @@ pub fn follow(old: &[i64], at: usize, new: &[i64]) -> Option<u32> {
     same.or_else(next).map(|n| n as u32)
 }
 
+/// Keeps what is listed already in its place, so that a message does not jump away when it was
+/// read. New ones come first.
+pub fn settle(old: &[i64], new: Vec<i64>) -> Vec<i64> {
+    let (before, now): (HashSet<_>, HashSet<_>) =
+        (old.iter().copied().collect(), new.iter().copied().collect());
+    let fresh = new.into_iter().filter(|id| !before.contains(id));
+    let kept = old.iter().copied().filter(|id| now.contains(id));
+    fresh.chain(kept).collect()
+}
+
 impl Order {
     pub fn new() -> Self {
         glib::Object::new()
@@ -135,6 +145,13 @@ mod tests {
         ] {
             assert_eq!(follow(&old, at, new), expected, "{at} {new:?}");
         }
+    }
+
+    #[test]
+    fn a_message_stays_in_its_place_when_it_was_read() {
+        // 4 was read and would come after 2, 9 is new, and 3 is gone.
+        assert_eq!(settle(&[5, 4, 3, 2], vec![9, 5, 2, 4]), [9, 5, 4, 2]);
+        assert_eq!(settle(&[], vec![2, 1]), [2, 1]);
     }
 
     #[test]

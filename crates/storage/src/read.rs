@@ -8,7 +8,12 @@ use crate::{
     sync::split,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
-use std::{collections::BTreeSet, iter, path::Path};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+    iter,
+    path::Path,
+};
 
 /// Most mailboxes in one order.
 const MERGED: usize = 100;
@@ -153,6 +158,51 @@ impl Reader {
         let hidden = hidden(&tx, &mailboxes)?;
         spots.retain(|(_, id)| !hidden.contains(id));
         Ok((spots, next))
+    }
+
+    /// The same messages by a key of what the list shows of them, and the newest first where that
+    /// is the same.
+    // shortcut: reads every message each time. Store the keys once someone has a million.
+    pub fn sorted(
+        &mut self,
+        mailboxes: &[i64],
+        key: impl Fn(&Envelope, &BTreeSet<String>) -> String,
+    ) -> Result<Vec<i64>> {
+        let mailboxes: BTreeSet<_> = mailboxes.iter().copied().collect();
+        if mailboxes.len() > MERGED {
+            return Err(Error::InvalidInput);
+        }
+        let tx = self.db.transaction()?;
+        let waiting = waiting(&tx)?;
+        // Those that are listed already, because one can be in several of the mailboxes.
+        let mut left_out: HashSet<_> = hidden(&tx, &mailboxes)?.into_iter().collect();
+        let mut stmt = tx.prepare(
+            "SELECT m.local_id,m.sender,m.subject,m.received,m.flags,m.account,m.scope,m.remote_id
+            FROM mailbox b JOIN scope s ON s.account=b.account AND s.id=b.scope
+            JOIN placed p ON p.mailbox=b.id AND p.born<=s.visible AND p.seen>=s.visible
+            JOIN message m ON m.local_id=p.message WHERE b.id=?",
+        )?;
+        let mut found = Vec::new();
+        for mailbox in mailboxes {
+            let mut rows = stmt.query([mailbox])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if !left_out.insert(id) {
+                    continue;
+                }
+                let envelope = Envelope {
+                    sender: r.get(1)?,
+                    subject: r.get(2)?,
+                    received: r.get(3)?,
+                };
+                let mut flags = split(r.get(4)?);
+                overlay(&mut flags, waiting.get(&(r.get(5)?, r.get(6)?, r.get(7)?)));
+                let time = Reverse((envelope.received, id));
+                found.push((key(&envelope, &flags), time));
+            }
+        }
+        found.sort_unstable();
+        Ok(found.into_iter().map(|(_, Reverse((_, id)))| id).collect())
     }
 
     /// What a list shows. Leaves out messages that are gone.
@@ -392,6 +442,29 @@ mod tests {
         }
 
         let ids: Vec<_> = whole.iter().map(|(_, id)| *id).collect();
+        // With the same key for all, the time decides. Each message comes once here too.
+        assert_eq!(reader.sorted(&all, |_, _| String::new()).unwrap(), ids);
+        let by_sender = reader.sorted(&all, |envelope, _| envelope.sender.clone());
+        let rows = reader.rows(&by_sender.unwrap()).unwrap();
+        let shown = rows
+            .iter()
+            .map(|row| (&*row.envelope.sender, row.envelope.received));
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                ("s0", 50),
+                ("s0", 40),
+                ("s1", 30),
+                ("s1", 10),
+                ("s2", 30),
+                ("s2", 20),
+                ("s3", 30)
+            ]
+        );
+        let many: Vec<_> = (0..101).collect();
+        let refused = reader.sorted(&many, |_, _| String::new());
+        assert_eq!(refused, Err(Error::InvalidInput));
+
         let rows = reader.rows(&[ids[1], 999, ids[0]]).unwrap();
         let shown = rows.iter().map(|row| {
             let Envelope {

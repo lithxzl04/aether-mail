@@ -102,8 +102,20 @@ pub struct Refused {
 
 pub struct Order {
     pub revision: u64,
-    /// Newest first.
     pub messages: Vec<i64>,
+}
+
+/// How a list is sorted. Where that is the same for two messages, the newer one comes first.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sort {
+    #[default]
+    Newest,
+    /// Unread ones first.
+    Unread,
+    /// By the name that the list shows.
+    Sender,
+    /// Without `Re:` and the like, so that a conversation stands together.
+    Subject,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +131,18 @@ pub struct Row {
     /// Seconds since 1970 by the server's clock, or 0.
     pub received: i64,
     pub flags: Vec<String>,
+}
+
+/// The name in `Name <address>`, or the address if there is none. A sender can choose any name,
+/// so the open message shows both.
+pub fn name(sender: &str) -> &str {
+    let Some((name, address)) = sender.split_once('<') else {
+        return sender.trim();
+    };
+    match name.trim().trim_matches('"').trim() {
+        "" => address.split('>').next().unwrap_or(address),
+        name => name,
+    }
 }
 
 /// How much of a message's text is there.
@@ -416,11 +440,17 @@ impl Mail {
     }
 
     /// Every message in any of at most 100 mailboxes.
-    pub fn order(&mut self, mailboxes: &[i64]) -> io::Result<Order> {
+    pub fn order(&mut self, mailboxes: &[i64], sort: Sort) -> io::Result<Order> {
+        let by = match sort {
+            Sort::Newest => Value::Null,
+            Sort::Unread => "unread".into(),
+            Sort::Sender => "sender".into(),
+            Sort::Subject => "subject".into(),
+        };
         let mut order: Option<Order> = None;
         let mut after = Value::Null;
         loop {
-            let question = json!({"ask":"order","mailboxes":mailboxes,"after":after});
+            let question = json!({"ask":"order","mailboxes":mailboxes,"by":by,"after":after});
             let answer = self.get(&question)?;
             let messages = list(&answer["messages"], |id| number(id.as_i64()))?;
             let (more, next) = (!messages.is_empty(), answer["next"].clone());
@@ -799,16 +829,30 @@ mod tests {
     }
 
     #[test]
+    fn senders_are_shortened() {
+        assert_eq!(name("Jürgen Weiß <j@example.test>"), "Jürgen Weiß");
+        assert_eq!(name("\"山田 花子\" <h@example.test>"), "山田 花子");
+        assert_eq!(name("j@example.test"), "j@example.test");
+        assert_eq!(name(" <j@example.test>"), "j@example.test");
+        assert_eq!(name("\"\" <j@example.test"), "j@example.test");
+        assert_eq!(name(""), "");
+    }
+
+    #[test]
     fn a_long_order_is_read_to_its_end() {
         let (mut mail, server) = scripted(vec![
             json!({"revision":4,"messages":[9,8],"next":[50,8]}),
             json!({"revision":6,"messages":[7],"next":[40,7]}),
             json!({"revision":6,"messages":[],"next":null}),
         ]);
-        let order = mail.order(&[1, 2]).unwrap();
+        let order = mail.order(&[1, 2], Sort::Sender).unwrap();
         assert_eq!((order.revision, order.messages), (4, vec![9, 8, 7]));
-        let after: Vec<_> = server.join().unwrap();
-        let after: Vec<_> = after.iter().map(|question| &question["after"]).collect();
+        let questions: Vec<_> = server.join().unwrap();
+        assert!(questions.iter().all(|question| question["by"] == "sender"));
+        let after: Vec<_> = questions
+            .iter()
+            .map(|question| &question["after"])
+            .collect();
         assert_eq!(after, [&json!(null), &json!([50, 8]), &json!([40, 7])]);
     }
 

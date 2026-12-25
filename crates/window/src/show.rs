@@ -2,18 +2,6 @@
 use aether_ipc::{Attachment, State};
 use gtk4::glib::{DateTime, format_size};
 
-/// The name in `Name <address>`, or the address if there is none. A sender can choose any name,
-/// so the open message shows both.
-pub fn name(sender: &str) -> &str {
-    let Some((name, address)) = sender.split_once('<') else {
-        return sender.trim();
-    };
-    match name.trim().trim_matches('"').trim() {
-        "" => address.split('>').next().unwrap_or(address),
-        name => name,
-    }
-}
-
 /// The time today, the day this year, or the full date. `received` is in seconds since 1970, and
 /// 0 means unknown.
 pub fn date(received: i64, now: &DateTime) -> String {
@@ -94,16 +82,6 @@ mod tests {
         assert_ne!(about(State::Whole, " \n"), "");
     }
     use gtk4::glib::TimeZone;
-
-    #[test]
-    fn senders_are_shortened() {
-        assert_eq!(name("Jürgen Weiß <j@example.test>"), "Jürgen Weiß");
-        assert_eq!(name("\"山田 花子\" <h@example.test>"), "山田 花子");
-        assert_eq!(name("j@example.test"), "j@example.test");
-        assert_eq!(name(" <j@example.test>"), "j@example.test");
-        assert_eq!(name("\"\" <j@example.test"), "j@example.test");
-        assert_eq!(name(""), "");
-    }
 
     #[test]
     fn dates_are_as_short_as_possible() {

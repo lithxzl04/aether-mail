@@ -630,3 +630,29 @@ T63 • 2026-12-26 • Sending, flags, files, moves and deleting at [Gmail](../d
 - `nix flake check` passed at 46606c7 in 18 minutes. The Gmail trial has that build now.
 
 **Mistakes of the trial:** its first way of cleaning up trusted the lists right after asking, but Aether hides a mail 10 seconds before the server hears of the move. It also forgot that the copy in Sent is a mail of its own at Dovecot. Both showed in the rehearsal and not at Gmail. zsh did not overwrite an old log again.
+
+T64 • 2026-12-26 • The [new look](../design/user-interface.md#the-look) of the window, sorting and the entry for the launcher ([ADR-0028](../decisions/ADR-0028-look-and-order.md)), with invented mail and a local Dovecot on an invisible screen.
+
+- fmt, clippy and all 249 tests passed, one more ignored as before, and `nix flake check` passed in 19 minutes. Two are new: sorting through `mail.sock`, and mail that keeps its place with unread first. The one for the order in the profile covers sorting too.
+- **Every page was looked at** at 1366 pixels, and the list, the mailboxes and an open mail at 683 and 455 too. The icons were those of Papirus and Adwaita, and on the pages for writing there were none, so the buttons had words.
+- **Writing at a local server** went as before: kept, opened again, thrown away and back, sent and taken back, sent, and one copy each in Sent.
+- **The mouse alone** opened mailboxes, sorted, archived, took back, locked and unlocked.
+- **fuzzel** showed the entry with its icon, also for "mail".
+- **100,000 messages,** three runs each: newest first 77 to 109 ms and 42 to 51 ms for the two answers, every other order 417 to 516 ms each. The daemon used at most 85 MB.
+
+**Faults of the first version,** found in this way and corrected: `G` in the mailboxes led to the first one, because headings were counted. After `?` was closed all keys went to the mailboxes. After a mail was taken back the line still said that it is sent in 10 seconds.
+
+**Mistakes of the trial:** two runs looked at old pictures, because zsh did not overwrite a log and the run never started. `wtype` sends a capital letter without Shift, so `Shift+S` seemed broken. The trials now hold Shift.
+
+The user then opened it on the real screen with the Gmail account and said that it works. Not covered: Orca itself.
+
+T65 • 2026-12-26 • What the user met when adding a second Gmail account in the [new window](../design/user-interface.md#the-look): a list at the side that was too long, and a form that did not say which passphrase it wants.
+
+- **Accounts fold** at the side, one is open at most. The user chose this over hiding the folders of Gmail and over one list for all accounts.
+- **The form** fills in the servers of Gmail, asks for "Your Aether passphrase (the one you unlock with)", and says "that is not your Aether passphrase" instead of "wrong passphrase or damaged profile". The user had taken that for a bug. A passphrase with every printable sign worked in the form and on the start page, so no key is lost there.
+- fmt, clippy and all 250 tests passed, one of them new, one more ignored as before. `nix flake check` passed in 19 minutes.
+- Tried on the invisible screen with two invented accounts, by keys and by mouse, with one real one at a local Dovecot, and the form without a network.
+
+**Mistake of the trial:** two runs failed because `nix flake check` was compiling at the same time. The trials type at a fixed speed, so nothing else may run beside them. They passed afterwards with the package that the check had built.
+
+Two Gmail accounts sync beside each other in one profile, as the accounts page of the user shows.

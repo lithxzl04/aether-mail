@@ -1,5 +1,5 @@
 //! The page with the accounts, and the form that adds or removes one (ADR-0025).
-use super::{Window, ask, command, label, row_of, select, step};
+use super::{Window, ask, command, row_of, select, step};
 use crate::command::Place;
 use aether_ipc::{ADD, Account, Mail, REMOVE, STATUS, lines};
 use gtk4::{self as gtk, glib, prelude::*};
@@ -39,6 +39,14 @@ impl Server {
             user: user.build(),
         }
     }
+}
+
+/// Gmail's servers for reading and for sending.
+const GMAIL: [&str; 2] = ["imap.gmail.com", "smtp.gmail.com"];
+
+fn is_gmail(address: &str) -> bool {
+    let address = address.trim().to_lowercase();
+    address.ends_with("@gmail.com") || address.ends_with("@googlemail.com")
 }
 
 pub struct Accounts {
@@ -207,14 +215,11 @@ impl Accounts {
     }
 
     fn arrange(&mut self) {
-        let heading = label("heading");
-        heading.set_text("Accounts");
         let lines = gtk::Overlay::new();
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         lines.set_child(Some(&scrolled.child(&self.list).build()));
         self.none.set_can_target(false);
         lines.add_overlay(&self.none);
-        self.page.append(&heading);
         self.page.append(&lines);
         let name = gtk::accessible::Property::Label("Accounts");
         self.list.update_property(&[name]);
@@ -273,6 +278,23 @@ impl Accounts {
                 port.set_text(new);
             }
         });
+        let hosts = [self.server.host.clone(), self.smtp.host.clone()];
+        let (imap, filled) = (self.kinds[0].clone(), Cell::new(false));
+        self.address.connect_changed(move |address| {
+            let gmail = imap.is_active() && is_gmail(&address.text());
+            // What somebody typed stays.
+            if gmail && hosts.iter().all(|host| host.text().is_empty()) {
+                hosts
+                    .iter()
+                    .zip(GMAIL)
+                    .for_each(|(at, host)| at.set_text(host));
+                filled.set(true);
+            } else if !gmail && filled.replace(false) {
+                let ours = hosts.iter().zip(GMAIL);
+                let ours = ours.filter(|(at, host)| at.text() == *host);
+                ours.for_each(|(at, _)| at.set_text(""));
+            }
+        });
         let port = self.smtp.port.clone();
         self.starttls.connect_toggled(move |starttls| {
             let (old, new) = if starttls.is_active() {
@@ -286,7 +308,7 @@ impl Accounts {
         });
 
         let pass = gtk::Label::builder()
-            .label("The passphrase of Aether")
+            .label("Your Aether passphrase (the one you unlock with)")
             .xalign(0.0)
             .build();
         let named = gtk::accessible::Relation::LabelledBy(&[pass.upcast_ref()]);
@@ -400,7 +422,7 @@ impl Accounts {
         let missing = |what| Err(io::Error::other(format!("{what} is missing")));
         let pass = Zeroizing::new(self.pass.text().to_string());
         if pass.is_empty() {
-            return missing("The passphrase of Aether");
+            return missing("Your Aether passphrase");
         }
         if let Some(address) = &*self.leaving.borrow() {
             return Ok((REMOVE, lines(&[&pass, address])?));

@@ -65,7 +65,7 @@ nix build
 )
 ```
 
-Everything works with the mouse and with keys. The buttons at the top show their key when the pointer rests on them, and the bottom line lists all keys. Marking as read, starring, archiving and deleting work on the invented mail too. `m` shows the other mailboxes, and `a` there the accounts, where you can add and remove some. The two invented ones are not listed. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. It has invented attachments too: `a` lists them, and `Enter` saves one into your real download folder. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+Everything works with the mouse and with keys. The mailboxes are at the side. The buttons show their key when the pointer rests on them, and `?` lists all keys. `Shift+S` or the menu above the list changes its order. Marking as read, starring, archiving and deleting work on the invented mail too. `m` gives the keys to the mailboxes, and `a` there shows the accounts, where you can add and remove some. The two invented ones are not listed. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. It has invented attachments too: `a` lists them, and `Enter` saves one into your real download folder. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
 
 ## Storage tests
 
@@ -75,4 +75,4 @@ nix develop -c cargo test --locked -p aether-storage
 
 SQLCipher may report page authentication errors during deliberate wrong-key tests. Check the final test result. Use only synthetic profiles. The [storage contract](.agents/design/encrypted-storage.md) covers key handling and limits. Anyone with the recovery code can open the profile. Keep it separate from the database and backups. A passphrase change alone cannot revoke that code.
 
-The Nix build vendors locked Cargo sources, links the Nix packages of SQLCipher, libdbus, GTK 4 and WebKitGTK and checks the libraries. The output contains aetherd, the window `aether`, Rust library artifacts and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).
+The Nix build vendors locked Cargo sources, links the Nix packages of SQLCipher, libdbus, GTK 4 and WebKitGTK and checks the libraries. The output contains aetherd, the window `aether`, Rust library artifacts, an entry and an icon for the launcher, and the [SQLCipher notice](crates/storage/SQLCipher-LICENSE.md).

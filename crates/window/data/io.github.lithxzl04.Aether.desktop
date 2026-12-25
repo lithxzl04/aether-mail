@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Aether
+GenericName=Mail
+Comment=Read and write mail
+Exec=aether
+Icon=io.github.lithxzl04.Aether
+Categories=Network;Email;
+Keywords=mail;email;inbox;
+StartupNotify=true
+StartupWMClass=io.github.lithxzl04.Aether

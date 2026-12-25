@@ -1,5 +1,5 @@
 //! The page with the drafts on this computer, which is also the outbox (ADR-0026).
-use super::{Shared, Undo, Window, ask, label, now, select, step};
+use super::{Shared, Undo, Window, ask, now, select, step};
 use crate::{command::Place, show};
 use aether_ipc::{Decision, Departing, Heading, Mail, Recipient};
 use gtk4::{self as gtk, glib, prelude::*};
@@ -11,7 +11,6 @@ use std::{
 
 pub struct Letters {
     pub page: gtk::Box,
-    heading: gtk::Label,
     list: gtk::ListBox,
     none: gtk::Label,
     /// It shows the outbox and not the drafts.
@@ -113,7 +112,6 @@ impl Letters {
     pub fn new() -> Self {
         let new = Self {
             page: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            heading: label("heading"),
             list: gtk::ListBox::new(),
             none: gtk::Label::builder().css_classes(["quiet"]).build(),
             outbox: Cell::new(false),
@@ -126,7 +124,6 @@ impl Letters {
         lines.set_child(Some(&scrolled.child(&new.list).build()));
         new.none.set_can_target(false);
         lines.add_overlay(&new.none);
-        new.page.append(&new.heading);
         new.page.append(&lines);
         new
     }
@@ -206,7 +203,6 @@ impl Window {
             true => ("Outbox", "Everything is sent"),
             false => ("Drafts on this computer", "No drafts here"),
         };
-        page.heading.set_text(title);
         page.none.set_text(none);
         // It is not known yet.
         page.none.set_visible(false);
@@ -256,7 +252,12 @@ impl Window {
             page.list.select_row(page.list.row_at_index(*at).as_ref());
             page.selected() == selected
         });
-        select(&page.list, same.unwrap_or(row.min(ids - 1)));
+        let at = same.unwrap_or(row.min(ids - 1));
+        match self.choosing.get() {
+            // The focus stays where it is.
+            true => page.list.select_row(page.list.row_at_index(at).as_ref()),
+            false => select(&page.list, at),
+        }
         Ok(())
     }
 
@@ -312,7 +313,7 @@ impl Window {
             match answer {
                 Ok(true) => {
                     this.moved.borrow_mut().push(Undo::Thrown(draft));
-                    this.say("Thrown away. Press z to undo.");
+                    this.say_undo("Thrown away");
                 }
                 // It is gone, and the list will show that.
                 Ok(false) => {}

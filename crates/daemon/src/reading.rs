@@ -17,13 +17,13 @@ use crate::{
 };
 use aether_core::Scope;
 use aether_ipc::{
-    GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, TOO_LARGE, UNREACHABLE, invalid, receive, send,
-    send_bytes,
+    GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, TOO_LARGE, UNREACHABLE, invalid, name, receive,
+    send, send_bytes,
 };
 use aether_storage::{
-    Asked, Attachment, Departing, Draft, DraftFile, Error, Goal, Heading, Interrupter, Listed,
-    MAX_ATTEMPTS, Move, Mutation, Outgoing, Reader, RecipientState, RecipientStatus, Resolution,
-    Row, Saved, Shown, Spot, State, Store,
+    Asked, Attachment, Departing, Draft, DraftFile, Envelope, Error, Goal, Heading, Interrupter,
+    Listed, MAX_ATTEMPTS, Move, Mutation, Outgoing, Reader, RecipientState, RecipientStatus,
+    Resolution, Row, Saved, Shown, Spot, State, Store,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -31,7 +31,7 @@ use rustix::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -118,6 +118,18 @@ fn numbers(value: &Value, most: usize) -> Result<Vec<i64>, Fault> {
     let list = value.as_array().filter(|list| list.len() <= most);
     let list = list.ok_or(Fault::Invalid)?.iter();
     list.map(|n| n.as_i64().ok_or(Fault::Invalid)).collect()
+}
+
+type Key = fn(&Envelope, &BTreeSet<String>) -> String;
+
+/// What a list is sorted by.
+fn key(by: &Value) -> Result<Key, Fault> {
+    Ok(match by.as_str() {
+        Some("unread") => |_, flags| if flags.contains(SEEN) { "1" } else { "0" }.into(),
+        Some("sender") => |envelope, _| name(&envelope.sender).to_lowercase(),
+        Some("subject") => |envelope, _| writing::topic(&envelope.subject).to_lowercase(),
+        _ => return Err(Fault::Invalid),
+    })
 }
 
 fn mailbox(mailbox: Listed) -> Value {
@@ -754,7 +766,7 @@ impl Desk {
                     "mailboxes":mailboxes.collect::<Vec<_>>(),
                     "refused":{"count":count,"last":last}})
             }
-            Some("order") => {
+            Some("order") if question["by"].is_null() => {
                 let mailboxes = numbers(&question["mailboxes"], ROWS)?;
                 let after: Option<Spot> = match &question["after"] {
                     Value::Null => None,
@@ -765,6 +777,23 @@ impl Desk {
                 };
                 let (spots, next) = reader.order(&mailboxes, after, ORDER)?;
                 let messages: Vec<_> = spots.into_iter().map(|(_, id)| id).collect();
+                json!({"revision":revision,"messages":messages,"next":next})
+            }
+            Some("order") => {
+                let mailboxes = numbers(&question["mailboxes"], ROWS)?;
+                let from = match &question["after"] {
+                    Value::Null => 0,
+                    after => match numbers(after, 1)?[..] {
+                        [from] => usize::try_from(from).map_err(|_| Fault::Invalid)?,
+                        _ => return Err(Fault::Invalid),
+                    },
+                };
+                let all = reader.sorted(&mailboxes, key(&question["by"])?)?;
+                // shortcut: a longer list is sorted again for each part. If mail arrives between
+                // two of them, one can be missing or there twice until the window asks again,
+                // which it does at once.
+                let next = (all.len().saturating_sub(from) > ORDER).then(|| [from + ORDER]);
+                let messages: Vec<_> = all.into_iter().skip(from).take(ORDER).collect();
                 json!({"revision":revision,"messages":messages,"next":next})
             }
             Some("rows") => {
@@ -941,6 +970,20 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_sorted_by_what_they_show() {
+        let envelope = Envelope {
+            sender: "\"Zoë\" <a@example.test>".into(),
+            subject: "Re: AW: re : Plan: B".into(),
+            received: 1,
+        };
+        let read = BTreeSet::from([SEEN.to_owned()]);
+        let by = |by: &str, flags| key(&json!(by)).ok().unwrap()(&envelope, flags);
+        assert_eq!(by("sender", &read), "zoë");
+        assert_eq!(by("subject", &read), "plan: b");
+        assert!(by("unread", &BTreeSet::new()) < by("unread", &read));
+    }
+
+    #[test]
     fn questions_are_answered_and_nonsense_is_refused() {
         let (_tmp, _store, desk) = desk();
         let mut peer = Peer::new(&desk);
@@ -957,6 +1000,11 @@ mod tests {
         };
         let rest = json!({"ask":"order","mailboxes":[mailbox],"after":[200,new]});
         assert_eq!(peer.get(rest)["messages"], json!([old]));
+        let mut by_sender = json!({"ask":"order","mailboxes":[mailbox],"by":"sender"});
+        let sorted = json!({"revision":0,"messages":[new, old],"next":null});
+        assert_eq!(peer.get(by_sender.clone()), sorted);
+        by_sender["after"] = json!([1]);
+        assert_eq!(peer.get(by_sender)["messages"], json!([old]));
         let rows = peer.get(json!({"ask":"rows","messages":[old, 999]}));
         let row = json!({"id":old,"account":7,"folder":1,"remote":"1",
             "sender":"Jürgen <j@example.test>","subject":"Größe \"1\"","received":100,
@@ -1001,6 +1049,8 @@ mod tests {
             json!({"ask":"order","mailboxes":["1"]}),
             json!({"ask":"order","mailboxes":(0..101).collect::<Vec<_>>()}),
             json!({"ask":"order","mailboxes":[1],"after":[1]}),
+            json!({"ask":"order","mailboxes":[1],"by":"size"}),
+            json!({"ask":"order","mailboxes":[1],"by":"sender","after":[-1]}),
             json!({"ask":"rows","messages":vec![1; ROWS + 1]}),
             json!({"ask":"rows","messages":[1.5]}),
             json!({"ask":"text"}),

@@ -107,3 +107,7 @@ Nothing is left to build before a first test account at a hosted provider. The f
 ## New mail without the wait • 2026-12-25
 
 New mail shows after one to two seconds instead of up to 30 ([ADR-0027](decisions/ADR-0027-new-mail.md), [T61](logs/index.md), [design](design/new-mail.md#built)). The server says that something changed, over IMAP for the inbox and over JMAP for the whole account, and Aether then looks right away. The look every 30 seconds stays as the safety net. It worked against a local Dovecot and a local Stalwart ([D52](research/protocol-trials.md#d52--new-mail-over-idle-and-the-event-source)). No package, profile version or window code changed.
+
+## A nicer window • 2026-12-26
+
+The mailboxes stay at the side, the colours are neutral and dark, buttons have icons, and `?` shows all keys ([ADR-0028](decisions/ADR-0028-look-and-order.md), [T64](logs/index.md), [design](design/user-interface.md#the-look)). The list can be sorted by time, unread first, by sender and by subject. The package has an icon and an entry for the launcher. No package and no profile version changed.

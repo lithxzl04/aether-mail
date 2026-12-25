@@ -29,7 +29,7 @@ IMAP needs a parser for names such as `=?utf-8?q?J=C3=BCrgen?=`. That is chosen 
 |Question|Answer|
 |---|---|
 |mailboxes|accounts, mailboxes, names, roles|
-|order of some mailboxes|the numbers of all messages in them, newest first, at most 65,536 per answer|
+|order of some mailboxes|the numbers of all messages in them, newest first or [sorted](user-interface.md#the-look), at most 65,536 per answer|
 |rows for up to 200 numbers|sender, subject, time, flags|
 |one message|its text|
 |wait for a change|answers once something changed, at most twice a second. Asked on a connection of its own|

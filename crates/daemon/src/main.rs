@@ -243,8 +243,12 @@ impl Vault {
     ) -> io::Result<&'static str> {
         let refuse =
             |reason: &str| io::Error::other(reason.trim_start_matches("error ").to_owned());
-        // While everything is still open, so that a typo costs nothing.
-        Store::check(&path, &pass).map_err(|error| refuse(unlock_error(&error)))?;
+        // While everything is still open, so that a typo costs nothing. The profile was read with
+        // the right one, so it is not damaged.
+        Store::check(&path, &pass).map_err(|error| match error {
+            Error::Unreadable => refuse("that is not your Aether passphrase"),
+            error => refuse(unlock_error(&error)),
+        })?;
         let _transition = hold(&self.transition);
         let mut state = hold(&self.state);
         // Or a request that comes right after a screen lock would unlock again.
@@ -669,7 +673,7 @@ mod tests {
         let desk = vault.desk().unwrap();
         let wrong = Zeroizing::new("wrong".to_owned());
         let error = change(&wrong, &add("a@example.test")).unwrap_err();
-        assert_eq!(error, "wrong passphrase or damaged profile");
+        assert_eq!(error, "that is not your Aether passphrase");
         assert!(Arc::ptr_eq(&desk, &vault.desk().unwrap()));
 
         assert_eq!(change(&pass, &add("a@example.test")), Ok("unlocked"));
