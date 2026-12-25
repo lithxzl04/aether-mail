@@ -6,6 +6,7 @@ use super::{
     jmap::submission::message_id,
     label, recognize, target,
     text::{self, ATTACHMENTS, Address, Behind, Found, Header, Part, time},
+    unless,
 };
 use crate::{
     outbox::since_1970,
@@ -37,7 +38,9 @@ use imap_next::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    future::pending,
     num::NonZeroU32,
+    pin::{Pin, pin},
     sync::Arc,
     time::Duration,
     vec::IntoIter,
@@ -64,6 +67,8 @@ const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// The same where the server says so itself, in case it leaves something out.
 const COMPARE_ANYWAY: Duration = Duration::from_secs(24 * 60 * 60);
 const INBOX: &str = "INBOX";
+/// How long a server may take to end IDLE. A user can be waiting for it.
+const LEAVE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Longer senders and subjects together are cut, so that a full page stays under the page cap.
 const HEADER: u32 = 8192;
 /// The subject of a message whose own one cannot be read, so that it does not go missing.
@@ -116,6 +121,14 @@ struct Selected {
     writable: bool,
     /// The flags that can be stored, and whether new keywords can be made.
     permanent: Option<(BTreeSet<String>, bool)>,
+}
+
+impl Selected {
+    /// Differs if anything changed that the server would report.
+    fn look(&self) -> [u64; 4] {
+        let [epoch, next, exists] = [self.epoch, self.next, self.exists].map(u64::from);
+        [epoch, next, exists, self.modseq]
+    }
 }
 
 /// What is left of an answer that did not fit in one page. It is only good for a request that
@@ -192,8 +205,21 @@ struct Connection {
     moves: bool,
     /// It can remove single messages (RFC 4315).
     removes: bool,
+    /// It says when something changes in the open folder (RFC 2177). False again once it refused.
+    idles: bool,
     selected: Option<Selected>,
     ahead: Option<Ahead>,
+    /// What the inbox looked like when it was last read.
+    seen: Option<[u64; 4]>,
+}
+
+/// What matters during IDLE.
+enum Heard {
+    Accepted,
+    /// Something changed in the folder.
+    News,
+    /// IDLE is over, or never began.
+    Ended,
 }
 
 enum Reply {
@@ -603,8 +629,10 @@ impl Connection {
             condstore: false,
             moves: false,
             removes: false,
+            idles: false,
             selected: None,
             ahead: None,
+            seen: None,
         };
         let Event::GreetingReceived { greeting } = this.event().await? else {
             return Err(Protocol);
@@ -621,6 +649,7 @@ impl Connection {
         this.condstore = offered.contains(&Capability::CondStore);
         this.moves = offered.contains(&Capability::Move);
         this.removes = offered.contains(&Capability::UidPlus);
+        this.idles = offered.contains(&Capability::Idle);
         if offered.contains(&Capability::QResync) {
             let qresync = CapabilityEnable::try_from("QRESYNC").map_err(|_| Protocol)?;
             let capabilities = Vec1::from(qresync.clone());
@@ -703,22 +732,26 @@ impl Connection {
 
     async fn event(&mut self) -> std::result::Result<Event, Broken> {
         loop {
+            if let Some(event) = self.step().await? {
+                return Ok(event);
+            }
+            self.fill().await?;
+        }
+    }
+
+    /// Sends what is queued, and takes the next event out of what was read. `None` if that needs
+    /// more input. Dropping this can leave half a command at the server.
+    async fn step(&mut self) -> std::result::Result<Option<Event>, Broken> {
+        loop {
             match self.client.next() {
-                Ok(event) => return Ok(event),
+                Ok(event) => return Ok(Some(event)),
                 Err(Interrupt::Io(Io::Output(bytes))) => {
                     let sent = self.socket.write_all(&bytes).await;
                     sent.map_err(|_| Interrupted)?;
                     // TLS can hold back what the socket did not take at once.
                     self.socket.flush().await.map_err(|_| Interrupted)?;
                 }
-                Err(Interrupt::Io(Io::NeedMoreInput)) => {
-                    let mut bytes = [0; 4096];
-                    let read = self.socket.read(&mut bytes).await;
-                    match read.map_err(|_| Interrupted)? {
-                        0 => return Err(Interrupted.into()),
-                        n => self.client.enqueue_input(&bytes[..n]),
-                    }
-                }
+                Err(Interrupt::Io(Io::NeedMoreInput)) => return Ok(None),
                 Err(Interrupt::Error(
                     Error::MalformedMessage { discarded_bytes }
                     | Error::ResponseTooLong { discarded_bytes },
@@ -726,6 +759,135 @@ impl Connection {
                 Err(Interrupt::Error(_)) => return Err(Protocol.into()),
             }
         }
+    }
+
+    /// Waits for input. Dropping this loses nothing.
+    async fn fill(&mut self) -> Result<()> {
+        let mut bytes = [0; 4096];
+        match self.socket.read(&mut bytes).await {
+            Ok(0) | Err(_) => Err(Interrupted),
+            Ok(n) => {
+                self.client.enqueue_input(&bytes[..n]);
+                Ok(())
+            }
+        }
+    }
+
+    /// The next thing that matters during IDLE, or `None` if `stop` ends first. Then nothing is
+    /// lost, and IDLE goes on.
+    async fn hear(
+        &mut self,
+        tag: &str,
+        mut stop: Pin<&mut (impl Future<Output = ()> + Send)>,
+    ) -> Result<Option<Heard>> {
+        loop {
+            let event = match self.step().await {
+                Ok(Some(event)) => event,
+                Ok(None) => match unless(stop.as_mut(), self.fill()).await {
+                    Some(read) => {
+                        read?;
+                        continue;
+                    }
+                    None => return Ok(None),
+                },
+                // A server that writes something odd would otherwise report without end.
+                Err(Broken::Rejected(_)) => continue,
+                Err(broken) => return Err(broken.into()),
+            };
+            let exists = self.selected.as_ref().map(|selected| selected.exists);
+            match event {
+                Event::IdleAccepted { .. } => return Ok(Some(Heard::Accepted)),
+                // Also if it accepted before, and ends without being asked.
+                Event::IdleRejected { .. } => {
+                    self.busy = false;
+                    self.idles = false;
+                    return Ok(Some(Heard::Ended));
+                }
+                Event::DataReceived { data } => match data {
+                    // Some servers repeat the number.
+                    Data::Exists(n) if Some(n) == exists => {}
+                    Data::Exists(_)
+                    | Data::Expunge(_)
+                    | Data::Vanished { .. }
+                    | Data::Fetch { .. } => return Ok(Some(Heard::News)),
+                    _ => {}
+                },
+                Event::StatusReceived { status } => match status {
+                    // Often only a sign of life.
+                    Status::Untagged(_) => {}
+                    Status::Tagged(end) if end.tag.as_ref() == tag => {
+                        self.busy = false;
+                        return Ok(Some(Heard::Ended));
+                    }
+                    Status::Tagged(_) => return Err(Protocol),
+                    Status::Bye(_) => return Err(Interrupted),
+                },
+                Event::IdleCommandSent { .. } | Event::IdleDoneSent { .. } => {}
+                _ => return Err(Protocol),
+            }
+        }
+    }
+
+    /// Opens the inbox and starts IDLE there. Returns if there is something new already, and the
+    /// tag of IDLE if that runs.
+    async fn idle(&mut self) -> Result<(bool, Option<String>)> {
+        self.select(INBOX, None).await?;
+        // The server reports only what comes after this, so what came between the last look and now
+        // would wait for the next one.
+        if self.selected.as_ref().map(Selected::look) != self.seen {
+            return Ok((true, None));
+        }
+        let tag = self.send(CommandBody::Idle)?;
+        let mut news = false;
+        // The library ignores a DONE before the server has accepted.
+        while let Some(heard) = self.hear(&tag, pin!(pending())).await? {
+            match heard {
+                Heard::News => news = true,
+                Heard::Accepted => return Ok((news, Some(tag))),
+                Heard::Ended => break,
+            }
+        }
+        Ok((news, None))
+    }
+
+    /// Ends IDLE. True if there was something new meanwhile.
+    async fn leave(&mut self, tag: &str) -> Result<bool> {
+        self.client.set_idle_done().ok_or(Protocol)?;
+        let mut news = false;
+        while let Some(heard) = self.hear(tag, pin!(pending())).await? {
+            match heard {
+                Heard::News => news = true,
+                Heard::Ended => return Ok(news),
+                Heard::Accepted => break,
+            }
+        }
+        Err(Protocol)
+    }
+
+    /// True once something is new in the inbox since it was last read, and false once `stop` ends.
+    async fn listen(
+        &mut self,
+        mut stop: Pin<&mut (impl Future<Output = ()> + Send)>,
+    ) -> Result<bool> {
+        let began = timeout(CONNECT_LIMIT, self.idle()).await;
+        let (mut news, mut tag) = began.map_err(|_| Interrupted)??;
+        while let (false, Some(running)) = (news, &tag) {
+            match self.hear(running, stop.as_mut()).await? {
+                Some(Heard::News) => news = true,
+                Some(Heard::Ended) => tag = None,
+                Some(Heard::Accepted) => return Err(Protocol),
+                None => break,
+            }
+        }
+        match tag {
+            Some(tag) => {
+                let left = timeout(LEAVE_LIMIT, self.leave(&tag)).await;
+                news |= left.map_err(|_| Interrupted)??;
+            }
+            None if !news => stop.await,
+            None => {}
+        }
+        Ok(news)
     }
 
     /// Queues a command. Its bytes leave with the first `reply`.
@@ -1206,6 +1368,9 @@ impl Connection {
         let mut report = self.select(folder, since).await?;
         let selected = self.selected.as_ref().ok_or(Interrupted)?;
         let (epoch, modseq, end) = (selected.epoch, selected.modseq, selected.next);
+        if folder == INBOX {
+            self.seen = Some(selected.look());
+        }
         // QRESYNC reports deletions. Otherwise the messages are counted.
         let count_new = !(self.qresync && modseq > 0);
         let now = since_1970().as_secs();
@@ -1949,6 +2114,19 @@ impl Mailbox for Imap {
             next: (!last).then_some(from + used as u64),
             damaged,
         }))
+    }
+
+    async fn listen(
+        &mut self,
+        stop: Pin<&mut (impl Future<Output = ()> + Send)>,
+    ) -> Result<Option<String>> {
+        let ready = |connection: &&mut Connection| connection.idles && connection.seen.is_some();
+        let Some(connection) = self.connection.as_mut().filter(ready) else {
+            stop.await;
+            return Ok(None);
+        };
+        let news = connection.listen(stop).await?;
+        Ok(news.then(|| INBOX.to_owned()))
     }
 
     fn disconnect(&mut self) {

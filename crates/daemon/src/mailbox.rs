@@ -412,7 +412,6 @@ async fn call<T>(answer: impl Future<Output = Result<T, Failure>>) -> Result<T, 
 
 /// The result of `work`, or `None` if `stop` ended first. Then `work` is dropped, so it must be
 /// something that loses nothing by that.
-#[cfg_attr(not(test), expect(dead_code, reason = "the adapters use it next"))]
 async fn unless<T>(
     mut stop: Pin<&mut impl Future<Output = ()>>,
     work: impl Future<Output = T>,

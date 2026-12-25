@@ -46,7 +46,7 @@ fn imap(host: &str, port: u16) -> Imap {
 }
 
 /// One script per connection. A connection closes after its last answer.
-fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
+pub(super) fn peer(scripts: Vec<Script>) -> (Imap, JoinHandle<()>) {
     let (port, server) = serve_text(scripts);
     (imap("localhost", port), server)
 }
@@ -161,6 +161,7 @@ fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure>
     Ok((coverage, changes.into_iter().map(change).collect()))
 }
 
+pub(super) const LIST: &str = "LIST \"\" *";
 pub(super) const SELECT: &str = "SELECT INBOX";
 const SINCE_9: &str = "SELECT INBOX (QRESYNC (42 9))";
 
@@ -1562,7 +1563,6 @@ fn a_server_without_a_trusted_certificate_never_gets_the_password() {
 
 #[test]
 fn a_connection_that_died_since_the_last_round_is_noticed_soon() {
-    const LIST: &str = "LIST \"\" *";
     let mut script = hello(false);
     script.push((LIST, "* LIST () \"/\" INBOX\r\nTAG OK done\r\n".into()));
     // Reads the command and stays silent.

@@ -1868,6 +1868,7 @@ fn retries_grow_with_jitter_and_saturate() {
 }
 
 mod imap;
+mod imap_idle;
 mod listening;
 mod stored;
 mod wire;
