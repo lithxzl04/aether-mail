@@ -146,5 +146,5 @@ What to know about it:
 - **A mail that did not leave** is tried again after 15 minutes, or at once with `r` in the outbox.
 - **A copy is given up after three tries,** and the outbox says so.
 - **Sending over JMAP can leave drafts behind** in the server's folder for drafts, one for each try that broke ([ADR-0007](../decisions/ADR-0007-outgoing-mail.md#drafts-over-jmap--2026-12-22)).
-- **New mail still takes up to 30 seconds,** also an answer to what was just sent, because Aether does not use IDLE or push yet.
+- **An answer to what was just sent** shows after a second or two, since [Aether listens for new mail](new-mail.md#built).
 - **Forwarding without a server** waits up to 70 seconds for the files, then says that they are missing. "Stop" ends it earlier.

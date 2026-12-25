@@ -1,20 +1,26 @@
 # Handoff • 2026-12-25
 
-Claimed • Claude in a cloud session • [new mail without the wait](design/new-mail.md) • crates/daemon/src/mailbox*, its tests, and the notes about it • 2026-12-25 11:50 UTC
-
 ## Start here
 
 Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to and with writing mail, on 2026-12-25, as the user asked. The user then said to stop for now, so nothing new was started. Ask before the next push. A normal push is enough.
+**Pushed:** everything up to and with writing mail (31f11b7), on 2026-12-25, as the user asked. Ask before the next push. A normal push is enough.
 
-**Done last:** writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
+**Not pushed:** [new mail without the wait](design/new-mail.md#built), on the branch `new-mail`, made in a cloud session that had no remote. The user got it as a git bundle.
+
+**To do on the laptop before it is pushed or used:**
+1. `nix flake check`. The cloud session had no WebKit, so the window was not built and its tests did not run. Its code did not change. Three tests that depend on timing [can fail](logs/index.md), also without this work.
+2. A look at the window while a mail arrives at a local server.
+
+**Done last:** new mail without the wait, all four steps ([T61](logs/index.md), [ADR-0027](decisions/ADR-0027-new-mail.md)). Before that, writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
 **The Gmail trial has the build of T59** since 2026-12-24, as the user asked. `.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. Its daemon was not running then. A second real account needs the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)), also now that the window offers it.
 
-**Do not give the Gmail trial the new build without asking.** It changes that profile to v10, which the old build refuses, and its window could then really send. The old profile stays for 7 days as `profile.v9.db`. The user has to agree to both, because the account is approved for reading only.
+**Do not give the Gmail trial the new build without asking.** It changes that profile to v10, which the old build refuses, its window could then really send, and it would keep `IDLE` open at Gmail. The old profile stays for 7 days as `profile.v9.db`. The user has to agree to both, because the account is approved for reading only.
 
-**What is missing most now** is new mail without the wait of up to 30 seconds (IDLE and push), and a trial of sending at a hosted provider, which needs an account without real mail.
+**What is missing most now** is a trial of sending at a hosted provider, which needs an account without real mail. The same account could show how a provider behaves with `IDLE`.
+
+**Small and open:** the three tests that depend on timing ([T61](logs/index.md)). One of them shows a real limit: a change that waits during a full scan is sent up to 30 seconds later.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own

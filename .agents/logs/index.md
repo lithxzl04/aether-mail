@@ -581,3 +581,24 @@ T60 • 2026-12-24 • [Writing mail](../design/writing-mail.md) (ADR-0026), ste
 **Mistakes of the trial:** zsh did not overwrite an old script again. `wtype -k G` sends `g`. A script expected new mail within 10 seconds, but Aether looks every 30. Stalwart does not deliver to the sender's own address if the copy in Sent has the same ID, which looked like lost mail. The comparison of texts before the upgrade began before the old program had all of them.
 
 Not covered: a hosted provider, a power failure, a full disk, Orca itself, a real mouse, and input methods for Japanese or Chinese.
+
+T61 • 2026-12-25 • [New mail without the wait](../design/new-mail.md) (ADR-0027), steps 1 to 4, at base 31f11b7. In a cloud container with the tools of the pinned nixpkgs, **without the window** and without `nix develop`, because that would compile WebKit.
+
+- fmt and clippy passed for each of the three commits, clippy without the window crate. `cargo audit` found no vulnerability, and only the known warning about chrono. No package was added.
+- **Tests:** 12 are new. In the last full run 228 of 231 passed, one more was ignored as before, and three failed. Those three fail as often without this work, see below.
+- **11 breaks made on purpose** in copies of the code. Two of them were not noticed at first: the limit for the size of an event, and silence on a stream that is already open. Both tests were made stricter, and then all were caught.
+- **Real servers:** [D52](../research/protocol-trials.md#d52--new-mail-over-idle-and-the-event-source). New mail shows after 1.5 s over IMAP and 1.0 s over JMAP.
+
+**Three tests that depend on timing.** Repeated with several at once on 4 cores, the program before and now:
+
+|Test|Before|Now|Why|
+|---|---|---|---|
+|`a_file_takes_turns_with_changes_and_texts`|18 of 40 failed|17 of 40|It wants a text between two pieces of a file. If the next question for a piece is quick enough, there is none. Not looked into further|
+|`a_queued_change_wakes_the_task_and_survives_a_new_scan`|2 of 40|3 of 40|A change that waits during a full scan goes out with the next round, [up to 30 seconds later](../design/provider-interface.md#writes). The test wakes the task three times, which usually starts that round at once. With a single wake-up the old program failed 5 of 5|
+|`a_move_waits_until_it_may_be_sent`|2 of 15|1 of 15|The time is stored in whole milliseconds, rounded up. A quick look then finds up to 1 ms more than the limit of the test|
+
+They were left as they are, because they are not part of this.
+
+**Mistakes on the way:** tests as root fail where the daemon hides something from others. The first copies for the breaks shared one build folder, because the Nix shell sets a variable called `name`. One break had a typing error and counted as caught.
+
+Not covered: `nix flake check`, the window with this daemon, and any hosted provider.

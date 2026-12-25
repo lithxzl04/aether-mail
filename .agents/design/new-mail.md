@@ -1,6 +1,6 @@
 # New mail without the wait • 2026-12-25
 
-Approved as recommended ([ADR-0027](../decisions/ADR-0027-new-mail.md)). The server tells Aether that something changed, and Aether then looks right away. It needs no new package, no new profile version and no change to [mail.sock](ipc.md#mailsock) or the window.
+Approved as recommended ([ADR-0027](../decisions/ADR-0027-new-mail.md)) and [built](#built). The server tells Aether that something changed, and Aether then looks right away. It needs no new package, no new profile version and no change to [mail.sock](ipc.md#mailsock) or the window.
 
 ## Problem
 
@@ -52,9 +52,9 @@ RFC 2177 asks for a new `IDLE` every 29 minutes. The look every 30 seconds does 
 ### 5. JMAP
 
 - **The address** comes from the session (`eventSourceUrl`). The login goes there only under the [rule of ADR-0011](connections.md#jmap-discovery-and-login): HTTPS, and the account's host or a subdomain.
-- **One request that stays open** across the looks, with `types=Email`, `closeafter=no` and `ping=60`. What arrives while Aether is busy waits in the connection, so there is no gap as with IMAP. Only what changes between the first look and the opening can take 30 seconds.
-- **Not every change is news.** The event names the new state. If the last look ended there, which is the case after changes of Aether itself, nothing happens.
-- **Silence for 150 seconds** means that the connection is dead, and it is opened again. The interval that the server names is not used, because Stalwart was [reported](https://support.stalw.art/t/jmap-event-source-reports-interval-in-ms-instead-of-seconds/887) to name milliseconds.
+- **One request that stays open** across the looks, with `types=Email`, `closeafter=no` and `ping=60`. What arrives while Aether is busy waits in the connection, so there is no gap as with IMAP. Only what changes between a look and the opening can take 30 seconds. That is the case at the start, and after every change of the user, because that [starts a new session](connections.md#jmap-discovery-and-login).
+- **Not every change is news.** The event names the new state. If the last look ended there, nothing happens.
+- **Silence for 150 seconds** means that the connection is dead. The next look opens a new one. The interval that the server names is not used, because Stalwart was [reported](https://support.stalw.art/t/jmap-event-source-reports-interval-in-ms-instead-of-seconds/887) to name milliseconds.
 - **At most 64 KiB per event.** More, or something that cannot be read, ends it.
 - **A server without it,** or one that refuses it, is not asked again in that session. 429 and 503 are a pause.
 
@@ -66,3 +66,23 @@ RFC 2177 asks for a new `IDLE` every 29 minutes. The look every 30 seconds does 
 4. A check with a local Dovecot and a local Stalwart: how long a mail takes, broken connections, a lock while listening, and what an idle account costs before and after.
 
 The Gmail account is not part of it. It would need the new build, which changes that profile ([handoff](../handoff.md#start-here)).
+
+## Built
+
+All four steps, on 2026-12-25 ([T61](../logs/index.md), [D52](../research/protocol-trials.md#d52--new-mail-over-idle-and-the-event-source)). The code is `listen` in [mailbox.rs](../../crates/daemon/src/mailbox.rs), [imap.rs](../../crates/daemon/src/mailbox/imap.rs) and [events.rs](../../crates/daemon/src/mailbox/jmap/events.rs).
+
+|With local servers|Before|Now|
+|---|---|---|
+|New mail in the list, Dovecot over IMAP|up to 30 s|1.5 s|
+|New mail in the list, Stalwart over JMAP|up to 30 s|1.0 s|
+|A flag that another program changed|up to 30 s|the same 1.5 s and 1.0 s|
+|Lock|11 to 16 ms ([D34](../research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart))|10 to 12 ms|
+
+One second of that is the wait for more changes, which is on purpose. The text of a new mail is there at the same time.
+
+What to know about it:
+
+- **After a broken connection** the account waits for the next look, as before, so up to 30 seconds. If the connection only went silent, 10 more are needed to notice it.
+- **An account that nobody writes to costs more than before,** but little: about 1.3 KB per minute more over IMAP, and one more open connection over JMAP. The processor time of the daemon was the same.
+- **A change of the user over JMAP** opens the event request again, which is one request more.
+- **Not tried at a hosted provider.** How often Gmail or others end `IDLE` or stay silent there is not known yet.

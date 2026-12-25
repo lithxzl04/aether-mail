@@ -914,3 +914,52 @@ High confidence for these inputs. Not covered: random input, and what other mail
 **A profile of the last build (v9) in the new one:** 30 mails with text were synced by the old program from the Nix store. The new one opened the profile in 1 to 3 s, without the server, and all texts were equal. A reply to all then went only to the sender, as the window says. With the server, one question filled in `Reply-To`, `Cc` and the conversation. The old program refuses the new profile, and `profile.v9.db` is there.
 
 High confidence for these servers. Not covered: a hosted provider, several recipients with different fates in the middle of a crash (a unit test does that), a power failure, and a disk that is full.
+
+## D52 • New mail over IDLE and the event source
+
+2026-12-25 • The real daemon (debug build) with a local Dovecot 2.4.5 and a local Stalwart 0.15.5 from the pinned nixpkgs, as a normal user in a network with nothing but loopback, in a cloud container and not on the laptop. Program before: 31f11b7. A second client in Python added mail and set flags over IMAP. A proxy between the daemon and the servers counted, cut and froze connections. All data was invented. The scripts are not kept.
+
+**How long it takes,** from the moment the server had it, in one run of 55 seconds each:
+
+|What|Before, one value|Now|
+|---|---|---|
+|New mail in the list, IMAP|25.9 s|1.51 to 1.53 s, 8 mails|
+|New mail in the list, JMAP|25.9 s|1.01 to 1.03 s, 10 mails|
+|Its text|the same moment|at most 0.02 s later|
+|A flag of the other client, IMAP and JMAP|28.3 s|1.51 to 1.53 s and 1.01 to 1.03 s|
+|A star of the user reaches the server|1.0 s|1.0 s|
+
+The one value before is not an average. It depends on when the last look was, with 30 seconds as the worst case. Of the 1.5 seconds with Dovecot, one is Aether's wait for more changes. The rest was not traced.
+
+**What an idle account costs** in 60 seconds, inside TCP, with TLS:
+
+|Account|Writes|Bytes up|Bytes down|New connections|
+|---|---|---|---|---|
+|IMAP before|4|204|1,056|0|
+|IMAP now|10|404|2,167|0|
+|JMAP before|2|722|662|0|
+|JMAP now|4|1,204|1,197|1|
+
+The new connection is the one for requests, because the event source keeps the first one. In 172 seconds it stayed at one. The daemon used 30 ms of processor time in 60 seconds, before and now, with both accounts. The clock for that has steps of 10 ms.
+
+**When things break:**
+
+|What|Result|
+|---|---|
+|Connection cut, 1 s later a new mail|there after 26 s, with the next look, and the account shows no error|
+|IMAP connection frozen, 1 s later a new mail|there after 36 s: 26 until the look, 10 until the silence counts|
+|The mail after that|1.5 and 1.0 s again|
+|12 locks while listening|10.2 to 11.6 ms, and all mail that came meanwhile is there after the unlock|
+|172 s in which only pings came over JMAP|the next mail after 1.03 s|
+
+**What Stalwart 0.15.5 does:**
+
+- It answers the event request at once. That it [hangs until the first event](https://support.stalw.art/t/bug-jmap-eventsource-connection-hangs-indefinitely-on-valid-authorization/927) did not happen here. Aether could stand it, which a scripted server tests.
+- **It names the ping interval in milliseconds:** `{"interval": 30000}`, as [reported](https://support.stalw.art/t/jmap-event-source-reports-interval-in-ms-instead-of-seconds/887). RFC 8620 has seconds there. Aether does not read it.
+- A wish for a ping every 5 seconds became 30.
+
+**A change of the user over JMAP** took 10 writes instead of 8. A flag change always starts a new session, and the event request has to be opened again with it.
+
+**Mistakes of the trial:** the proxy first had another port than the one Stalwart names in its session, and Aether rightly refused to go there with the login. Dovecot wanted IPv6, which the container has not. The old program needed so long for each mail that one run ended too early.
+
+High confidence for these servers. Not covered: a hosted provider, Dovecot without QRESYNC in this trial (scripted only), a server that really hangs up after some minutes of `IDLE`, a laptop that slept, and a large inbox.

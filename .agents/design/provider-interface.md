@@ -29,6 +29,7 @@ trait Mailbox: Send + 'static {
     async fn relocated(&mut self, folder: &str, wish: &Move) -> Result<bool, Failure>;
     async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure>;
     async fn bodies(&mut self, folder: &str, ids: &[String], limit: u32) -> Result<Vec<(String, Body)>, Failure>;
+    async fn listen(&mut self, stop: Pin<&mut impl Future<Output = ()>>) -> Result<Option<String>, Failure>;
     fn disconnect(&mut self);
 }
 ```
@@ -38,6 +39,8 @@ A folder is the string the adapter needs to find it again. `mailboxes` names wha
 An `Item` is a message with its text, its envelope (sender, subject and time received) and its marks (flags and mailboxes), new marks for a stored message, or a deletion. In a delta an adapter sends marks alone for a message that existed at the cursor, so it need not fetch the text again. JMAP lists created and updated IDs apart, and in IMAP new messages are the UIDs from the cursor's UIDNEXT on. A scan always sends the text. If the marked message is not stored, rule 2 was broken and the same page would fail forever, so the folder is scanned again.
 
 `Part`, `Full` and `Delta` map one to one to the store's `More`, `Complete` and `Delta`. Resetting is the daemon's job.
+
+`listen` waits between two looks until the server says that a folder changed, or until `stop` ends ([ADR-0027](../decisions/ADR-0027-new-mail.md), [design](new-mail.md)). Its answer is only a hint to look there. Unlike the other calls it has no time limit from outside, so an adapter bounds every step but the waiting. An adapter that cannot do it leaves it out and is asked every 30 seconds as before.
 
 `Compare` is a delta that only a [comparison](uid-comparison.md) can complete. The daemon commits it and asks again with the next stored messages after the ID that the adapter named, in the order of their bytes. An empty list means that there are no more.
 

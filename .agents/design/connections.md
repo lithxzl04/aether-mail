@@ -2,7 +2,7 @@
 
 Approved in [ADR-0011](../decisions/ADR-0011-connections.md). All five steps of the [order of work](#order-of-work) are built. It turned the loopback IMAP and JMAP adapters into ones that can talk to a real server, and settled how a server's pause ends. Evidence: [D31](../research/protocol-trials.md#d31--login-and-discovery-on-public-servers), [D15 to D30](../research/protocol-trials.md), [ADR-0007](../decisions/ADR-0007-outgoing-mail.md) (TLS stack) and [ADR-0008](../decisions/ADR-0008-account-passwords.md) (passwords).
 
-Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource), message bodies, and any use of a real account (backlog I).
+Not part of it: OAuth sign-in (backlog H, needs a registration owner), push (IDLE, EventSource; [approved later](new-mail.md)), message bodies, and any use of a real account (backlog I).
 
 ## Decisions
 
