@@ -51,6 +51,8 @@
           mkdir -p "$out/lib"
           cp target/release/libaether_{core,storage}.rlib "$out/lib/"
           install -Dm755 -t "$out/bin" target/release/aetherd target/release/aether
+          install -Dm644 -t "$out/share/applications" crates/window/data/*.desktop
+          install -Dm644 -t "$out/share/icons/hicolor/scalable/apps" crates/window/data/*.svg
           install -Dm644 crates/storage/SQLCipher-LICENSE.md "$out/share/doc/aether/SQLCipher-LICENSE.md"
         '';
       };
