@@ -32,6 +32,9 @@ listview label.star.starred { color: @accent; }
 .side list row:selected { background: alpha(@accent, 0.18); box-shadow: none; }
 .side image { color: @quiet; }
 .side row:selected image { color: @accent; }
+.side list row.account { margin-top: 8px; }
+.side row.account label { color: @quiet; font-size: 0.9em; }
+.side list row.inside { padding-left: 22px; }
 .group { color: @quiet; font-size: 0.85em; padding: 14px 10px 4px 10px; }
 
 .bar { padding: 7px 12px; min-height: 34px; border-bottom: 1px solid @line; }

@@ -87,6 +87,48 @@ pub fn views(all: Mailboxes) -> Vec<View> {
     std::iter::once(View::inboxes()).chain(views).collect()
 }
 
+/// One line at the side.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Line {
+    Mailbox(View),
+    /// The address of an account, and whether its mailboxes follow.
+    Account(String, bool),
+    Drafts,
+    Outbox,
+}
+
+impl Line {
+    /// Whether both stand for the same thing. An account stays the same when it is unfolded.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Mailbox(one), Self::Mailbox(other)) => one.id == other.id,
+            (Self::Account(one, _), Self::Account(other, _)) => one == other,
+            _ => self == other,
+        }
+    }
+}
+
+/// The lines at the side. One account at most is unfolded, and an only one is from the start.
+pub fn lines(views: &[View], unfolded: Option<&str>) -> Vec<Line> {
+    let mut accounts: Vec<_> = views.iter().map(|view| &*view.account).collect();
+    accounts.retain(|account| !account.is_empty());
+    accounts.dedup();
+    let unfolded = match (unfolded, &accounts[..]) {
+        (None, [only]) => Some(*only),
+        (chosen, _) => chosen,
+    };
+    let all = views.iter().filter(|view| view.account.is_empty());
+    let mut lines: Vec<_> = all.cloned().map(Line::Mailbox).collect();
+    for account in accounts {
+        let open = unfolded == Some(account);
+        lines.push(Line::Account(account.to_owned(), open));
+        let inside = views.iter().filter(|view| open && view.account == account);
+        lines.extend(inside.cloned().map(Line::Mailbox));
+    }
+    lines.extend([Line::Drafts, Line::Outbox]);
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +181,49 @@ mod tests {
             .filter(|view| view.role.as_deref() == Some(TRASH))
             .collect();
         assert_eq!((trash.len(), trash[0].id), (1, Some(3)));
+    }
+
+    #[test]
+    fn one_account_is_unfolded_at_most() {
+        let view = |id, account: &str| View {
+            id: Some(id),
+            name: format!("box {id}"),
+            account: account.into(),
+            role: None,
+        };
+        let shown = |views: &[View], unfolded| {
+            let lines = lines(views, unfolded).into_iter().map(|line| match line {
+                Line::Mailbox(view) => view.name,
+                Line::Account(name, open) => format!("{name} {open}"),
+                other => format!("{other:?}"),
+            });
+            lines.collect::<Vec<_>>().join(", ")
+        };
+        let one = [View::inboxes(), view(1, "a"), view(2, "a")];
+        assert_eq!(
+            shown(&one, None),
+            "All inboxes, a true, box 1, box 2, Drafts, Outbox"
+        );
+        // Folded by the user.
+        assert_eq!(
+            shown(&one, Some("")),
+            "All inboxes, a false, Drafts, Outbox"
+        );
+        let two = [View::inboxes(), view(1, "a"), view(2, "a"), view(3, "b")];
+        assert_eq!(
+            shown(&two, None),
+            "All inboxes, a false, b false, Drafts, Outbox"
+        );
+        assert_eq!(
+            shown(&two, Some("b")),
+            "All inboxes, a false, b true, box 3, Drafts, Outbox"
+        );
+        assert_eq!(
+            shown(&[View::inboxes()], None),
+            "All inboxes, Drafts, Outbox"
+        );
+        let account = |open| Line::Account("a".into(), open);
+        assert!(account(true).is(&account(false)));
+        assert!(!account(true).is(&Line::Mailbox(view(1, "a"))));
     }
 }

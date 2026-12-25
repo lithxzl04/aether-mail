@@ -667,7 +667,7 @@ fn the_window_adds_and_removes_accounts() {
     let path = root.join("aether/mail.sock");
     let mut mail = Mail::open(&path).unwrap();
     assert!(mail.mailboxes().unwrap().accounts.is_empty());
-    refused(add("wrong", "localhost"), "wrong passphrase");
+    refused(add("wrong", "localhost"), "not your Aether passphrase");
     refused(add(PASS, "local host"), "invalid address");
     assert!(mail.mailboxes().unwrap().accounts.is_empty());
 
@@ -728,7 +728,7 @@ fn the_window_adds_and_removes_accounts() {
 
     refused(
         send(REMOVE, &["wrong", "a@example.test"]),
-        "wrong passphrase",
+        "not your Aether passphrase",
     );
     refused(send(REMOVE, &[PASS, "b@example.test"]), "no account");
     assert_eq!(accounts().len(), 1);

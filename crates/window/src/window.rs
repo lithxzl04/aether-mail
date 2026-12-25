@@ -8,7 +8,7 @@ use crate::{
     command::{ATTACHMENTS, COMMANDS, Command, FORMAT, MAILBOXES as OPEN_SIDE, Place, WRITE},
     html,
     list::{Entry, Order, follow, settle},
-    places::{View, views},
+    places::{Line, View, lines, views},
     saving::{self, Download, patiently, short, why},
     show,
 };
@@ -52,6 +52,8 @@ const CRAMPED: i32 = 660;
 /// How wide the mailboxes are, and how wide a line of text may get.
 const SIDE: i32 = 220;
 const LINE: i32 = 840;
+/// The name above the drafts and the outbox. GTK names a row after its class if nobody else does.
+const OWN: &str = "This computer";
 /// The orders of the list, as the menu above it names them.
 const SORTS: [(Sort, &str); 4] = [
     (Sort::Newest, "Newest first"),
@@ -124,6 +126,10 @@ pub struct Window {
     /// The same ones, and the numbers behind the drafts and the outbox, which come after them.
     views: RefCell<Vec<View>>,
     kept: Cell<[usize; 2]>,
+    /// What is at the side, line by line.
+    lines: RefCell<Vec<Line>>,
+    /// The account whose mailboxes are shown. Empty if the user folded it, `None` before any choice.
+    unfolded: RefCell<Option<String>>,
     /// What the list shows, and in which order.
     view: RefCell<View>,
     sorter: gtk::DropDown,
@@ -291,17 +297,46 @@ fn face(button: &gtk::Button, name: &str, image: &str, key: &str) {
     }
 }
 
-/// A line of the mailboxes. Those of one `group` stand together below its name.
-fn side_row(image: &str, name: &str, count: usize, group: &str, spoken: &str) -> gtk::ListBoxRow {
-    let count = match count {
-        0 => String::new(),
-        count => count.to_string(),
+/// A line at the side. `kept` counts the drafts and the outbox.
+fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
+    let own = |image, name: &str, count: usize| {
+        let shown = if count > 0 {
+            count.to_string()
+        } else {
+            String::new()
+        };
+        (image, name.to_owned(), shown, format!("{name}, {count}"))
     };
-    let row = row_of(name, &count, spoken);
+    let (image, name, count, spoken) = match line {
+        Line::Mailbox(view) => {
+            let (name, spoken) = (view.name.clone(), view.title());
+            (view.icon(), name, String::new(), spoken)
+        }
+        Line::Account(name, open) => {
+            let image = match open {
+                true => "pan-down-symbolic",
+                false => "pan-end-symbolic",
+            };
+            (image, name.clone(), String::new(), name.clone())
+        }
+        Line::Drafts => own("document-edit-symbolic", "Drafts here", kept[0]),
+        Line::Outbox => own("mail-send-symbolic", "Outbox", kept[1]),
+    };
+    let row = row_of(&name, &count, &spoken);
     if let (Some(line), Some(image)) = (row.child().and_downcast::<gtk::Box>(), icon(image)) {
         line.prepend(&image);
     }
-    row.set_widget_name(group);
+    match line {
+        Line::Mailbox(view) if view.id.is_some() => row.add_css_class("inside"),
+        Line::Mailbox(_) => {}
+        Line::Account(name, open) => {
+            row.add_css_class("account");
+            row.set_tooltip_text(Some(name));
+            row.update_state(&[gtk::accessible::State::Expanded(Some(*open))]);
+        }
+        // They stand together below this name.
+        Line::Drafts | Line::Outbox => row.set_widget_name(OWN),
+    }
     row
 }
 
@@ -466,6 +501,8 @@ impl Window {
             mailboxes: gtk::ListBox::new(),
             views: RefCell::default(),
             kept: Cell::default(),
+            lines: RefCell::default(),
+            unfolded: RefCell::default(),
             view: RefCell::new(View::inboxes()),
             sorter: gtk::DropDown::from_strings(&SORTS.map(|(_, name)| name)),
             heading: label("heading"),
@@ -559,11 +596,10 @@ impl Window {
         let mailboxes = scrolled().child(&self.mailboxes).build();
         mailboxes.set_hscrollbar_policy(gtk::PolicyType::Never);
         self.mailboxes.set_header_func(|row, before| {
-            let group = row.widget_name();
-            let same = before.is_some_and(|before| before.widget_name() == group);
-            let name = (!same && !group.is_empty()).then(|| {
+            let own = |row: &gtk::ListBoxRow| row.widget_name() == OWN;
+            let name = (own(row) && !before.is_some_and(own)).then(|| {
                 let name = label("group");
-                name.set_text(&group);
+                name.set_text(OWN);
                 name
             });
             row.set_header(name.as_ref());
@@ -918,12 +954,15 @@ impl Window {
             return;
         }
         // Marks what is on the screen.
-        let (views, view) = (self.views.borrow(), self.view.borrow());
+        let (lines, view) = (self.lines.borrow(), self.view.borrow());
+        let find = |wanted| lines.iter().position(|line| line.is(&wanted));
         let at = match place {
-            Some(Place::Drafts) => Some(views.len()),
-            Some(Place::Outbox) => Some(views.len() + 1),
+            Some(Place::Drafts) => find(Line::Drafts),
+            Some(Place::Outbox) => find(Line::Outbox),
             Some(Place::Accounts | Place::Form | Place::Sender) => None,
-            _ => views.iter().position(|other| other.id == view.id),
+            // Or its account, if that is folded.
+            _ => find(Line::Mailbox(view.clone()))
+                .or_else(|| find(Line::Account(view.account.clone(), false))),
         };
         let row = at.and_then(|at| self.mailboxes.row_at_index(at as i32));
         self.mailboxes.select_row(row.as_ref());
@@ -1335,27 +1374,25 @@ impl Window {
         if *self.views.borrow() == views && self.kept.get() == kept {
             return;
         }
-        let at = self.mailboxes.selected_row().map(|row| row.index());
-        self.mailboxes.remove_all();
-        for view in &views {
-            let row = side_row(view.icon(), &view.name, 0, &view.account, &view.title());
-            self.mailboxes.append(&row);
-        }
-        // After all others, so `G` leads there.
-        let own = [
-            ("document-edit-symbolic", "Drafts here"),
-            ("mail-send-symbolic", "Outbox"),
-        ];
-        for ((image, name), count) in own.into_iter().zip(kept) {
-            let spoken = format!("{name}, {count}");
-            let row = side_row(image, name, count, "This computer", &spoken);
-            self.mailboxes.append(&row);
-        }
         self.views.replace(views);
         self.kept.set(kept);
+        self.show_lines();
+    }
+
+    /// Fills the side. What was selected there stays selected.
+    fn show_lines(&self) {
+        let lines = lines(&self.views.borrow(), self.unfolded.borrow().as_deref());
+        let at = self.mailboxes.selected_row().map(|row| row.index());
+        let was = at.and_then(|at| self.lines.borrow().get(at as usize).cloned());
+        self.mailboxes.remove_all();
+        for line in &lines {
+            self.mailboxes.append(&side_row(line, self.kept.get()));
+        }
+        let same = was.and_then(|was| lines.iter().position(|line| line.is(&was)));
+        self.lines.replace(lines);
         self.show_side();
         if let (true, Some(at)) = (self.choosing.get(), at) {
-            step(&self.mailboxes, at);
+            step(&self.mailboxes, same.map_or(at, |same| same as i32));
         }
     }
 
@@ -1377,21 +1414,26 @@ impl Window {
     }
 
     pub fn open_mailbox(self: &Rc<Self>) {
-        let at = self
-            .mailboxes
-            .selected_row()
-            .map(|row| row.index() as usize);
-        let own = at.and_then(|at| at.checked_sub(self.views.borrow().len()));
-        let view = at.and_then(|at| self.views.borrow().get(at).cloned());
-        self.close();
-        match own {
-            Some(0) => return self.show_drafts(),
-            Some(_) => return self.show_outbox(),
-            None => {}
-        }
-        let Some(view) = view else {
-            return;
+        let row = self.mailboxes.selected_row();
+        let line = row.and_then(|row| self.lines.borrow().get(row.index() as usize).cloned());
+        let view = match line {
+            None => return,
+            Some(Line::Account(name, open)) => {
+                let unfolded = if open { String::new() } else { name };
+                self.unfolded.replace(Some(unfolded));
+                return self.show_lines();
+            }
+            Some(Line::Drafts) => {
+                self.close();
+                return self.show_drafts();
+            }
+            Some(Line::Outbox) => {
+                self.close();
+                return self.show_outbox();
+            }
+            Some(Line::Mailbox(view)) => view,
         };
+        self.close();
         self.turn_view(view);
         self.turn_to("list");
         self.list.grab_focus();
@@ -1441,6 +1483,8 @@ impl Window {
         }
         self.views.take();
         self.kept.take();
+        self.lines.take();
+        self.unfolded.take();
         self.mailboxes.remove_all();
         self.turn_view(View::inboxes());
         self.order.set(Vec::new());
