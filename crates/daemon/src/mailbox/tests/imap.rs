@@ -904,6 +904,45 @@ fn files_behind_a_long_one_are_found_by_asking_for_the_next_number() {
 }
 
 #[test]
+fn a_server_may_refuse_to_tell_about_a_part_that_does_not_exist() {
+    let begin = "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\
+        Content-Type: image/png; name=long.png\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    let begin = begin.to_owned() + &"QUJD".repeat(TEXT_BYTES as usize);
+    let begin = piece("", 0, &begin[..TEXT_BYTES as usize]);
+    let begin = begin.replace("UID 3", "UID 3 RFC822.SIZE 9000000");
+    let mut script = hello(true);
+    script.push((SELECT, selected(42, 10, Some(9), "")));
+    // Gmail's answer, and one that only holds for now. That one must not hide a file.
+    for refusal in ["NO refused", "NO [UNAVAILABLE] later"] {
+        script.push((
+            "UID FETCH 3 (UID RFC822.SIZE BODY.PEEK[]<0.262144>)",
+            begin.clone(),
+        ));
+        script.push((
+            "UID FETCH 3 (UID BODY.PEEK[2.MIME]<0.8192>)",
+            format!("TAG {refusal}\r\n"),
+        ));
+    }
+    // For a file that was listed, no refusal means that it does not exist.
+    script.push((
+        "UID FETCH 3 (UID BODY.PEEK[1]<0.1024000>)",
+        "TAG NO refused\r\n".into(),
+    ));
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let found = imap.files("INBOX", "42/0000000003").await.unwrap().unwrap();
+        let names: Vec<_> = found.iter().map(|file| &*file.attachment.name).collect();
+        assert_eq!(names, ["long.png"]);
+        let later = imap.files("INBOX", "42/0000000003").await;
+        assert_eq!(later, Err(Failure::Interrupted));
+        let piece = imap.piece("INBOX", "42/0000000003", "base64 1", 0).await;
+        assert_eq!(piece, Err(Failure::Interrupted));
+    });
+    drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_file_goes_on_where_the_connection_broke() {
     // Two signs of a group of four are left over at the end of the first piece.
     let line = "QUJDREVG".repeat(9) + "\r\n";

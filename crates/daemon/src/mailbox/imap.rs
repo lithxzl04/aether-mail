@@ -975,12 +975,21 @@ impl Connection {
     async fn run(
         &mut self,
         body: CommandBody<'static>,
-        mut each: impl FnMut(Reply) -> Result<()>,
+        each: impl FnMut(Reply) -> Result<()>,
     ) -> Result<()> {
+        done(&self.ended(body, each).await?)
+    }
+
+    /// Runs a command and returns how it ended.
+    async fn ended(
+        &mut self,
+        body: CommandBody<'static>,
+        mut each: impl FnMut(Reply) -> Result<()>,
+    ) -> Result<StatusBody<'static>> {
         let tag = self.send(body)?;
         loop {
             match self.reply(&tag).await? {
-                Reply::End(end) => return done(&end),
+                Reply::End(end) => return Ok(end),
                 reply => each(reply)?,
             }
         }
@@ -1442,6 +1451,7 @@ impl Connection {
         limit: u32,
     ) -> Result<Option<(Vec<u8>, Option<u32>)>> {
         let whole = section.is_none();
+        let header = matches!(section, Some(Section::Mime(_)));
         let mut items = vec![MessageDataItemName::Uid];
         if whole {
             items.push(MessageDataItemName::Rfc822Size);
@@ -1472,7 +1482,12 @@ impl Connection {
             }
             Ok(())
         };
-        self.run(command(set, items), each).await?;
+        let end = self.ended(command(set, items), each).await?;
+        // Gmail refuses to tell about a part that does not exist, where others send nothing.
+        if header && end.kind == StatusKind::No && !passing(end.code.as_ref()) {
+            return Ok(Some((Vec::new(), None)));
+        }
+        done(&end)?;
         Ok(found)
     }
 
@@ -1604,12 +1619,7 @@ impl Connection {
 
     /// Runs a command of which only the outcome matters.
     async fn end(&mut self, body: CommandBody<'static>) -> Result<StatusBody<'static>> {
-        let tag = self.send(body)?;
-        loop {
-            if let Reply::End(end) = self.reply(&tag).await? {
-                return Ok(end);
-            }
-        }
+        self.ended(body, |_| Ok(())).await
     }
 
     /// Marks a message as deleted, or takes the mark off. By itself that removes nothing, but the
