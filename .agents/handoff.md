@@ -4,7 +4,7 @@
 
 Nothing is half done and nothing is claimed.
 
-**Pushed:** everything up to and with [new mail without the wait](design/new-mail.md#built) (4b1f6ba), on 2026-12-25, as the user asked. Ask before the next push. A normal push is enough. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
+**Pushed:** everything up to and with the [Gmail trial](research/protocol-trials.md#d53--changes-and-sending-at-gmail) (6f21080), on 2026-12-26, as the user asked. Ask before the next push. A normal push is enough. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
 
 **Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
 
@@ -14,7 +14,7 @@ Nothing is half done and nothing is claimed.
 
 **The Gmail account may now be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
 
-**The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail. It is not pushed.
+**The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
 **What is missing most now** is a day of real use at Gmail: `IDLE` for hours, a suspend, another network.
 
