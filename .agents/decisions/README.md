@@ -53,3 +53,5 @@
 [ADR-0026](ADR-0026-writing-mail.md) lets the user write mail: drafts only on this computer, any program of the user may send, 10 seconds to take a mail back, `lettre` as the builder, and the profile v10.
 
 [ADR-0027](ADR-0027-new-mail.md) lets servers tell Aether about new mail, with IMAP `IDLE` at the inbox and the JMAP event source, and keeps the look every 30 seconds.
+
+[ADR-0028](ADR-0028-look-and-order.md) gives the window its look: the mailboxes at the side, icons, neutral dark colours, a list that can be sorted, and an entry for the launcher.

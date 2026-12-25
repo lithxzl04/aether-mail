@@ -60,36 +60,53 @@ An open HTML mail takes about 220 MB for all processes together. WebKit should t
 
 ## What is built
 
-The program `aether` ([source](../../crates/window/src/window.rs)). It has ten pages: a start page that asks for the passphrase or says what is wrong, the mailboxes, the accounts, a form that adds or removes one, another one for how it sends, the messages of one mailbox or of all inboxes together, one message, its attachments, a mail that is being written, and the drafts, which are also the outbox.
+The program `aether` ([source](../../crates/window/src/window.rs)). The mailboxes are at the side. Beside them is one of ten pages: a start page that asks for the passphrase or says what is wrong, the accounts, a form that adds or removes one, another one for how it sends, the messages of one mailbox or of all inboxes together, one message, its attachments, a mail that is being written, the drafts, which are also the outbox, and all keys.
 
 - **Without a network.** Before GTK starts, the process moves into a network namespace of its own, which has no connection. If the kernel refuses, Aether does not start. Local sockets that are files still work, which covers Wayland, D-Bus and the daemon. The sockets for looking up names are files too, so the window sees empty folders in their place ([why](#html-mail)).
-- **Every key and button is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The bottom line and the row of buttons are made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
+- **Every key and button is in [one table](../../crates/window/src/command.rs),** with the page it belongs to and a label. The page with all keys (`?`) and the row of buttons are made from it, and a test finds keys that are used twice. A command palette and own key bindings can use the same table later.
 - **Questions run on other threads,** so a slow answer never holds up the window. Rows are asked for when they come into view, up to 200 at once. Those that were scrolled past meanwhile are left out.
 - **`s` stars and `u` marks as read or unread,** in the list and in an open message. Opening a message marks it as read ([ADR-0019](../decisions/ADR-0019-changing-flags.md)). The window shows a change as soon as the daemon has stored it. A screen reader is told what a key did, because the change is not always where the focus is.
-- **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. The bottom line says for 10 seconds what happened, and a screen reader is told too.
+- **`e` archives, `d` moves to the trash and `z` takes that back,** in the list and in an open message ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). The message disappears at once and the next one is selected. From an open message the window returns to the list, because opening the next one would mark it as read. A line at the bottom says for 10 seconds what happened, with a button that takes it back, and a screen reader is told too.
 - **An open message** says above its text if that is not here yet, cut off, not readable or empty, and fetches more by itself ([how](message-text.md#an-opened-message)). A screen reader reads this line with the text, and is told when the rest arrives. Attachments are listed below the date, at most three lines of them.
-- **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. The bottom line shows how far it is, on every page, and `x` stops it. Nothing is overwritten and nothing is opened.
-- **`m` or `h` shows the mailboxes** of all accounts, those with a use first. The list then has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
-- **`a` on the page with the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
+- **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. A line at the bottom shows how far it is, on every page, and `x` or its button stops it. Nothing is overwritten and nothing is opened.
+- **`m` or `h` gives the keys to the mailboxes** at the side, those with a use first, and `Escape` gives them back. The list has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
+- **`a` in the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
 - **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file and `Escape` goes back. Below all mailboxes are **Drafts here** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
-- **Changes that the server did not accept** are counted in a line above the keys, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
+- **Changes that the server did not accept** are counted in a line at the bottom, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
 - **An unlock somewhere else** is noticed when the window gets the focus. Nothing asks in regular intervals.
-- **Colours** are seven names at the top of [one style sheet](../../crates/window/src/style.css). Gruvbox is the only theme so far.
+- **Colours** are a few names at the top of [one style sheet](../../crates/window/src/style.css). There is one theme so far.
+
+### The look
+
+[ADR-0028](../decisions/ADR-0028-look-and-order.md), [T64](../logs/index.md).
+
+- **The mailboxes are always at the side,** 220 pixels wide, grouped by account. Below 800 pixels only they or the page are shown, and a button changes between them. Below 660 the buttons get a line of their own. GTK asks for no width in between, so a tiling desktop can make the window as narrow as 455 pixels, which was tried.
+- **Whoever has the focus gets the keys.** `j` moves in the mailboxes while the focus is at the side, and in the page otherwise. While a menu is open, its own keys work and no others.
+- **`Shift+S` or the menu above the list changes its order:** newest first, unread first, by sender, by subject. The daemon sorts, because the window knows only the rows in view ([question](ipc.md#mailsock)). The window forgets the order when it is closed.
+- **Sorting takes about half a second per answer** with 100,000 invented messages, and those are two answers, because one holds 65,536. Newest first takes 0.05 to 0.1 s. The daemon reads and sorts everything for each answer, and again after each change. With a few thousand messages this does not show.
+- **With unread first, a mail that was just read keeps its place.** The daemon would put it further down at once, and `j` would then go on from there. New mail comes in where it belongs. Opening the mailbox again sorts everything.
+- **Icons come from the user's theme.** Each button and mailbox names one or two. If the theme has none of them, the button shows its words. Every button has its name for a screen reader and its key as a tip.
+- **The icon of Aether and its entry for the launcher** are in [`crates/window/data`](../../crates/window/data), and the package installs them. The entry starts only the window. Mail opens with `mailto:` links only once the window can take an address.
+
+Good to know:
+
+- **GTK moves the focus late.** If a page that had it goes away, GTK picks another widget a moment later, often a button elsewhere. So a page that comes back has to be given the focus, and it does not count that a hidden page still has it. In the first version all keys went to the mailboxes after `?` was closed.
+- **Headings in a list are children of it,** so the children cannot be counted to find the last row.
 
 ### The mouse
 
 Since [T58](../logs/index.md) everything works with the mouse alone, except typing the passphrase. PROJECT asks for this, and before a mouse could hardly do more than open a line.
 
-- **A row of buttons at the top** has what can be done on this page. In a narrow window it takes a second line. A button shows its key when the pointer rests on it. A test fails if a command has neither a button nor a click or the wheel that does the same.
+- **A row of buttons at the top** has what can be done on this page. A button shows its key when the pointer rests on it. A test fails if a command has neither a button nor a click or the wheel that does the same.
 - **One click opens** a message or a mailbox. A click in the column of the stars sets or removes one.
 - **The selection does not follow the pointer.** GTK would do that where one click opens. Then `d` would delete what the mouse happens to be over.
 - **A file is saved with its button or a double-click,** because a single click is also how one looks at a line.
 - **After another page came, clicks do nothing for 0.4 s.** Otherwise the second half of a double-click on a mailbox would open the message below the pointer and mark it as read.
 - **A click on a button leaves the focus where it was,** so keys go on working. Tab reaches every button.
 
-Not built: a menu with the right button, choosing several messages, dragging a message into a mailbox, and mailboxes that stay visible beside the list.
+Not built: a menu with the right button, choosing several messages, dragging a message into a mailbox, headings for days, filters, unread counts, and keeping the mailboxes hidden in a wide window.
 
 ### HTML mail
 
@@ -99,7 +116,7 @@ Not built: a menu with the right button, choosing several messages, dragging a m
 - **What stops a mail from loading anything,** from the inside out: scripts are off, a policy allows only its own styles and embedded pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
 - **Name lookups were a hole.** A process without a network could still ask the system's name service, because that listens on a file. A sender who gives every mail its own host name would learn when it is opened. The folders of nscd, systemd-resolved and Avahi are now empty for the window and for WebKit. The rule alone also stopped it.
 - **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
-- **Links are not opened.** The bottom line shows the address. Those to another place in the same mail work.
+- **Links are not opened.** A line at the bottom shows the address. Those to another place in the same mail work.
 - **A mail that needs too much ends.** After 5 seconds without a finished picture, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
 - **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end, within about half a second ([T56](../logs/index.md)).
 
@@ -111,7 +128,7 @@ Limits:
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 
-Not built yet: changing the password of an account in the window ([in the terminal](ipc.md#implemented-control-protocol-v1)), search, themes, own key bindings, the command palette and the menu entry for the desktop.
+Not built yet: changing the password of an account in the window ([in the terminal](ipc.md#implemented-control-protocol-v1)), search, other themes, own key bindings and the command palette.
 
 ## Known limits
 
@@ -123,8 +140,7 @@ Not built yet: changing the password of an account in the window ([in the termin
 - **Accessibility is switched off** for GTK programs on the development laptop (`GTK_A11Y=none`, the NixOS default). A screen reader needs the at-spi service of NixOS.
 - **A screen reader can be told an old row number** for the selected message after another one appeared above it, for example after `z`. The name and the total are right. Seen on the accessibility bus, cause not examined.
 - **GTK tells assistive programs a wrong position** for things in a centred box, which here is the start page. Names and order are right.
-- **The bottom line is too long** for some pages at 1366 pixels, and its end is cut off. The buttons show the same keys.
-- **Traces of the line before** stay above the new one at the bottom, a pixel or two high. Seen on the invisible screen of the trials only, also before there was anything to write.
+- **Traces of the line before** stay above the new one at the bottom, a pixel or two high. Seen on the invisible screen of the trials only, also before there was anything to write. With DejaVu Sans they show in other places too when a page is left, and with Adwaita Sans they have not been seen there.
 - **Vulkan:** the driver for this graphics chip says that it is incomplete. In the trial both renderers drew exactly the same picture.
 
 ## Not tested
