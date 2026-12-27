@@ -73,6 +73,7 @@ enum Written {
 - `write` has no `Result`. A plain error would not say whether the change may have happened, and that is the only question that matters here.
 - The intent is claimed durably before the call (D23). `Unknown` is never sent again automatically. The daemon calls `observe` and compares the result with the exact revision it sent (D20), within the read budget of D21 to D24.
 - One change per call. Batches (D19) can come later without changing the outcomes.
+- After a full scan publishes and its catch-up reads finish, the same folder visit rechecks the queue. If a write finds the position expired again, the daemon resets it and backs off before another attempt.
 - `relocate` and `relocated` are the same pair for a move to the archive or the trash ([ADR-0020](../decisions/ADR-0020-moving-mail.md)). `relocate` is never `Done` without a sign that this message moved. It may make a missing archive first, and an error there is `NotSent`, because the move itself did not leave. Deleting for good is a move to nowhere. The adapter checks again that the message is in the trash ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)).
 - An `observe` result never moves a sync cursor.
 - `bodies` gives the beginning of some messages, raw from IMAP and in parts from JMAP ([ADR-0022](../decisions/ADR-0022-message-text.md)). It marks nothing as read. A message that is left out counts as one without a readable text, so an adapter returns an error if the answer as a whole was lost.
@@ -152,7 +153,7 @@ Known limits, to settle before live accounts:
 - Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
 - The text comes after the list, one folder after the other ([how](message-text.md#fetching-in-detail)).
 - Sender and subject share 8 KiB. A message with many hundreds of senders is listed without its subject if that comes later.
-- After a full scan, changes that waited go out in the next round, up to 30 seconds later. This also holds for the first unlock with a new profile version ([T51](../logs/index.md)).
+- A long scan can still delay work in other folders of the same account, which the task visits serially.
 - A placeholder stays until the folder is scanned again.
 - A rejected answer still stops its folder if it is not a FETCH or if its UID is not certain.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.

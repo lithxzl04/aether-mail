@@ -444,7 +444,7 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
             stored(&db, scope).await,
             ["42/4", "42/8 $answered", "42/11"]
         );
-        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        push(&db, &mut imap, "INBOX", scope, false).await.unwrap();
         let flagged = ["42/4", "42/8 $answered $flagged", "42/11"];
         assert_eq!(stored(&db, scope).await, flagged);
         pull(&db, &mut imap, "INBOX", scope).await.unwrap();
@@ -517,7 +517,7 @@ fn with_condstore_only_changed_flags_are_asked_for() {
         };
         let queue = move |store: &mut Store| store.enqueue(&store.checkpoint(scope)?, &own);
         db.ask(queue).await.unwrap();
-        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        push(&db, &mut imap, "INBOX", scope, false).await.unwrap();
         for expected in [
             &["42/4", "42/7 $seen", "42/8 $draft $flagged"][..],
             &["42/4", "42/8 $draft $flagged"],
@@ -661,7 +661,11 @@ fn a_list_that_ends_early_deletes_nothing() {
         run(async {
             let scope = store(&db, &[4, 7, 8]).await;
             let result = pull(&db, &mut imap, "INBOX", scope).await;
-            assert_eq!(result, expected.map_err(Stop::Server), "{account}");
+            assert_eq!(
+                result,
+                expected.map(|()| false).map_err(Stop::Server),
+                "{account}"
+            );
             let left = stored(&db, scope).await;
             let ids: Vec<_> = left.iter().map(|m| m.split(' ').next().unwrap()).collect();
             match expected {

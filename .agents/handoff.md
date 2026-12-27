@@ -1,8 +1,12 @@
-# Handoff • 2026-12-27
+# Handoff • 2026-12-28
 
 ## Start here
 
-**T71 • Composer file picker and HTML canvas • 2026-12-27** — **Attach** and `Ctrl+O` open a local picker, typed-path validation holds Send, and the default HTML canvas follows the window theme. The user approved switching the launcher. It now points to `aether-t71` at `/nix/store/5bk5cvp1mhrjarlxycni25nyw3jf2mdn-aetherd`. The running Gmail daemon was left in place. The packaged window was tested through the launcher script with a T67 daemon and synthetic mail. The picker works in that pairing. `aether-t67` remains available for rollback. The `nicer-window` branch carries T66, T67, T70 and T71. [Checks and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
+**Paused at the user's request • 2026-12-28** — No task is in progress. T72 is verified, deployed locally and recorded on `nicer-window`. The next proposed work is the Gmail reconnect check below. Wait for the user before resuming.
+
+**T72 • Full-scan queue delay • 2026-12-28** — The user requested the update. The launcher and Gmail daemon now use `/nix/store/bbqfdzirdwn0w39gfl3c8pj3d3yy44xf-aetherd`. The old daemon shut down gracefully. T72 restarted locked and registered with logind. The next unlock uses the existing Gmail trial profile. The `aether-t71` link remains available for rollback. The other two timing-sensitive tests from T61 remain separate. [Checks and rollout](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
+
+**T71 • Composer file picker and HTML canvas • 2026-12-27** — **Attach** and `Ctrl+O` open a local picker, typed-path validation holds Send, and the default HTML canvas follows the window theme. The launcher previously used `aether-t71` at `/nix/store/5bk5cvp1mhrjarlxycni25nyw3jf2mdn-aetherd`. The packaged window was tested through the launcher script with a T67 daemon and synthetic mail. The picker works in that pairing. The `nicer-window` branch carries T66, T67, T70 and T71. [Checks and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
 
 **T70 • Attached images • 2026-12-27** — The user approved [ADR-0029](decisions/ADR-0029-attached-images.md). The reader has **Show attached images** under More actions and `Shift+V`. The [Nix checks and packaged dwl tests with Dovecot and Stalwart](logs/index.md#t70--show-attached-images) passed. The implementation uses the ordinary offline renderer and a temporary image stylesheet. The verified package is `/nix/store/mx4fax0xp82xk8cqxaaj6izb5mgv4dd4-aetherd`. Use its window and daemon together. No launcher change, live Gmail test, or commit.
 
@@ -28,9 +32,7 @@
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
-**Extended Gmail validation** — The user completed a day of use. Behavior across suspend, network changes, and hours of `IDLE` still needs separate confirmation. The report above covers the observed Spam placement.
-
-**Offered, not approved:** making the three tests that depend on timing reliable ([T61](logs/index.md)), and with them a real limit that one of them shows: a change that waits during a full scan is sent up to 30 seconds later. The user was asked and said to stop, so ask again first.
+**Extended Gmail validation** — The user completed a day of use. The next proposed check is for the user to star a test email in T72 while offline, reconnect, and confirm that the star appears in Gmail and new test mail arrives in Aether. Incoming mail after suspend and after several hours of `IDLE` also remains to be checked. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own

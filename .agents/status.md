@@ -132,4 +132,10 @@ The [GTK window](design/user-interface.md#the-look) now opens each inbox directl
 
 **Attach** and `Ctrl+O` browse local files and add them through the draft attachment queue. Send waits for both typed-path validation and the upload into the draft. The default HTML surface follows the dark window and authored colors can still take effect. [T71 verification and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
 
-The local Gmail launcher now points to the approved T71 package. The packaged window passed the picker trial with a T67 daemon. The live Gmail daemon was left in place.
+The local Gmail launcher was switched to T71. The packaged window passed the picker trial with a T67 daemon. The live Gmail daemon was left in place during that rollout.
+
+## Full-scan queue delay • 2026-12-27
+
+The daemon rechecks a folder's queued changes in the visit that publishes its full scan and finishes catching up. A second expired write resets the position and takes the normal account backoff. [T72 verification](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
+
+On 2026-12-28 the local Gmail launcher and daemon moved to T72. The daemon restarted locked and registered with logind. T71 remains available for rollback.
