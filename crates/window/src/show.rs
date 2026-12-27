@@ -16,6 +16,24 @@ pub fn date(received: i64, now: &DateTime) -> String {
     local(received, now, format)
 }
 
+/// A calendar day in the local time zone, including across daylight saving changes.
+pub fn day(received: i64, now: &DateTime) -> String {
+    local(received, now, |time| {
+        let today = now.ymd();
+        if time.ymd() == today {
+            return Ok("Today".into());
+        }
+        if now.add_days(-1).is_ok_and(|y| time.ymd() == y.ymd()) {
+            return Ok("Yesterday".into());
+        }
+        time.format(if time.year() == now.year() {
+            "%a, %-d %b"
+        } else {
+            "%-d %b %Y"
+        })
+    })
+}
+
 /// Day and time in full.
 pub fn moment(received: i64, now: &DateTime) -> String {
     local(received, now, |time| time.format("%a %-d %b %Y, %H:%M"))
@@ -89,6 +107,9 @@ mod tests {
         let now = DateTime::new(&zone, 2026, 12, 23, 1, 0, 0.0).unwrap();
         let seconds = now.to_unix();
         assert_eq!(date(seconds - 1800, &now), "00:30");
+        assert_eq!(day(seconds - 1800, &now), "Today");
+        assert_eq!(day(seconds - 7200, &now), "Yesterday");
+        assert_eq!(day(0, &now), "");
         // Still the same day in UTC, but not here.
         assert_eq!(date(seconds - 2 * 3600, &now), "22 Dec");
         assert_eq!(date(seconds - 400 * 86_400, &now), "2025-11-18");

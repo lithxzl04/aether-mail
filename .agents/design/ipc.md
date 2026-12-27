@@ -48,8 +48,8 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |Question|Answer|
 |---|---|
 |`{"ask":"mailboxes"}`|`revision`, `accounts` with `id`, `address`, the `name` that recipients see and `copies` (whether Aether files sent mail, null if the server always does), `mailboxes` with `id`, `account`, `name` and `role`, `refused` with `count` and `last` for the changes that were given up|
-|`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null. With `"by"` they are sorted by `unread` (those first), `sender` (the name that a list shows) or `subject` (without `Re:` and the like), and the newest first where that is the same. Then `after` is a place in the list, such as `[65536]`|
-|`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `folder`, `remote`, `sender`, `subject`, `received` and `flags`. At most 200, without those that are gone|
+|`{"ask":"order","mailboxes":[1,2],"after":[time,number]}`|`revision`, `messages` as numbers, newest first and each once, at most 65,536. `next` is the `after` for the rest, or null. With `"by"` they are sorted by `unread` (those first), `sender` (the name that a list shows) or `subject` (without `Re:` and the like), and the newest first where that is the same. Then `after` is a place in the list, such as `[65536]`. With `"count":true`, `unread` counts unread messages on this page, including pending edits|
+|`{"ask":"rows","messages":[5,6]}`|`rows` with `id`, `account`, `folder`, `remote`, `sender`, `subject`, `received`, `flags` and, with `"attachments":true`, `attached` (at least one locally indexed attachment). At most 200, without those that are gone|
 |`{"ask":"text","message":5}`|`text`, or null if it is gone. `state` is `waiting` (not fetched yet), `whole`, `cut` or `unreadable`. If it is `waiting` or `unreadable`, `text` is the subject, or a short preview over JMAP. `html` says whether there is HTML of it too. `attachments` have `name`, `kind` and `size`, which is null for one that was cut off. Then more may follow|
 |`{"ask":"html","message":5}`|`html`, exactly as the sender wrote it, so **nothing in it can be trusted**. Null if there is none, if the message is gone, or if it is not kept any more. In the last case `fetch` brings it back|
 |`{"ask":"fetch","account":1,"folder":2,"remote":"…"}`|`{}`. Fetches more of a message that is `waiting` or `cut`, or whose HTML is not kept any more, before the others. `change` tells when it is there, unless it cannot be fetched|
@@ -75,9 +75,12 @@ Both directions carry JSON with its length in front, as four big-endian bytes. A
 |`{"ask":"files","account":1,"folder":2,"remote":"…"}`|`files`, all attachments as the server has them now, with `name`, `kind`, `size` as above, `part` and `most`, the most bytes it can have|
 |`{"ask":"piece","account":1,"folder":2,"remote":"…","part":"…","from":0}`|`next` and `damaged`, and **then the content as a second answer:** its length in the same four bytes and at most 1000 KiB, not JSON. `next` is the `from` for the next piece, or null after the last one. `damaged` says that something in it could not be read|
 
+The attachment list accepts optional `"inline":true`. In response a compatible daemon adds `"inline":true` and a nullable `cid` to each file. Older daemons omit the marker and the ordinary reply keeps its original shape. The window uses the same `piece` request for [an attached image preview](inline-images.md). The Content-ID identifies a part only within the selected message.
+
 - `received` is in seconds since 1970, by the server's clock. 0 means unknown.
 - `change` blocks its connection, so a window uses a second one for it. The revision starts again with every unlock.
 - A number can be used again for another message. Ask again after every change. To change a message, name it with the `account`, `folder` and `remote` of its row.
+- T66 adds two optional fields. Older daemons omit both. The window hides the count if any page lacks it and displays the attachment mark only on positive evidence. Follow `next` even for an empty page because pending moves can hide the whole page.
 - `flags` contains changes that the server does not have yet. `order` leaves out messages that are about to leave all of its mailboxes.
 - While a move of a message waits, `flag` answers that it is gone.
 - `files` and `piece` ask the server and can take over a minute, so a window uses a connection of its own for them. Closing it stops the download. `part` and `from` mean nothing to the client. `from` is not a length. A piece can be empty although more follows ([design](saving-attachments.md#built)).

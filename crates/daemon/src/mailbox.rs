@@ -231,6 +231,7 @@ pub struct Parts {
 #[derive(Debug, PartialEq)]
 pub struct File {
     pub attachment: Attachment,
+    pub cid: Option<String>,
     /// How to find it again. It means nothing outside the adapter.
     pub part: String,
     /// More bytes than this it cannot have.
@@ -1421,6 +1422,7 @@ impl Mailbox for Synthetic {
         let file = |(n, attachment): (usize, Attachment)| File {
             most: attachment.size.unwrap_or(0),
             attachment,
+            cid: None,
             part: n.to_string(),
         };
         let files = parts.attachments.into_iter().enumerate();

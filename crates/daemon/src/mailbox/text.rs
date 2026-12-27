@@ -251,9 +251,26 @@ impl Part {
     }
 }
 
+/// An attachment and the information needed to locate it within this message.
+#[derive(Debug, PartialEq)]
+pub struct Listed {
+    pub attachment: Attachment,
+    pub part: Part,
+    pub cid: Option<String>,
+}
+
+pub fn content_id(id: &str) -> Option<String> {
+    (!id.is_empty()
+        && id.len() <= 512
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>'))
+    .then(|| id.to_owned())
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Found {
-    pub files: Vec<(Attachment, Part)>,
+    pub files: Vec<Listed>,
     /// Where more can follow. The last one comes first.
     pub next: Vec<Address>,
 }
@@ -279,7 +296,11 @@ pub fn files(bytes: &[u8], cut: bool) -> Option<Found> {
             };
             let encoding = part.encoding();
             let address = address(part);
-            (tidy(file), Part { address, encoding })
+            Listed {
+                attachment: tidy(file),
+                part: Part { address, encoding },
+                cid: part.content_id().and_then(content_id),
+            }
         });
         let mut next = Vec::new();
         if let Some(last) = &last {
@@ -329,7 +350,7 @@ pub fn beside(address: &Address) -> Option<Address> {
 pub enum Behind {
     /// More parts.
     Group,
-    File(Attachment, Part),
+    File(Listed),
     /// Not enough to tell.
     Unnamed,
 }
@@ -341,12 +362,19 @@ pub fn behind(header: &[u8], address: Address) -> Behind {
         part.content_type()?;
         Some(match group(&part) {
             true => None,
-            false => Some((tidy(described(&part)), part.encoding())),
+            false => Some(Listed {
+                attachment: tidy(described(&part)),
+                part: Part {
+                    address,
+                    encoding: part.encoding(),
+                },
+                cid: part.content_id().and_then(content_id),
+            }),
         })
     });
     match read.ok().flatten() {
         Some(None) => Behind::Group,
-        Some(Some((file, encoding))) => Behind::File(file, Part { address, encoding }),
+        Some(Some(file)) => Behind::File(file),
         None => Behind::Unnamed,
     }
 }
@@ -539,6 +567,7 @@ Content-Type: text/html
 <p>
 --r
 Content-Type: image/png; name=a.png
+Content-ID: <image/1@example.test>
 Content-Transfer-Encoding: base64
 
 QUJD
@@ -567,7 +596,14 @@ Content-Transfer-Encoding: quoted-printable
         let look = |until: Option<&str>| {
             let end = until.map_or(mail.len(), |until| mail.find(until).unwrap());
             let found = files(&mail.as_bytes()[..end], until.is_some()).unwrap();
-            let file = |(one, part): (Attachment, Part)| {
+            let file = |Listed {
+                            attachment: one,
+                            part,
+                            cid,
+                        }: Listed| {
+                if one.name == "a.png" {
+                    assert_eq!(cid.as_deref(), Some("image/1@example.test"));
+                }
                 let size = one.size.map_or("?".into(), |size| size.to_string());
                 format!("{} {} {size}", part.token(), one.name)
             };
@@ -603,7 +639,7 @@ Content-Transfer-Encoding: quoted-printable
         );
         // Nothing but a file.
         let found = files(b"Content-Type: a/b; name=c\r\n\r\nlong", true).unwrap();
-        assert_eq!(found.files[0].1.token(), "none 1");
+        assert_eq!(found.files[0].part.token(), "none 1");
         assert_eq!(numbers(&found.next), ["2"]);
     }
 

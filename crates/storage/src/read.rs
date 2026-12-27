@@ -67,6 +67,8 @@ pub struct Row {
     pub folder: u64,
     pub remote: String,
     pub envelope: Envelope,
+    /// At least one attachment is known from the locally stored content.
+    pub attached: bool,
     /// With the changes that wait to be sent.
     pub flags: BTreeSet<String>,
 }
@@ -205,13 +207,50 @@ impl Reader {
         Ok(found.into_iter().map(|(_, Reverse((_, id)))| id).collect())
     }
 
+    /// Count unread messages in one deduplicated, visible page, including pending flags.
+    pub fn unread(&mut self, messages: &[i64]) -> Result<usize> {
+        let tx = self.db.transaction()?;
+        let waiting = waiting(&tx)?;
+        let mut count = 0;
+        for part in messages.chunks(500) {
+            let slots = vec!["?"; part.len()].join(",");
+            let visible = format!(
+                "FROM message m JOIN scope s ON s.account=m.account AND s.id=m.scope
+                WHERE local_id IN ({slots}) AND born<=visible AND seen>=visible"
+            );
+            if waiting.is_empty() {
+                // Flags are space-separated tokens (sync::joined).
+                let sql =
+                    format!("SELECT count(*) {visible} AND instr(' '||flags||' ', ' $seen ')=0");
+                count +=
+                    tx.query_row(&sql, params_from_iter(part), |r| r.get::<_, u32>(0))? as usize;
+            } else {
+                let sql = format!("SELECT flags,m.account,m.scope,m.remote_id {visible}");
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(part))?;
+                while let Some(row) = rows.next()? {
+                    let mut flags = split(row.get(0)?);
+                    overlay(
+                        &mut flags,
+                        waiting.get(&(row.get(1)?, row.get(2)?, row.get(3)?)),
+                    );
+                    count += usize::from(!flags.contains("$seen"));
+                }
+            }
+        }
+        Ok(count)
+    }
+
     /// What a list shows. Leaves out messages that are gone.
     pub fn rows(&mut self, messages: &[i64]) -> Result<Vec<Row>> {
         // Or a change could be confirmed between the two statements, and show in neither.
         let tx = self.db.transaction()?;
         let waiting = waiting(&tx)?;
         let mut stmt = tx.prepare(
-            "SELECT m.account,sender,subject,received,flags,m.scope,remote_id FROM message m
+            "SELECT m.account,sender,subject,received,flags,m.scope,remote_id,
+                EXISTS(SELECT 1 FROM content c JOIN attachment a ON a.content=c.id
+                    WHERE c.account=m.account AND c.scope=m.scope AND c.remote_id=m.remote_id)
+            FROM message m
             JOIN scope s ON s.account=m.account AND s.id=m.scope
             WHERE local_id=? AND born<=visible AND seen>=visible",
         )?;
@@ -227,6 +266,7 @@ impl Reader {
                     account: u64::from_be_bytes(account),
                     folder: u64::from_be_bytes(folder),
                     remote,
+                    attached: r.get(7)?,
                     envelope: Envelope {
                         sender: r.get(1)?,
                         subject: r.get(2)?,
@@ -517,6 +557,10 @@ mod tests {
             assert_eq!(kept, Ok(true));
             let files = if text == "t1" { &[][..] } else { &files };
             assert_eq!(reader.text(ids[6]), shown(text, state, files));
+            assert_eq!(
+                reader.rows(&[ids[6]]).unwrap()[0].attached,
+                !files.is_empty()
+            );
         }
         assert_eq!(reader.origin(ids[6]), Ok(Some(Origin::default())));
         assert_eq!(reader.origin(ids[5]), Ok(None));

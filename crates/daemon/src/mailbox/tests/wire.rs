@@ -489,8 +489,7 @@ fn a_file_comes_in_pieces_through_the_usual_address() {
             let found = json!({"id":id,"data:asBase64":data,"size":size});
             reply("Blob/get", json!({"list":[found],"notFound":[]}))
         };
-        let part =
-            |blob: &str, size| json!({"blobId":blob,"type":"A/B","name":"c\u{202e}","size":size});
+        let part = |blob: &str, size| json!({"blobId":blob,"type":"A/B","name":"c\u{202e}","size":size,"cid":"p@example.test"});
         let long = "QUJD".repeat(PIECE / 3) + "QQ==";
         let size = PIECE as u64 + 2;
         let gone = json!({"list":[],"notFound":["B1"]});
@@ -515,6 +514,7 @@ fn a_file_comes_in_pieces_through_the_usual_address() {
         let [
             File {
                 attachment,
+                cid,
                 part,
                 most,
             },
@@ -523,6 +523,7 @@ fn a_file_comes_in_pieces_through_the_usual_address() {
             panic!("{files:?}");
         };
         assert_eq!((&*attachment.name, &*attachment.kind), ("c", "a/b"));
+        assert_eq!(cid.as_deref(), Some("p@example.test"));
         assert_eq!((&**part, *most, attachment.size), ("B1", size, Some(size)));
         assert_eq!(jmap.files("a", "a/M").await, Ok(None));
         let first = jmap.piece("a", "a/M", part, 0).await.unwrap().unwrap();

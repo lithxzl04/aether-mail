@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Aether · Offline design preview</title>
+<style>
+:root{color-scheme:dark;--base:#101113;--side:#17181b;--raised:#202226;--line:#292c31;--text:#e8eaed;--muted:#a2a7b1;--blue:#91b8ff;--selected:#202c40;--green:#83d7c1;--gold:#edbf78}
+*{box-sizing:border-box}
+body{margin:0;font:14px "Adwaita Sans","Segoe UI",sans-serif;background:var(--base);color:var(--text)}
+button,input,textarea,select{font:inherit;color:inherit;border:0;background:none;min-width:0}
+button,select{cursor:pointer}
+button,.row,.bar,.flex,.tools,.field,.identity,.file{display:flex;align-items:center;gap:10px}
+button{border-radius:6px;padding:0 9px;height:32px;white-space:nowrap;justify-content:center}
+button:hover,.row:hover{background:var(--raised);color:var(--text)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+:disabled{opacity:.52;cursor:default}
+svg{width:17px;height:17px;flex:none;vertical-align:middle}
+kbd,small,time,.muted{color:var(--muted);font-size:13px}
+kbd{font:12px "Adwaita Sans",sans-serif;letter-spacing:.2px;margin-left:auto}
+small,time{font-size:13px}
+#app{display:grid;grid-template-columns:232px 1fr;height:100dvh}
+aside,main,.stack{display:flex;flex-direction:column;min-width:0;min-height:0}
+aside{background:var(--side);border-right:1px solid var(--line);padding:0 12px}
+.brand{padding:0 8px;height:62px;flex:none;font-size:19px;font-weight:700;letter-spacing:-.5px}
+.brand svg{width:28px;height:28px}
+.primary{background:var(--blue);color:#0d1d37;font-weight:650;height:36px;padding:0 13px}
+.primary:hover{background:#aecbff;color:#0d1d37}
+.primary kbd{color:#284263;border:1px solid #668ec9;border-radius:4px;padding:0 4px}
+aside .primary{margin:3px 2px 19px;justify-content:start;flex:none}
+nav{overflow:auto;flex:1}
+nav button{width:100%;height:35px;text-align:left;padding:0 12px;justify-content:start;gap:12px;color:#d4d7dd}
+nav button svg,footer svg{color:var(--muted)}
+nav button.current,nav button.current svg{background:var(--selected);color:var(--blue);font-weight:600}
+h3{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:1.1px;margin:24px 12px 8px;font-weight:600}
+.identity{gap:8px;color:var(--muted);font-size:12.5px}
+.mark{display:inline-grid;place-items:center;color:var(--blue);width:16px;flex:none}
+.mark:before{content:"";width:8px;height:8px;border:2px solid;border-radius:50%}
+.work{color:var(--green)}
+.work:before{border-radius:3px}
+.identity .mark{width:10px}
+.identity .mark:before{height:6px;width:6px}
+footer{border-top:1px solid var(--line);padding:11px 0;display:flex;align-items:center;gap:3px}
+footer button:first-child{margin-right:auto}
+.bar{min-height:60px;border-bottom:1px solid var(--line);padding:0 22px;gap:14px}
+h1,h2{margin:0;font-size:19px;font-weight:650;letter-spacing:-.35px}
+.count{font-size:13px;color:var(--muted);white-space:nowrap}
+.tools{margin-left:auto;gap:3px}
+.tools button{color:#c6cbd4}
+.tools .primary{color:#0d1d37}
+.sep{height:19px;border-left:1px solid var(--line);margin:0 9px}
+.mobile{display:none}
+.scroll{overflow:auto;min-height:0;flex:1;scrollbar-width:thin;scrollbar-color:#383b43 transparent}
+.row{display:grid;grid-template-columns:10px 28px minmax(130px,21%) 1fr 20px 88px 68px;gap:10px;padding:0 22px 0 17px;height:39px;position:relative;border-bottom:1px solid #202226}
+.row.single{grid-template-columns:10px 28px minmax(130px,21%) 1fr 20px 68px}
+.row.selected{background:var(--selected);box-shadow:inset 3px 0 var(--blue)}
+.unread .dot{background:var(--blue);width:6px;height:6px;border-radius:50%}
+.star{color:#727986;padding:0;width:28px;z-index:1}
+.star svg{width:16px}
+.star.on{color:var(--gold)}
+.star.on svg{fill:currentColor}
+.ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.who{color:#bdc2ca;padding-right:8px}
+.subject{display:block;text-align:left;color:#aeb3bd;padding:0;height:auto;border-radius:0}
+.subject:hover{background:none}
+.subject:after{content:"";position:absolute;inset:0}
+.subject:focus-visible{outline:none}
+.row:has(.subject:focus-visible){outline:1px solid var(--blue);outline-offset:-1px}
+.unread .who,.unread .subject{font-weight:650;color:#f0f2f6}
+time{text-align:right;font-variant-numeric:tabular-nums}
+.clip{color:var(--muted)}
+.clip svg{width:15px}
+.day{padding:12px 22px 8px;color:var(--muted);font-weight:600;font-size:12px;background:#151619;border-bottom:1px solid var(--line)}
+article,.editor{max-width:900px;width:100%;margin:0 auto;padding:32px 38px}
+h2{font-size:24px;margin-bottom:23px}
+.avatar{width:38px;height:38px;background:#293956;color:#b5ceff;display:grid;place-items:center;border-radius:50%;font-weight:650;flex:none}
+.author{gap:13px;line-height:1.6;flex-wrap:wrap}
+.author time{margin-left:auto}
+.body{margin:26px 0 20px;border-top:1px solid var(--line);padding:12px 0;font-size:16px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.file,.outline{border:1px solid #373a40;background:var(--side);border-radius:7px}
+.file{width:fit-content;padding:12px 15px;max-width:100%;margin:8px 0 28px;overflow-wrap:anywhere}
+.file svg{color:var(--blue)}
+.editor{display:flex;flex-direction:column;flex:1;padding-top:14px}
+.field{border-bottom:1px solid var(--line);min-height:48px}
+.field label{min-width:64px;color:var(--muted)}
+.field input,textarea{flex:1;padding:8px 4px}
+select{background:var(--side);padding:5px;max-width:100%}
+textarea{resize:none;min-height:180px;font-size:16px;line-height:1.6;margin:14px 0}
+#subject{font-size:18px;font-weight:600}
+.bottom{border-top:1px solid var(--line);padding:13px 0;flex-wrap:wrap}
+dialog{background:var(--side);color:var(--text);border:1px solid #393c45;border-radius:10px;width:min(360px,92vw);padding:13px}
+dialog::backdrop{background:#0007}
+dialog h2{font-size:17px;margin:5px 9px 12px}
+dialog p{margin:8px;line-height:1.6}
+dialog button{width:100%;justify-content:start;height:37px}
+#notice:not(:empty){position:fixed;bottom:18px;left:50%;transform:translateX(-50%);padding:11px 16px;background:var(--raised);border:1px solid #444951;border-radius:7px;z-index:3;box-shadow:0 3px 20px #0004}
+.empty{padding:70px 16px;text-align:center;color:var(--muted)}
+@media(max-width:1040px){.row,.row.single{gap:6px;padding:0 12px}.bar{gap:7px;padding:0 12px}.count{display:none}}
+@media(max-width:799px){
+#app{display:block}main,aside{height:100%}aside,#app.side main{display:none}#app.side aside,.mobile{display:flex}.brand button{margin-left:auto}
+article,.editor{padding:22px 18px}.tools{gap:0}.sep{margin:0 4px}
+}
+@media(max-width:640px),(min-width:800px) and (max-width:870px){
+.row,.row.single{grid-template-columns:9px 26px 1fr 18px auto 58px;grid-template-rows:21px 21px;height:62px;gap:0 6px;align-content:center;padding:0 10px}
+.row .dot,.row .star{grid-row:1/3}.row .who{grid-column:3}.row .clip{grid-column:4}.row .identity{grid-column:5}.row time{grid-column:6}.row .subject{grid-row:2;grid-column:3/-1}.row.single .who{grid-column:3/5;grid-row:1}.row.single .clip{grid-column:5;grid-row:1}.row.single time{grid-row:1}
+.optional{display:none}.bar{padding:0 8px;gap:3px;min-height:54px}.bar button{padding:0 7px}h1{font-size:17px}.bar .tools{flex:none}.bottom small{width:100%}.field label{min-width:48px}
+}
+</style>
+<div id="app"><aside></aside><main></main></div>
+<dialog></dialog><div id="notice" role="status"></div>
+<script>
+const $=s=>document.querySelector(s)
+const paths={
+ compose:'M14 5 19 10 M17 2 22 7 9 20 3 21 4 15Z',inbox:'M3 13 6 5H18L21 13V20H3Z M3 13H8L10 16H14L16 13H21',
+ sent:'M3 10 21 3 14 21 11 13Z M11 13 21 3',archive:'M3 4H21V9H3Z M5 9V20H19V9 M10 13H14',
+ trash:'M3 6H21 M9 6V3H15V6 M5 6 6 21H18L19 6 M10 10V17 M14 10V17',
+ draft:'M5 3H14L19 8V21H5Z M14 3V9H19 M9 13H15 M9 17H13',outbox:'M4 15V20H20V15 M12 15V3 M7 8 12 3 17 8',
+ settings:'M4 7H9 M13 7H20 M4 17H14 M18 17H20 M9 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M14 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+ keys:'M2 5H22V19H2Z M6 9H6.1 M10 9H10.1 M14 9H14.1 M18 9H18.1 M6 12H6.1 M10 12H10.1 M14 12H14.1 M18 12H18.1 M8 15H16',
+ lock:'M5 10H19V21H5Z M8 10V7A4 4 0 0 1 16 7V10 M12 14V17',
+ star:'M12 2 15 8.4 22 9.5 17 14.5 18.2 21.5 12 18 5.8 21.5 7 14.5 2 9.5 9 8.4Z',
+ mail:'M3 5H21V19H3Z M3 6 12 13 21 6',more:'M5 12h.1 M12 12h.1 M19 12h.1',
+ down:'M6 9 12 15 18 9',back:'M20 12H4 M11 5 4 12 11 19',menu:'M3 6H21 M3 12H21 M3 18H21',
+ clip:'M20 11 11 20A6 6 0 0 1 3 12L13 2A4 4 0 0 1 19 8L9 18A2 2 0 0 1 6 15L15 6',
+ reply:'M10 5 3 12 10 19V14Q18 14 21 19Q21 9 10 9Z',forward:'M3 12H20 M13 5 20 12 13 19',
+ sort:'M4 6H20 M4 12H15 M4 18H10',close:'M6 6 18 18 M6 18 18 6',folder:'M3 5H10L13 8H21V20H3Z'
+}
+function icon(k){return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="'+(k==='more'?3.5:1.7)+'"><path d="'+paths[k]+'"/></svg>'}
+const names=['All inboxes','Personal','Work'],addresses=['','river@example.test','river@studio.test']
+const mark=a=>'<span aria-hidden="true" class="mark '+(a===2?'work':'')+'"></span>'
+const identity=a=>'<span class="identity">'+mark(a)+names[a]+'</span>'
+const button=(action,k,label,cls='',text='')=>'<button class="'+cls+'" data-do="'+action+'" title="'+label+'" aria-label="'+label+'">'+(k?icon(k):'')+text+'</button>'
+const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const letters=[
+ [2,'Maya Chen','Final notes on the keyboard layout','14:32',1,0,'layout-v3.pdf','Hi River,|I tried the new layout on the 60% board this morning. The second layer feels much easier to reach, especially when switching between the terminal and the editor.|I marked two small changes on the drawing. Could you check the position of the Fn key before I send the files to the workshop?|If everything looks good, we can try the first set of plates on Friday.|Thanks,|Maya'],
+ [1,'Tomi Wijaya','Saturday ride along the river','13:48',1,1,'','Hey River,|Let’s meet at the south entrance at seven. The bridge is open again, so we can take the longer route home.|Tomi'],
+ [2,'Forge','Build passed for desktop / main','13:05',0,0,'','All 250 checks passed. The development build is ready to try.'],
+ [1,'Lina Park','Photos from Bandung','12:41',1,0,'bandung.zip','Hi River,|Here are my favorites from the trip. The light at the station was worth the early start.|Lina'],
+ [2,'Daniel Reyes','Re: Moving the review to Thursday','11:57',0,0,'','Thursday at ten works for me. I’ll bring the two prototypes.'],
+ [1,'Field Notes','Issue 48 — The quiet side of the city','11:12',0,0,'','This week we follow an old freight route from the station to the edge of the city.'],
+ [2,'Nadia Putri','Updated invoice for the sample batch','10:26',1,0,'invoice.pdf','Hi River,|I included the shipping adjustment in the new copy. Let me know if you need a separate receipt.|Nadia'],
+ [2,'Sam Ortega','Color proofs are ready for review','09:54',0,1,'','The paper samples arrived. I can leave them by your desk this afternoon.'],
+ [1,'Northline','Your parcel is out for delivery','08:17',0,0,'','Your order should arrive this afternoon.'],
+ [1,'Ari Wibowo','A few tracks for the weekend','22:36',0,0,'','I saved a few of the records we talked about. Let’s listen on Sunday.'],
+ [2,'Maya Chen','Switch samples and plate thickness','20:03',0,1,'plate.svg','Attached is the plate drawing for the next round of samples.'],
+ [1,'Open Circuits','A small guide to repairing old displays','18:42',1,0,'','In this issue we visit the repair workshop and look at a collection of vintage displays.'],
+ [2,'Studio Desk','Workshop booking confirmed','16:50',0,0,'','The workshop is reserved for Friday morning.'],
+ [1,'Kei Tanaka','Re: That little bookshop near the station','15:22',0,0,'','Found it! The entrance is around the corner from the café.'],
+ [2,'Nadia Putri','November expenses','13:02',0,0,'expenses.csv','Here are the totals for last month.'],
+ [1,'Analog Club','December print exchange','10:30',0,0,'','The next print exchange is on Saturday. Bring two small prints.']
+].map(([a,who,title,time,unread,star,file,body],id)=>({a,who,title,time,unread,star,file,body,id,folder:'Inbox'}))
+const folders=['Inbox','Sent','Archive','Trash','More folders'], sorts=['Newest first','Unread first','By sender','By subject']
+let account=0,lastAccount=1,folder='Inbox',view='list',selected=0,order=0,draft=null,timer,scroll=0
+const main=$('main'),side=$('aside'),dialog=$('dialog')
+const current=()=>letters[selected]
+function rows(){
+ const local=['Local drafts','Outbox'].includes(folder)
+ return letters.filter(m=>!local&&m.folder===folder&&(!account||m.a===account))
+   .sort((x,y)=>[0,y.unread-x.unread,x.who.localeCompare(y.who),x.title.localeCompare(y.title)][order])
+}
+
+function sidebar(){
+ const nav=(action,k,title,active,end='')=>button(action,'',title,active?'current':'',k+title+end)
+ const accountRow=a=>nav('account'+a,a?mark(a):icon('inbox'),names[a],account===a&&folder!=='Local drafts'&&folder!=='Outbox','<kbd>Alt '+a+'</kbd>')
+ side.innerHTML='<div class="brand flex"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" fill="#82abff"/><path d="M7 15 16 6 25 15V24H7Z" fill="#11213c"/><path d="M7 15 16 21 25 15" fill="none" stroke="#82abff" stroke-width="2"/></svg>Aether'+button('side','close','Close navigation','mobile')+'</div>'+
+ button('compose','compose','Compose','primary','Compose <kbd>C</kbd>')+
+ '<nav>'+accountRow(0)+'<h3>Accounts</h3>'+accountRow(1)+accountRow(2)+
+ '<h3>'+names[lastAccount]+' folders</h3>'+folders.map((f,i)=>nav('folder'+i,icon(['inbox','sent','archive','trash','folder'][i]),f,account&&folder===f)).join('')+
+ '<h3>On this device</h3>'+nav('drafts',icon('draft'),'Local drafts',folder==='Local drafts',draft?'<kbd>1</kbd>':'')+nav('outbox',icon('outbox'),'Outbox',folder==='Outbox')+'</nav>'+
+ '<footer>'+button('accounts','settings','Accounts','','Accounts')+button('keys','keys','Keyboard shortcuts')+button('lock','lock','Lock preview')+'</footer>'
+ side.inert=view==='compose'
+}
+function actions(){
+ return button('read','mail',current()?.unread?'Mark read':'Mark unread','optional')+button('archive','archive','Archive','optional')+button('trash','trash','Move to trash','optional')+button('more','more','More actions')
+}
+function render(){
+ sidebar()
+ $('#app').classList.remove('side')
+ main.inert=false
+ if(view==='compose')return editor()
+ if(view==='reader')return reader()
+ const list=rows()
+ if(list.length&&!list.includes(current()))selected=list[0].id
+ const unread=list.filter(m=>m.unread).length
+ const title=account||folder!=='Inbox'?folder:names[0]
+ main.innerHTML='<header class="bar">'+button('side','menu','Mailboxes','mobile')+'<h1 class="ell">'+title+'</h1>'+
+ (account&&folders.includes(folder)?identity(account):'')+(unread?'<span class="count">'+unread+' unread</span>':'')+
+ '<div class="tools">'+(list.length?button('sort','sort','Sort messages','','<span class="optional">'+sorts[order]+'</span>'+icon('down'))+'<i class="sep"></i>'+actions():'')+
+ button('compose','compose','Compose','mobile primary')+'</div></header><section class="scroll" aria-label="Messages">'+list.map((m,i)=>
+ (!order&&(!i||(m.id>=9&&list[i-1].id<9))?'<div class="day">'+(m.id<9?'Today':'Yesterday')+'</div>':'')+
+ '<div class="row '+(account?'single ':'')+(m.unread?'unread ':'')+(m.id===selected?'selected':'')+'"><span class="dot"></span>'+
+ button('star'+m.id,'star',(m.star?'Unstar ':'Star ')+m.title,'star '+(m.star?'on':''))+
+ '<span class="who ell">'+m.who+'</span>'+button('open'+m.id,'',(m.unread?'Unread, ':'')+m.who+', '+m.title+', '+names[m.a],'subject ell',m.title)+
+ '<span class="clip">'+(m.file?icon('clip'):'')+'</span>'+(!account?identity(m.a):'')+'<time>'+m.time+'</time></div>').join('')+
+ (list.length?'':folder==='Local drafts'&&draft?button('compose','draft','Resume draft','outline',esc(draft.subject||'Untitled draft')):'<p class="empty">No messages here</p>')+'</section>'
+ $('.scroll').scrollTop=scroll
+}
+const address=m=>m.who.toLowerCase().replaceAll(' ','.')+'@example.test'
+function reader(){
+ const m=current()
+ main.innerHTML='<header class="bar">'+button('back','back','Back to messages','','<span class="optional">'+(account?folder:names[0])+'</span>')+
+ '<div class="tools">'+button('reply','reply','Reply','','Reply')+button('forward','forward','Forward','optional')+'<i class="sep"></i>'+button('star'+m.id,'star',m.star?'Unstar':'Star','star '+(m.star?'on':''))+actions()+'</div></header>'+
+ '<section class="scroll"><article><h2>'+m.title+'</h2><div class="flex author"><span class="avatar">'+m.who.split(' ').map(w=>w[0]).join('')+'</span><div><strong>'+m.who+'</strong> <small>&lt;'+address(m)+'&gt;</small><div class="flex muted">To '+addresses[m.a]+identity(m.a)+'</div></div><time>'+(m.id<9?'Today':'Yesterday')+', '+m.time+'</time></div>'+
+ '<div class="body">'+m.body.split('|').join('<br><br>')+'</div>'+(m.file?'<div class="file">'+icon('clip')+m.file+'<small>Sample attachment</small></div>':'')+
+ '<div class="flex">'+button('reply','reply','Reply','outline','Reply')+button('forward','forward','Forward','outline','Forward')+'</div></article></section>'
+}
+function editor(){
+ main.innerHTML='<header class="bar">'+button('back','back','Keep draft and go back')+'<h1>Compose</h1><div class="tools">'+button('discard','trash','Discard draft')+button('send','sent','Simulate send','primary','Send')+'</div></header>'+
+ '<section class="scroll stack"><div class="editor"><div class="field"><label for="from">From</label><select id="from">'+[1,2].map(a=>'<option value="'+a+'">'+names[a]+' · '+addresses[a]+'</option>').join('')+'</select></div>'+
+ ['to','cc','bcc','subject'].map(k=>'<div class="field" '+((k==='cc'||k==='bcc')&&!draft[k]?'hidden style="display:none"':'')+'><label for="'+k+'">'+k[0].toUpperCase()+k.slice(1)+'</label><input id="'+k+'" autocomplete="off">'+(k==='to'?button('cc','','Show Cc and Bcc','','Cc / Bcc'):'')+'</div>').join('')+
+ '<textarea aria-label="Message" id="body" placeholder="Write a message…"></textarea><div class="flex bottom">'+button('attach','clip','Preview attachment','outline','Attach')+'<small id="sample">'+(draft.file?'notes.pdf':'')+'</small><small style="margin-left:auto">Preview only · Draft kept until reload</small></div></div></section>'
+ for(const k of ['from','to','cc','bcc','subject','body']){
+  const field=$('#'+k)
+  field.value=draft[k]
+  field.oninput=()=>draft[k]=field.value
+ }
+ $(draft.to?'#body':'#to').focus()
+}
+function menu(title,items,description=''){
+ dialog.innerHTML='<h2>'+title+'</h2>'+description+items.map(([action,label,key])=>button(action,'',label,'',label+(key?'<kbd>'+key+'</kbd>':''))).join('')
+ dialog.showModal()
+}
+function toast(text){
+ clearTimeout(timer)
+ $('#notice').textContent=text
+ timer=setTimeout(()=>$('#notice').textContent='',2600)
+}
+function go(a,f='Inbox'){
+ if(a)lastAccount=a
+ account=a;folder=f;view='list';scroll=0;selected=-1;render()
+ $('.selected .subject')?.focus({preventScroll:true})
+}
+function act(action){
+ const m=current(),i=Number(action.slice(-1))
+ if(view==='list')scroll=$('.scroll').scrollTop
+ if(action==='side'){
+  if(innerWidth>=800){
+   if(side.contains(document.activeElement))return ($('.selected .subject')||$('main button'))?.focus()
+   return $('nav .current')?.focus()
+  }
+  main.inert=$('#app').classList.toggle('side')
+  return (main.inert?$('nav .current'):$('main button'))?.focus()
+ }
+ if(action.startsWith('account')&&action!=='accounts')return go(i)
+ if(action.startsWith('folder')){
+  if(i===4)return menu('More folders',[['folder0','Inbox'],['folder2','Archive'],['backMenu','Close']],'<p>No other folders in this sample.</p>')
+  return go(lastAccount,folders[i])
+ }
+ if(action.startsWith('open')){
+  selected=Number(action.slice(4));current().unread=false;view='reader'
+ }else if(action.startsWith('star')){
+  const item=letters[Number(action.slice(4))]
+  item.star=!item.star
+ }else if(action==='sort')return menu('Sort messages',sorts.map((s,n)=>['order'+n,s,n===order?'✓':'']))
+ else if(action.startsWith('order')){order=i;scroll=0;selected=-1}
+ else if(action==='more')return menu('Message actions',[
+  ['reply','Reply','R'],['forward','Forward','F'],['read',m.unread?'Mark read':'Mark unread','U'],['archive','Archive','E'],['trash','Move to trash','D'],['keys','Keyboard shortcuts','?']])
+ else if(action==='keys')return menu('Keyboard shortcuts',[['backMenu','Close']],'<p>Alt 0 / 1 / 2　All / Personal / Work<br>M　Mailboxes<br>J / K　Next / previous<br>O　Open selected message<br>S　Toggle star<br>R / F　Reply / forward<br>C　Compose<br>Esc　Back</p>')
+ else if(action==='accounts')return menu('Preview accounts',[['account1','Personal · '+addresses[1]],['account2','Work · '+addresses[2]]])
+ else if(action==='lock')return menu('Offline preview',[['backMenu','Continue']],'<p>Locking is available in the native app. This demo has fictional mail only.</p>')
+ else if(action==='drafts'||action==='outbox')return go(0,action==='drafts'?'Local drafts':'Outbox')
+ else if(action==='backMenu')return
+ else if(action==='read')m.unread=!m.unread
+ else if(action==='archive'||action==='trash'){
+  m.folder=action==='archive'?'Archive':'Trash';view='list';toast('Sample moved to '+m.folder)
+ }else if(['compose','reply','forward'].includes(action)){
+  if(draft&&action!=='compose')return menu('One draft in this preview',[['compose','Resume draft'],['backMenu','Cancel']])
+  draft??={from:action==='compose'?account||1:m.a,to:action==='reply'?address(m):'',cc:'',bcc:'',subject:action==='compose'?'':(action==='reply'?'Re: ':'Fwd: ')+m.title,body:action==='forward'?m.body.split('|').join(String.fromCharCode(10)):'',file:false}
+  view='compose'
+ }else if(action==='cc'){
+  for(const k of ['#cc','#bcc']){$(k).parentElement.hidden=false;$(k).parentElement.style.display='flex'}
+  return $('#cc').focus()
+ }else if(action==='attach'){
+  draft.file=!draft.file;$('#sample').textContent=draft.file?'notes.pdf':''
+  return toast('Sample file only')
+ }else if(action==='send')return menu('Offline preview',[['backMenu','Keep editing'],['back','Back to messages']],'<p>No mail was sent. Your sample draft stays in this tab until reload.</p>')
+ else if(action==='discard')return menu('Discard this sample draft?',[['backMenu','Cancel'],['confirm','Discard draft']])
+ else if(action==='confirm'){draft=null;view='list'}
+ else if(action==='back')view='list'
+ render()
+ if(view==='list'&&['back','archive','trash'].includes(action))$('.selected .subject')?.focus()
+ if(action.startsWith('open'))$('main button').focus({preventScroll:true})
+ if(action.startsWith('star'))$('[data-do="'+action+'"]')?.focus({preventScroll:true})
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button')
+ if(!b)return
+ if(dialog.open)dialog.close()
+ act(b.dataset.do)
+})
+document.addEventListener('keydown',e=>{
+ if(dialog.open||e.ctrlKey||e.metaKey||e.isComposing)return
+ if(e.key==='Escape'){
+  if($('#app').classList.contains('side')||side.contains(document.activeElement))return act('side')
+  if(view!=='list')act('back')
+  return
+ }
+ if(view==='compose')return
+ if(e.altKey){
+  if(['0','1','2'].includes(e.key)){e.preventDefault();act('account'+e.key)}
+  return
+ }
+ if($('#app').classList.contains('side')&&!['j','k','m','c','?'].includes(e.key))return
+ if(e.target.closest('nav')&&['j','k'].includes(e.key)){
+  const buttons=[...document.querySelectorAll('nav button')]
+  return buttons[buttons.indexOf(e.target)+(e.key==='j'?1:-1)]?.focus()
+ }
+ if(['j','k'].includes(e.key)&&view==='list'){
+  const list=rows(),at=list.indexOf(current())+(e.key==='j'?1:-1)
+  if(!list[at])return
+  scroll=$('.scroll').scrollTop;selected=list[at].id;render();$('.selected .subject').focus()
+  return
+ }
+ const action=({c:'compose','?':'keys',m:'side'})[e.key]||(current()&&({o:'open'+selected,r:'reply',f:'forward',s:'star'+selected,u:'read',e:'archive',d:'trash'})[e.key])
+ if(action){e.preventDefault();act(action)}
+})
+matchMedia('(max-width:799px)').onchange=()=>{main.inert=false;$('#app').classList.remove('side')}
+render()
+</script>
+</html>

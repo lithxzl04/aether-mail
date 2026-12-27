@@ -105,12 +105,22 @@ fn put_away(role: Option<&str>) -> bool {
 
 // Buttons that only show when there is something for them to do.
 pub const MAILBOXES: &str = "Mailboxes";
-pub const WRITE: &str = "Write";
+pub const WRITE: &str = "Compose";
 pub const ATTACHMENTS: &str = "Attachments";
 pub const FORMAT: &str = "HTML/text";
+pub const INLINE: &str = "Show attached images";
 
 /// The arrow keys, Home, End, Page Up, Page Down and Enter work too. GTK brings them.
 pub const COMMANDS: &[Command] = &[
+    on(Place::Mailboxes, "<Control>0", "all inboxes", |w| {
+        w.switch_inbox(0)
+    }),
+    on(Place::Mailboxes, "<Control>1", "first account", |w| {
+        w.switch_inbox(1)
+    }),
+    on(Place::Mailboxes, "<Control>2", "second account", |w| {
+        w.switch_inbox(2)
+    }),
     on(Place::Mailboxes, "h|q|Escape|m", "back", |w| {
         w.leave_mailboxes()
     }),
@@ -231,6 +241,15 @@ pub const COMMANDS: &[Command] = &[
         Window::show_keys,
     ),
     on(Place::Outbox, "x", "stop saving", Window::stop),
+    on(Place::List, "<Control>0", "all inboxes", |w| {
+        w.switch_inbox(0)
+    }),
+    on(Place::List, "<Control>1", "first account", |w| {
+        w.switch_inbox(1)
+    }),
+    on(Place::List, "<Control>2", "second account", |w| {
+        w.switch_inbox(2)
+    }),
     on(Place::List, "j", "next", |w| w.go(1)),
     on(Place::List, "k", "previous", |w| w.go(-1)),
     on(Place::List, "l|o", "open", |w| w.open_selected()),
@@ -287,6 +306,15 @@ pub const COMMANDS: &[Command] = &[
         Window::show_keys,
     ),
     on(Place::List, "x", "stop saving", Window::stop),
+    on(Place::Message, "<Control>0", "all inboxes", |w| {
+        w.switch_inbox(0)
+    }),
+    on(Place::Message, "<Control>1", "first account", |w| {
+        w.switch_inbox(1)
+    }),
+    on(Place::Message, "<Control>2", "second account", |w| {
+        w.switch_inbox(2)
+    }),
     on(Place::Message, "h|q|Escape", "back", |w| w.back())
         .button("Back")
         .icon("go-previous-symbolic"),
@@ -339,6 +367,13 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "v", "HTML or text", Window::turn_over)
         .button(FORMAT)
         .icon("text-x-generic-symbolic"),
+    on(
+        Place::Message,
+        "<Shift>v",
+        "show attached images",
+        Window::show_inline,
+    )
+    .button(INLINE),
     on(Place::Message, "c", "write", Window::write),
     on(Place::Message, "z", "undo", Window::take_back),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),
@@ -412,6 +447,9 @@ mod tests {
         let by_hand = ["open", "next", "previous", "first", "last", "up", "down"];
         // Beside the mailboxes, in the menu above the list, and beside the sentence at the bottom.
         let always = [
+            "all inboxes",
+            "first account",
+            "second account",
             "accounts",
             "all keys",
             "lock",

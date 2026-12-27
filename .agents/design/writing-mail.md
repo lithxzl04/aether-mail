@@ -132,12 +132,13 @@ Each step is committed on its own and usable for the next one.
    - **A mail that was partly delivered** keeps only the others as recipients when it becomes a draft again.
    - **After eight attempts** Aether stops, and the outbox says so. The daemon had not told this before.
 4. **Attachments** are done, checked in the same way ([T60](../logs/index.md)):
-   - **`Ctrl+O`** or its button opens the line for the path. `Tab` completes it, `Enter` attaches, `Escape` closes only the line. To leave it without that, use `Shift+Tab`. A path without `/` or `~` in front begins in the home folder.
+   - **`Ctrl+O`** or **Attach** opens a local file picker. Open a folder with a double-click or `Enter`, use **Up** to go back, and choose **Attach selected** to add one or more files. The picker starts in the home folder. `Escape` cancels it and `Ctrl+L` locks Aether. A lock closes the picker.
+   - **Type a path** opens the path field. `Tab` completes it, `Enter` attaches, and `Escape` closes only the field. `Shift+Tab` moves focus out of it. A path without `/` or `~` in front begins in the home folder. Use the path field for hidden files.
    - **Dragging files in** works too, onto the whole page, and is kept.
    - **Only ordinary files** are read. A pipe or a device would never end.
    - **All files of a mail together** can have 36.7 MB. A file is read in pieces and goes to the daemon over a connection of its own, so typing is not held up. Its button removes it again.
    - **Forwarding** asks the server for all files of the message. They pass through the memory of the window, never over the disk. If one is missing or damaged, it is left out, and the page says so until it is closed.
-   - **While a file is on its way** nothing can be sent. "Stop" ends that, as does leaving the page. What is there of the file is removed. After a lock it stays as "not complete" and has to be removed by hand before the mail can be sent.
+   - **Send waits for attachments** from the moment a path check or attachment starts. **Stop** ends an attachment in progress, as does leaving the page. What is there of the file is removed. After a lock it stays as "not complete" and has to be removed by hand before the mail can be sent.
 5. **The check** is done ([D51](../research/protocol-trials.md#d51--sending-while-things-break), [T60](../logs/index.md)). 58 times a connection broke, the daemon was killed or Aether was locked, at every point between the first greeting and the copy in Sent. No mail arrived twice, none was lost without a word, and no copy was there twice.
 
 What to know about it:

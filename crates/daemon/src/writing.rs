@@ -751,6 +751,7 @@ mod tests {
             account: 7,
             folder: 1,
             remote: "1".into(),
+            attached: false,
             envelope: Envelope {
                 sender: "Ann, B. <ann@b.test>".into(),
                 subject: "re: Plan".into(),

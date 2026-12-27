@@ -1,14 +1,18 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 mod accounts;
+mod inline;
 mod letters;
+mod picker;
 mod writing;
 
 use crate::{
-    command::{ATTACHMENTS, COMMANDS, Command, FORMAT, MAILBOXES as OPEN_SIDE, Place, WRITE},
+    command::{
+        ATTACHMENTS, COMMANDS, Command, FORMAT, INLINE, MAILBOXES as OPEN_SIDE, Place, WRITE,
+    },
     html,
     list::{Entry, Order, follow, settle},
-    places::{Line, View, lines, views},
+    places::{Line, View, inbox, lines, views},
     saving::{self, Download, patiently, short, why},
     show,
 };
@@ -50,10 +54,10 @@ const NARROW: i32 = 800;
 /// Below this one the buttons need a line of their own.
 const CRAMPED: i32 = 660;
 /// How wide the mailboxes are, and how wide a line of text may get.
-const SIDE: i32 = 220;
+const SIDE: i32 = 232;
 const LINE: i32 = 840;
 /// The name above the drafts and the outbox. GTK names a row after its class if nobody else does.
-const OWN: &str = "This computer";
+const OWN: &str = "On this device";
 /// The orders of the list, as the menu above it names them.
 const SORTS: [(Sort, &str); 4] = [
     (Sort::Newest, "Newest first"),
@@ -98,6 +102,7 @@ struct Trouble {
 struct News {
     revision: u64,
     messages: Vec<i64>,
+    unread: Option<usize>,
     views: Vec<View>,
     /// How many drafts there are on this computer, and how many mails in the outbox.
     kept: [usize; 2],
@@ -114,6 +119,7 @@ pub struct Window {
     /// The page and what is above and below it.
     main: gtk::Box,
     narrow: Cell<bool>,
+    compact: Cell<bool>,
     /// Whether the keys go to the mailboxes and not to the page.
     choosing: Cell<bool>,
     /// One for each [`Place`], and `start`.
@@ -128,18 +134,23 @@ pub struct Window {
     kept: Cell<[usize; 2]>,
     /// What is at the side, line by line.
     lines: RefCell<Vec<Line>>,
-    /// The account whose mailboxes are shown. Empty if the user folded it, `None` before any choice.
-    unfolded: RefCell<Option<String>>,
+    /// Remains selected when returning to All inboxes.
+    folders: Cell<Option<u64>>,
+    expanded: Cell<bool>,
     /// What the list shows, and in which order.
     view: RefCell<View>,
     sorter: gtk::DropDown,
     /// The name of the page.
     heading: gtk::Label,
+    count: gtk::Label,
     empty: gtk::Label,
     list: gtk::ListView,
     selection: gtk::SingleSelection,
     order: Order,
+    details: gtk::Box,
+    initials: gtk::Label,
     sender: gtk::Label,
+    received_by: gtk::Label,
     subject: gtk::Label,
     date: gtk::Label,
     attached: gtk::Label,
@@ -152,8 +163,9 @@ pub struct Window {
     /// Takes the place of the text. From the first message with HTML until Aether is locked,
     /// because WebKit needs a while to start.
     canvas: RefCell<Option<webkit::WebView>>,
-    /// The HTML in it.
-    drawn: RefCell<String>,
+    preview: RefCell<Option<Rc<inline::Preview>>>,
+    /// The message and HTML currently bound to the ordinary reader.
+    drawn: RefCell<Option<(Row, String)>>,
     /// Whether the user wants HTML where there is some.
     formatted: Cell<bool>,
     /// A sentence or how far something is, with a button that belongs to it. Hidden otherwise.
@@ -165,6 +177,7 @@ pub struct Window {
     bar: gtk::Box,
     lead: gtk::Box,
     acts: gtk::Box,
+    more: gtk::MenuButton,
     buttons: RefCell<Vec<(&'static Command, gtk::Button)>>,
     /// All keys, and the page before.
     keys: gtk::ScrolledWindow,
@@ -297,6 +310,14 @@ fn face(button: &gtk::Button, name: &str, image: &str, key: &str) {
     }
 }
 
+fn marker(number: usize) -> &'static str {
+    match number {
+        1 => "○",
+        2 => "□",
+        _ => "◇",
+    }
+}
+
 /// A line at the side. `kept` counts the drafts and the outbox.
 fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
     let own = |image, name: &str, count: usize| {
@@ -310,16 +331,41 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
     let (image, name, count, spoken) = match line {
         Line::Mailbox(view) => {
             let (name, spoken) = (view.name.clone(), view.title());
-            (view.icon(), name, String::new(), spoken)
+            (
+                view.icon(),
+                name,
+                if view.id.is_none() {
+                    "Ctrl 0".into()
+                } else {
+                    String::new()
+                },
+                spoken,
+            )
         }
-        Line::Account(name, open) => {
-            let image = match open {
-                true => "pan-down-symbolic",
-                false => "pan-end-symbolic",
+        Line::Account {
+            address, number, ..
+        } => {
+            let shortcut = if *number <= 2 {
+                format!("Ctrl {number}")
+            } else {
+                String::new()
             };
-            (image, name.clone(), String::new(), name.clone())
+            (
+                "",
+                address.clone(),
+                shortcut,
+                format!("Open inbox, {address}"),
+            )
         }
-        Line::Drafts => own("document-edit-symbolic", "Drafts here", kept[0]),
+        Line::More(expanded) => {
+            let (image, name) = if *expanded {
+                ("pan-down-symbolic", "Fewer folders")
+            } else {
+                ("pan-end-symbolic", "More folders")
+            };
+            (image, name.into(), String::new(), name.into())
+        }
+        Line::Drafts => own("document-edit-symbolic", "Local drafts", kept[0]),
         Line::Outbox => own("mail-send-symbolic", "Outbox", kept[1]),
     };
     let row = row_of(&name, &count, &spoken);
@@ -327,12 +373,28 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
         line.prepend(&image);
     }
     match line {
-        Line::Mailbox(view) if view.id.is_some() => row.add_css_class("inside"),
+        Line::Mailbox(view) if view.id.is_some() => {
+            row.add_css_class("inside");
+            row.set_tooltip_text(Some(&view.title()));
+        }
         Line::Mailbox(_) => {}
-        Line::Account(name, open) => {
+        Line::More(expanded) => {
+            row.add_css_class("inside");
+            row.update_state(&[gtk::accessible::State::Expanded(Some(*expanded))]);
+        }
+        Line::Account {
+            address, number, ..
+        } => {
             row.add_css_class("account");
-            row.set_tooltip_text(Some(name));
-            row.update_state(&[gtk::accessible::State::Expanded(Some(*open))]);
+            row.set_tooltip_text(Some(address));
+            if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                let badge = label("badge");
+                badge.set_text(marker(*number));
+                if *number == 2 {
+                    badge.add_css_class("second");
+                }
+                line.prepend(&badge);
+            }
         }
         // They stand together below this name.
         Line::Drafts | Line::Outbox => row.set_widget_name(OWN),
@@ -376,70 +438,43 @@ fn now() -> Option<glib::DateTime> {
     glib::DateTime::now_local().ok()
 }
 
-/// One line of the list. Without a row it stays empty until the row arrives.
-fn fill(item: &gtk::ListItem, row: Option<&Row>) {
-    let unread = row.is_some_and(|row| !row.has(SEEN));
-    let starred = row.is_some_and(|row| row.has(STARRED));
-    let texts = match (row, now()) {
-        (Some(row), Some(now)) => [
-            if starred { "★" } else { "☆" }.to_owned(),
-            name(&row.sender).to_owned(),
-            row.subject.clone(),
-            show::date(row.received, &now),
-        ],
-        _ => Default::default(),
-    };
-    let mut next = item.child().and_then(|line| line.first_child());
-    for text in &texts {
-        let Some(label) = next.and_downcast::<gtk::Label>() else {
-            return;
-        };
-        label.set_text(text);
-        match unread {
-            true => label.add_css_class("unread"),
-            false => label.remove_css_class("unread"),
-        }
-        match starred {
-            true => label.add_css_class("starred"),
-            false => label.remove_css_class("starred"),
-        }
-        next = label.next_sibling();
-    }
-    let mut spoken = texts[1..].join(", ");
-    for (set, word) in [(starred, "starred"), (unread, "unread")] {
-        if set {
-            spoken = format!("{word}, {spoken}");
-        }
-    }
-    item.set_accessible_label(&spoken);
-}
-
+/// The star is the only separate click target. Both layouts reuse the same labels.
 fn line() -> gtk::Box {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    for (class, width, grow) in [
-        ("star", 22, false),
-        ("sender", 200, false),
-        ("title-line", 0, true),
-        ("quiet", 90, false),
-    ] {
-        let label = label(class);
-        label.set_single_line_mode(true);
-        label.set_hexpand(grow);
-        if width > 0 {
-            label.set_width_request(width);
-            // Or a long name would make its column wider than the others.
-            label.set_max_width_chars(1);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let star = label("star");
+    star.set_width_request(22);
+    star.set_xalign(0.5);
+    line.append(&star);
+    let grid = gtk::Grid::builder()
+        .hexpand(true)
+        .column_spacing(10)
+        .valign(gtk::Align::Center)
+        .build();
+    for (i, class) in (0..).zip(["dot", "sender", "title-line", "identity", "quiet"]) {
+        let text = label(class);
+        text.set_single_line_mode(true);
+        text.set_max_width_chars(1);
+        if i == 4 {
+            text.set_xalign(1.0);
         }
-        line.append(&label);
-        if class == "quiet" {
-            label.set_xalign(1.0);
-        }
+        grid.attach(&text, if i >= 3 { i + 1 } else { i }, 0, 1, 1);
     }
+    let below = label("title-line");
+    below.set_single_line_mode(true);
+    grid.attach(&below, 1, 1, 5, 1);
+    let clip = icon("mail-attachment-symbolic")
+        .unwrap_or_else(|| gtk::Image::from_icon_name("document-symbolic"));
+    clip.set_tooltip_text(Some("Attachments"));
+    clip.add_css_class("quiet");
+    grid.attach(&clip, 3, 0, 1, 1);
+    line.append(&grid);
     line
 }
 
 pub fn open(app: &gtk::Application) {
     let window = Window::build(app);
+    // Otherwise GTK measures every page's toolbar buttons together for dwl's first tile.
+    window.turn_to("start");
     window.window.present();
     window.look();
 }
@@ -482,6 +517,7 @@ impl Window {
             side_buttons: Default::default(),
             main: gtk::Box::new(gtk::Orientation::Vertical, 0),
             narrow: Cell::new(false),
+            compact: Cell::new(false),
             choosing: Cell::new(false),
             pages: gtk::Stack::new(),
             title: gtk::Label::builder().css_classes(["title"]).build(),
@@ -502,10 +538,12 @@ impl Window {
             views: RefCell::default(),
             kept: Cell::default(),
             lines: RefCell::default(),
-            unfolded: RefCell::default(),
+            folders: Cell::default(),
+            expanded: Cell::default(),
             view: RefCell::new(View::inboxes()),
             sorter: gtk::DropDown::from_strings(&SORTS.map(|(_, name)| name)),
             heading: label("heading"),
+            count: label("quiet"),
             empty: gtk::Label::builder()
                 .css_classes(["quiet"])
                 .label("No mail here")
@@ -513,7 +551,10 @@ impl Window {
             list: gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>),
             selection,
             order,
+            details: gtk::Box::new(gtk::Orientation::Horizontal, 6),
+            initials: label("initials"),
             sender: label("sender"),
+            received_by: label("received-by"),
             subject: label("subject"),
             date: label("quiet"),
             attached: label("quiet"),
@@ -527,6 +568,7 @@ impl Window {
             message: gtk::Box::new(gtk::Orientation::Vertical, 0),
             canvas: RefCell::default(),
             drawn: RefCell::default(),
+            preview: RefCell::default(),
             formatted: Cell::new(true),
             status: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             hints: label("hints"),
@@ -538,6 +580,10 @@ impl Window {
                 .accessible_role(gtk::AccessibleRole::Toolbar)
                 .spacing(2)
                 .halign(gtk::Align::End)
+                .build(),
+            more: gtk::MenuButton::builder()
+                .label("•••")
+                .tooltip_text("More actions")
                 .build(),
             buttons: RefCell::default(),
             keys: gtk::ScrolledWindow::builder().focusable(true).build(),
@@ -596,10 +642,20 @@ impl Window {
         let mailboxes = scrolled().child(&self.mailboxes).build();
         mailboxes.set_hscrollbar_policy(gtk::PolicyType::Never);
         self.mailboxes.set_header_func(|row, before| {
-            let own = |row: &gtk::ListBoxRow| row.widget_name() == OWN;
-            let name = (own(row) && !before.is_some_and(own)).then(|| {
+            let starts =
+                |class| row.has_css_class(class) && !before.is_some_and(|r| r.has_css_class(class));
+            let title = if starts("account") {
+                Some("Accounts")
+            } else if starts("inside") {
+                Some("Folders")
+            } else if row.widget_name() == OWN && !before.is_some_and(|r| r.widget_name() == OWN) {
+                Some(OWN)
+            } else {
+                None
+            };
+            let name = title.map(|title| {
                 let name = label("group");
-                name.set_text(OWN);
+                name.set_text(&title.to_uppercase());
                 name
             });
             row.set_header(name.as_ref());
@@ -613,7 +669,15 @@ impl Window {
         }
         self.side.add_css_class("side");
         self.side.set_width_request(SIDE);
-        self.side.append(&self.side_back);
+        let brand = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        brand.add_css_class("brand");
+        if let Some(logo) = icon("io.github.lithxzl04.Aether mail-unread-symbolic") {
+            logo.set_pixel_size(26);
+            brand.append(&logo);
+        }
+        brand.append(&gtk::Label::new(Some("Aether")));
+        brand.append(&self.side_back);
+        self.side.append(&brand);
         self.side.append(write);
         self.side.append(&mailboxes);
         self.side.append(&below);
@@ -627,10 +691,19 @@ impl Window {
         header.add_css_class("header");
         let whom = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         self.sender.set_hexpand(true);
-        whom.append(&self.sender);
-        whom.append(&self.date);
+        self.initials.set_xalign(0.5);
+        self.initials.set_valign(gtk::Align::Center);
+        self.initials.set_max_width_chars(2);
+        whom.append(&self.initials);
+        let by = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        by.append(&self.sender);
+        by.append(&self.received_by);
+        self.details.append(&by);
+        self.details.append(&self.date);
+        whom.append(&self.details);
         header.append(&self.subject);
         header.append(&whom);
+
         header.append(&self.attached);
         self.attached.set_wrap(true);
         self.attached.set_lines(3);
@@ -655,13 +728,15 @@ impl Window {
         // Or the widest page would set how narrow the window can be.
         self.pages.set_hhomogeneous(false);
         self.bar.add_css_class("bar");
-        self.heading.set_hexpand(true);
+        self.count.set_hexpand(true);
         self.sorter.set_valign(gtk::Align::Center);
         self.sorter
             .update_property(&[gtk::accessible::Property::Label("Order of the list")]);
         let place = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         place.append(&self.lead);
+        place.set_hexpand(true);
         place.append(&self.heading);
+        place.append(&self.count);
         place.append(&self.sorter);
         self.bar.append(&place);
         self.bar.append(&self.acts);
@@ -726,7 +801,13 @@ impl Window {
                     }
                 });
                 line.add_controller(click);
-                item.set_child(Some(&line));
+                let entry = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let day = label("day");
+                day.set_visible(false);
+                entry.append(&day);
+                line.add_css_class("mail-row");
+                entry.append(&line);
+                item.set_child(Some(&entry));
             }
         });
         let weak = this.clone();
@@ -734,7 +815,10 @@ impl Window {
             let item = item.downcast_ref::<gtk::ListItem>();
             let id = item.and_then(|item| item.item().and_downcast::<Entry>());
             if let (Some(this), Some(item), Some(entry)) = (weak.upgrade(), item, id) {
-                fill(item, None);
+                if let Some(day) = item.child().and_then(|child| child.first_child()) {
+                    day.set_visible(false);
+                }
+                this.fill(item, None);
                 this.bound.borrow_mut().insert(entry.id(), item.clone());
                 this.want(entry.id());
             }
@@ -836,16 +920,28 @@ impl Window {
             }
         });
         let [write, accounts, keys, lock] = &self.side_buttons;
-        write.set_label(WRITE);
+        let compose = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        if let Some(image) = icon("document-edit-symbolic mail-message-new-symbolic") {
+            compose.append(&image);
+        }
+        let title = label("compose");
+        title.set_text(WRITE);
+        title.set_hexpand(true);
+        compose.append(&title);
+        compose.append(&gtk::Label::new(Some("C")));
+        write.set_child(Some(&compose));
+        write.update_property(&[gtk::accessible::Property::Label(WRITE)]);
         write.set_tooltip_text(Some("C"));
         face(&self.side_back, "Back", "go-previous-symbolic", "H");
-        self.side_back.set_halign(gtk::Align::Start);
+        self.side_back.set_hexpand(true);
+        self.side_back.set_halign(gtk::Align::End);
         face(
             accounts,
             "Accounts",
             "avatar-default-symbolic",
             "A in the mailboxes",
         );
+        accounts.set_label("Accounts");
         face(keys, "All keys", "input-keyboard-symbolic", "?");
         face(lock, "Lock", "system-lock-screen-symbolic", "Ctrl+L");
         self.press(&self.side_back, |w| w.leave_mailboxes());
@@ -877,23 +973,52 @@ impl Window {
             keys.add_shortcut(gtk::Shortcut::new(trigger, Some(run)));
         }
         self.window.add_controller(keys);
+        let menu = gtk::Popover::new();
+        let options = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu.set_child(Some(&options));
+        self.more.set_popover(Some(&menu));
+        self.more
+            .update_property(&[gtk::accessible::Property::Label("More actions")]);
         for command in COMMANDS.iter().filter(|c| !c.button.is_empty()) {
             let button = gtk::Button::new();
             let key = self.key(command).unwrap_or_default();
-            face(&button, command.button, command.icon, &key);
+            let overflow = match command.place {
+                Place::List => matches!(
+                    command.button,
+                    "Reply" | "Reply to all" | "Forward" | "Star" | "To the inbox"
+                ),
+                Place::Message => matches!(
+                    command.button,
+                    "Reply to all" | "Forward" | "Read/unread" | "To the inbox" | INLINE
+                ),
+                _ => false,
+            };
+            if overflow {
+                button.set_label(&format!("{}    {key}", command.button));
+                let menu = menu.downgrade();
+                button.connect_clicked(move |_| {
+                    if let Some(menu) = menu.upgrade() {
+                        menu.popdown();
+                    }
+                });
+                options.append(&button);
+            } else {
+                face(&button, command.button, command.icon, &key);
+                if command.apart {
+                    button.add_css_class("apart");
+                }
+                match command.leads() {
+                    true => self.lead.append(&button),
+                    false => self.acts.append(&button),
+                }
+            }
             if command.button == WRITE || command.button == "Send" {
                 button.add_css_class("main");
             }
             self.press(&button, command.run);
-            if command.apart {
-                button.add_css_class("apart");
-            }
-            match command.leads() {
-                true => self.lead.append(&button),
-                false => self.acts.append(&button),
-            }
             self.buttons.borrow_mut().push((command, button));
         }
+        self.acts.append(&self.more);
         // The window has to stay as long as GTK shows it. Not until `destroy`, which only comes once
         // nobody holds it any more.
         let this = RefCell::new(Some(self.clone()));
@@ -903,6 +1028,7 @@ impl Window {
             }
             if let Some(this) = this.take() {
                 this.halt();
+                this.end_inline(false);
             }
             glib::Propagation::Proceed
         });
@@ -960,9 +1086,7 @@ impl Window {
             Some(Place::Drafts) => find(Line::Drafts),
             Some(Place::Outbox) => find(Line::Outbox),
             Some(Place::Accounts | Place::Form | Place::Sender) => None,
-            // Or its account, if that is folded.
-            _ => find(Line::Mailbox(view.clone()))
-                .or_else(|| find(Line::Account(view.account.clone(), false))),
+            _ => find(Line::Mailbox(view.clone())),
         };
         let row = at.and_then(|at| self.mailboxes.row_at_index(at as i32));
         self.mailboxes.select_row(row.as_ref());
@@ -980,8 +1104,22 @@ impl Window {
             false => gtk::Orientation::Horizontal,
         });
         let room = if narrow { width } else { width - SIDE };
-        for text in [&self.text, self.writing.text()] {
-            text.set_right_margin((room - LINE).max(0));
+        let compact = room < 650;
+        if self.compact.replace(compact) != compact {
+            self.details.set_orientation(if compact {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            let shown = self.shown.borrow();
+            for (id, item) in self.bound.borrow().iter() {
+                self.fill(item, shown.get(id));
+            }
+        }
+        let margin = (room - LINE).max(0) / 2;
+        for page in [&self.message, &self.writing.page] {
+            page.set_margin_start(margin);
+            page.set_margin_end(margin);
         }
     }
 
@@ -1022,6 +1160,10 @@ impl Window {
     }
 
     fn turn_to(&self, page: &str) {
+        if page != "message" {
+            self.end_inline(true);
+        }
+        self.more.popdown();
         let mut turned = self.pages.visible_child_name().as_deref() != Some(page);
         if self.choosing.replace(false) {
             turned |= self.narrow.get();
@@ -1058,14 +1200,17 @@ impl Window {
                 // More may be found on the server.
                 ATTACHMENTS => self.partial.get() || !self.known.borrow().is_empty(),
                 FORMAT => self.has_html.get(),
+                INLINE => self.offers_inline(),
                 _ => true,
             };
             let works = place.is_some_and(|place| command.works(place, view.role.as_deref()));
             button.set_visible(useful && works);
         }
+        self.heading.set_hexpand(self.narrow.get());
         self.heading.set_text(&match place {
             Some(Place::List) => view.title(),
             Some(Place::Accounts) => "Accounts".into(),
+            Some(Place::Write) => "Compose".into(),
             Some(Place::Drafts) => "Drafts on this computer".into(),
             Some(Place::Outbox) => "Outbox".into(),
             Some(Place::Files) if self.asking.borrow().is_some() => {
@@ -1075,6 +1220,10 @@ impl Window {
             Some(Place::Keys) => "All keys".into(),
             _ => String::new(),
         });
+        self.more
+            .set_visible(matches!(place, Some(Place::List | Place::Message)));
+        self.count
+            .set_visible(place == Some(Place::List) && !self.narrow.get());
         self.sorter.set_visible(place == Some(Place::List));
         self.bar.set_visible(place.is_some());
     }
@@ -1253,7 +1402,7 @@ impl Window {
                 self.mail.replace(Some(mail.clone()));
                 self.turn_view(View::inboxes());
                 let revision = news.revision;
-                self.show_order(news.messages);
+                self.show_order(news.messages, news.unread);
                 self.show_mailboxes(news.views, news.kept);
                 self.show_trouble(news.trouble);
                 self.turn_to("list");
@@ -1293,12 +1442,13 @@ impl Window {
             });
             // shortcut: only the first 100 accounts, ask more than once when someone has more.
             let ids: Vec<_> = shown.map(|mailbox| mailbox.id).take(MAILBOXES).collect();
-            let messages = mail.order(&ids, sort)?.messages;
+            let order = mail.order(&ids, sort)?;
             let outbox = mail.outbox()?;
             Ok(News {
                 // The first revision counts, so a change in between is not missed.
                 revision: all.revision,
-                messages,
+                messages: order.messages,
+                unread: order.unread,
                 kept: [mail.drafts()?.len(), outbox.len()],
                 trouble: Trouble {
                     refused: all.refused,
@@ -1325,10 +1475,13 @@ impl Window {
             revision = news.revision;
             // Otherwise another mailbox was opened meanwhile, which asks for its own.
             if self.asked() == asked {
-                self.show_order(match asked.1 {
-                    Sort::Unread => settle(&self.order.ids(), news.messages),
-                    _ => news.messages,
-                });
+                self.show_order(
+                    match asked.1 {
+                        Sort::Unread => settle(&self.order.ids(), news.messages),
+                        _ => news.messages,
+                    },
+                    news.unread,
+                );
             }
             self.show_mailboxes(news.views, news.kept);
             self.show_trouble(news.trouble);
@@ -1343,12 +1496,15 @@ impl Window {
         }
     }
 
-    fn show_order(&self, ids: Vec<i64>) {
+    fn show_order(&self, ids: Vec<i64>, unread: Option<usize>) {
+        self.count
+            .set_text(&unread.map(|n| format!("{n} unread")).unwrap_or_default());
         let (old, at) = (self.order.ids(), self.selection.selected());
         let selected = self.order.id(at);
         let position = follow(&old, at as usize, &ids);
         self.empty.set_visible(ids.is_empty());
         self.order.set(ids);
+        self.show_days();
         if let Some(position) = position {
             self.selection.set_selected(position);
             // The line that had the focus is gone.
@@ -1363,6 +1519,7 @@ impl Window {
         let name = view.title();
         let name = gtk::accessible::Property::Label(&name);
         self.list.update_property(&[name]);
+        self.count.set_text("");
         self.view.replace(view);
         self.order.set(Vec::new());
         // It is not known yet.
@@ -1381,18 +1538,31 @@ impl Window {
 
     /// Fills the side. What was selected there stays selected.
     fn show_lines(&self) {
-        let lines = lines(&self.views.borrow(), self.unfolded.borrow().as_deref());
+        let lines = lines(
+            &self.views.borrow(),
+            self.folders.get(),
+            self.expanded.get(),
+        );
         let at = self.mailboxes.selected_row().map(|row| row.index());
         let was = at.and_then(|at| self.lines.borrow().get(at as usize).cloned());
         self.mailboxes.remove_all();
+        let owner = lines.iter().find_map(|line| match line {
+            Line::Mailbox(v) => v.owner,
+            _ => None,
+        });
         for line in &lines {
-            self.mailboxes.append(&side_row(line, self.kept.get()));
+            let row = side_row(line, self.kept.get());
+            if matches!(line, Line::Account {id, ..} if Some(*id)==owner) {
+                row.add_css_class("active-account");
+            }
+            self.mailboxes.append(&row);
         }
         let same = was.and_then(|was| lines.iter().position(|line| line.is(&was)));
         self.lines.replace(lines);
+        self.folders.set(owner);
         self.show_side();
         if let (true, Some(at)) = (self.choosing.get(), at) {
-            step(&self.mailboxes, same.map_or(at, |same| same as i32));
+            select(&self.mailboxes, same.map_or(at, |same| same as i32));
         }
     }
 
@@ -1418,9 +1588,9 @@ impl Window {
         let line = row.and_then(|row| self.lines.borrow().get(row.index() as usize).cloned());
         let view = match line {
             None => return,
-            Some(Line::Account(name, open)) => {
-                let unfolded = if open { String::new() } else { name };
-                self.unfolded.replace(Some(unfolded));
+            Some(Line::Account { number, .. }) => return self.switch_inbox(number),
+            Some(Line::More(expanded)) => {
+                self.expanded.set(!expanded);
                 return self.show_lines();
             }
             Some(Line::Drafts) => {
@@ -1433,8 +1603,39 @@ impl Window {
             }
             Some(Line::Mailbox(view)) => view,
         };
+        self.open_view(view);
+    }
+
+    pub fn switch_inbox(self: &Rc<Self>, number: usize) {
+        if number == 0 {
+            return self.open_view(View::inboxes());
+        }
+        let line = self.lines.borrow().get(number).cloned();
+        let Some(Line::Account { id, .. }) = line else {
+            return self.say("This account is not available.");
+        };
+        let target = inbox(&self.views.borrow(), id);
+        if let Some(view) = target {
+            self.open_view(view);
+        } else {
+            self.folders.set(Some(id));
+            self.expanded.set(true);
+            self.show_lines();
+            self.say("No inbox yet. Choose a folder or check Accounts.");
+        }
+    }
+
+    fn open_view(self: &Rc<Self>, view: View) {
+        let changed = view.owner.is_some() && self.folders.get() != view.owner;
+        if changed {
+            self.folders.set(view.owner);
+        }
         self.close();
         self.turn_view(view);
+        if changed {
+            self.expanded.set(false);
+            self.show_lines();
+        }
         self.turn_to("list");
         self.list.grab_focus();
         self.reload();
@@ -1453,7 +1654,7 @@ impl Window {
                 && this.is_current(&mail)
                 && this.asked() == asked
             {
-                this.show_order(news.messages);
+                this.show_order(news.messages, news.unread);
                 this.show_mailboxes(news.views, news.kept);
                 this.show_trouble(news.trouble);
                 if this.target() == Some(Place::List) {
@@ -1484,7 +1685,8 @@ impl Window {
         self.views.take();
         self.kept.take();
         self.lines.take();
-        self.unfolded.take();
+        self.folders.take();
+        self.expanded.take();
         self.mailboxes.remove_all();
         self.turn_view(View::inboxes());
         self.order.set(Vec::new());
@@ -1497,13 +1699,17 @@ impl Window {
     }
 
     fn close(&self) {
+        self.end_inline(false);
         self.open.set(None);
+        self.initials.set_text("");
+        self.sender.set_tooltip_text(None);
+        self.received_by.set_tooltip_text(None);
         self.partial.set(false);
         self.known.take();
         self.files.take();
         self.asking.take();
         self.file_list.remove_all();
-        for label in [&self.sender, &self.subject, &self.date] {
+        for label in [&self.sender, &self.subject, &self.date, &self.received_by] {
             label.set_text("");
         }
         for label in [&self.attached, &self.about] {
@@ -1514,7 +1720,7 @@ impl Window {
         // if a screen reader looked at the text.
         let empty = gtk::TextBuffer::new(None);
         self.text.set_buffer(Some(&empty));
-        if !self.drawn.take().is_empty()
+        if self.drawn.take().is_some()
             && let Some(canvas) = &*self.canvas.borrow()
         {
             match canvas.is_loading() {
@@ -1582,15 +1788,158 @@ impl Window {
                 .borrow_mut()
                 .retain(|id, _| bound(id) || open == Some(*id));
             rows.into_iter().for_each(|row| self.refresh(row));
+            self.show_days();
         }
+    }
+
+    /// Compare only loaded neighbours. A day heading never adds a selectable row.
+    fn show_days(&self) {
+        let Some(now) = now() else { return };
+        let shown = self.shown.borrow();
+        let newest = self.sort() == Sort::Newest;
+        for (id, item) in self.bound.borrow().iter() {
+            let Some(day) = item
+                .child()
+                .and_then(|child| child.first_child())
+                .and_downcast::<gtk::Label>()
+            else {
+                continue;
+            };
+            let at = item.position();
+            let previous = at
+                .checked_sub(1)
+                .and_then(|p| self.order.id(p))
+                .and_then(|id| shown.get(&id));
+            let title = shown
+                .get(id)
+                .filter(|_| newest && (at == 0 || previous.is_some()))
+                .map(|r| show::day(r.received, &now))
+                .filter(|date| {
+                    !date.is_empty()
+                        && previous.is_none_or(|r| show::day(r.received, &now) != *date)
+                });
+            day.set_visible(title.is_some());
+            day.set_text(&title.unwrap_or_default());
+        }
+    }
+
+    fn identity(&self, owner: u64) -> (String, bool) {
+        self.lines
+            .borrow()
+            .iter()
+            .find_map(|line| match line {
+                Line::Account {
+                    id,
+                    address,
+                    number,
+                } if *id == owner => {
+                    Some((format!("{}  {address}", marker(*number)), *number == 2))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| (format!("Account {owner}"), false))
+    }
+
+    fn fill(&self, item: &gtk::ListItem, row: Option<&Row>) {
+        let Some(line) = item.child().and_then(|child| child.last_child()) else {
+            return;
+        };
+        let Some(star) = line.first_child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        let Some(grid) = line.last_child().and_downcast::<gtk::Grid>() else {
+            return;
+        };
+        let compact = self.compact.get();
+        let unread = row.is_some_and(|r| !r.has(SEEN));
+        let starred = row.is_some_and(|r| r.has(STARRED));
+        star.set_text(if starred { "★" } else { "☆" });
+        if starred {
+            star.add_css_class("starred");
+        } else {
+            star.remove_css_class("starred");
+        }
+        let (account, second) = row.map(|r| self.identity(r.account)).unwrap_or_default();
+        let date = row
+            .zip(now())
+            .map(|(r, now)| show::date(r.received, &now))
+            .unwrap_or_default();
+        let sender = row.map_or("", |r| name(&r.sender));
+        let subject = row.map_or("", |r| match r.subject.trim() {
+            "" => "(no subject)",
+            _ => &r.subject,
+        });
+        let dot = if unread { "●" } else { "" };
+        let unified = self.view.borrow().id.is_none();
+        for (x, y, value, visible, width, grow) in [
+            (0, 0, dot, true, 9, false),
+            (1, 0, sender, true, if compact { 0 } else { 164 }, compact),
+            (2, 0, subject, !compact, 0, true),
+            (
+                4,
+                0,
+                account.as_str(),
+                unified,
+                if compact { 96 } else { 120 },
+                false,
+            ),
+            (5, 0, date.as_str(), true, 82, false),
+            (1, 1, subject, compact, 0, false),
+        ] {
+            let Some(text) = grid.child_at(x, y).and_downcast::<gtk::Label>() else {
+                continue;
+            };
+            text.set_visible(visible);
+            text.set_width_request(width);
+            text.set_hexpand(grow);
+            text.set_text(if visible { value } else { "" });
+            if unread && (x == 1 || x == 2) {
+                text.add_css_class("unread");
+            } else {
+                text.remove_css_class("unread");
+            }
+            if x == 4 {
+                text.set_tooltip_text(visible.then_some(value));
+                if second {
+                    text.add_css_class("second");
+                } else {
+                    text.remove_css_class("second");
+                }
+            }
+        }
+        let attached = row.is_some_and(|r| r.attached);
+        if let Some(clip) = grid.child_at(3, 0) {
+            clip.set_opacity(if attached { 1.0 } else { 0.0 });
+            clip.set_can_target(attached);
+            clip.set_visible(!compact || attached);
+        }
+        let mut spoken = format!("{sender}, {subject}, {account}, {date}");
+        for (set, word) in [
+            (starred, "starred"),
+            (unread, "unread"),
+            (attached, "with attachments"),
+        ] {
+            if set {
+                spoken = format!("{word}, {spoken}");
+            }
+        }
+        item.set_accessible_label(&spoken);
     }
 
     /// Shows a message as it is now, wherever it is on the screen.
     fn refresh(&self, row: Row) {
         if let Some(item) = self.bound.borrow().get(&row.id) {
-            fill(item, Some(&row));
+            self.fill(item, Some(&row));
         }
         if self.open.get() == Some(row.id) {
+            let changed = self
+                .drawn
+                .borrow()
+                .as_ref()
+                .is_some_and(|(old, _)| !row.is(old));
+            if changed {
+                self.end_inline(true);
+            }
             self.show_state(&row);
         }
         self.shown.borrow_mut().insert(row.id, row);
@@ -1676,8 +2025,10 @@ impl Window {
                         this.back();
                     }
                     let mut ids = this.order.ids();
-                    ids.retain(|id| *id != row.id);
-                    this.show_order(ids);
+                    if let Some(at) = ids.iter().position(|id| *id == row.id) {
+                        ids.remove(at);
+                        this.show_order(ids, None);
+                    }
                     this.moved.borrow_mut().push(Undo::Moved(row));
                     this.say_undo(match to {
                         ARCHIVE => "Archived",
@@ -1831,6 +2182,7 @@ impl Window {
         let (Some(id), Some(mail)) = (id, mail) else {
             return;
         };
+        self.end_inline(true);
         self.open.set(Some(id));
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -1854,7 +2206,7 @@ impl Window {
                     this.show_message(&found);
                     let unread = !found.row.has(SEEN);
                     if let Some(html) = found.html {
-                        this.draw(&mail, id, html);
+                        this.draw(&mail, &found.row, html);
                     }
                     this.refresh(found.row);
                     if unread {
@@ -1901,7 +2253,7 @@ impl Window {
                 self.say("This message has no HTML");
             }
             if let Some(html) = found.html {
-                self.draw(mail, id, html);
+                self.draw(mail, &found.row, html);
             }
             match self.about.text() {
                 now if now == before => {}
@@ -1913,7 +2265,19 @@ impl Window {
 
     fn show_message(&self, found: &Found) {
         let row = &found.row;
+        let initials: String = name(&row.sender)
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .flat_map(char::to_uppercase)
+            .take(2)
+            .collect();
+        self.initials.set_text(&initials);
         self.sender.set_text(&row.sender);
+        self.sender.set_tooltip_text(Some(&row.sender));
+        let (account, _) = self.identity(row.account);
+        self.received_by.set_text(&format!("Account   {account}"));
+        self.received_by.set_tooltip_text(Some(&account));
         self.subject.set_text(match row.subject.trim() {
             "" => "(no subject)",
             subject => subject,
@@ -1922,11 +2286,21 @@ impl Window {
     }
 
     /// Draws the HTML of the open message. The text stays until that is done.
-    fn draw(self: &Rc<Self>, mail: &Shared, id: i64, html: String) {
-        if html == *self.drawn.borrow() {
+    fn draw(self: &Rc<Self>, mail: &Shared, row: &Row, html: String) {
+        if self.preview.borrow().is_some() {
+            return;
+        }
+        if self.canvas.borrow().is_some()
+            && self
+                .drawn
+                .borrow()
+                .as_ref()
+                .is_some_and(|(old, text)| old.is(row) && *text == html)
+        {
             return self.reveal();
         }
-        let (this, mail) = (self.clone(), mail.clone());
+        let (this, mail, row) = (self.clone(), mail.clone(), row.clone());
+        let id = row.id;
         glib::spawn_future_local(async move {
             let ready = this.canvas.borrow().clone();
             let canvas = match ready {
@@ -1939,7 +2313,10 @@ impl Window {
                 },
             };
             // Meanwhile it may have been locked, or another message opened.
-            if !this.is_current(&mail) || this.open.get() != Some(id) {
+            if !this.is_current(&mail)
+                || this.open.get() != Some(id)
+                || this.preview.borrow().is_some()
+            {
                 return;
             }
             if this.canvas.borrow().is_none() {
@@ -1951,18 +2328,23 @@ impl Window {
             };
             // shortcut: more of a long message starts at its top again, keep the place once WebKit
             // can tell it without scripts.
-            canvas.load_html(&html, None);
-            this.drawn.replace(html);
-            // Held weakly, or WebKit would outlive a lock until the time is up.
-            let waiting = canvas.downgrade();
-            glib::timeout_add_local_once(PATIENCE, move || {
-                if let Some(canvas) = waiting.upgrade()
-                    && this.open.get() == Some(id)
-                    && canvas.is_loading()
-                {
-                    canvas.terminate_web_process();
-                }
-            });
+            this.load_html(&canvas, id, &html);
+            this.drawn.replace(Some((row, html)));
+            this.show_bar();
+        });
+    }
+
+    fn load_html(self: &Rc<Self>, canvas: &webkit::WebView, id: i64, html: &str) {
+        canvas.load_html(html, None);
+        // Held weakly, or WebKit would outlive a lock until the time is up.
+        let (waiting, this) = (canvas.downgrade(), Rc::downgrade(self));
+        glib::timeout_add_local_once(PATIENCE, move || {
+            if let (Some(canvas), Some(this)) = (waiting.upgrade(), this.upgrade())
+                && this.open.get() == Some(id)
+                && canvas.is_loading()
+            {
+                canvas.terminate_web_process();
+            }
         });
     }
 
@@ -1976,17 +2358,20 @@ impl Window {
         });
         let canvas = canvas.await?;
         let weak = this.clone();
-        canvas.connect_load_changed(move |_, event| {
+        canvas.connect_load_changed(move |canvas, event| {
             if let Some(this) = weak.upgrade()
                 && event == webkit::LoadEvent::Finished
+                && this.canvas.borrow().as_ref() == Some(canvas)
             {
                 this.reveal();
             }
         });
-        canvas.connect_web_process_terminated(move |_, _| {
+        canvas.connect_web_process_terminated(move |canvas, _| {
             if let Some(this) = this.upgrade()
-                && !this.drawn.take().is_empty()
+                && this.canvas.borrow().as_ref() == Some(canvas)
+                && this.drawn.take().is_some()
             {
+                this.end_inline(false);
                 this.show_plain();
                 this.say("WebKit failed at this message, so this is its text");
             }
@@ -1996,7 +2381,7 @@ impl Window {
 
     /// Shows the HTML in place of the text, once it is drawn.
     fn reveal(&self) {
-        let drawn = !self.drawn.borrow().is_empty() && self.formatted.get();
+        let drawn = self.drawn.borrow().is_some() && self.formatted.get();
         // Whoever scrolled is reading the text already.
         let reading = self.scrolled.vadjustment().value() > 0.0;
         if let Some(canvas) = &*self.canvas.borrow()
@@ -2024,6 +2409,7 @@ impl Window {
         let formatted = self.in_front().is_none();
         self.formatted.set(formatted);
         if !formatted {
+            self.end_inline(true);
             self.show_plain();
             return self.announce("text");
         }

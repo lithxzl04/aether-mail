@@ -1,14 +1,18 @@
-# Handoff • 2026-12-26
+# Handoff • 2026-12-27
 
 ## Start here
 
-**The user said to stop for now** on 2026-12-26. Nothing is half done and nothing is claimed.
+**T71 • Composer file picker and HTML canvas • 2026-12-27** — **Attach** and `Ctrl+O` open a local picker, typed-path validation holds Send, and the default HTML canvas follows the window theme. The user approved switching the launcher. It now points to `aether-t71` at `/nix/store/5bk5cvp1mhrjarlxycni25nyw3jf2mdn-aetherd`. The running Gmail daemon was left in place. The packaged window was tested through the launcher script with a T67 daemon and synthetic mail. The picker works in that pairing. `aether-t67` remains available for rollback. The `nicer-window` branch carries T66, T67, T70 and T71. [Checks and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
 
-**The work is on the branch `nicer-window`,** pushed as far as d0579fe, as the user asked: the new look, sorting and the entry for the launcher ([T64](logs/index.md), [ADR-0028](decisions/ADR-0028-look-and-order.md)), then accounts that fold at the side and a clearer form for a new account ([T65](logs/index.md)). Later commits are only this note, and not pushed. The branch is not merged into `master`, which is for the user to do or to ask for.
+**T70 • Attached images • 2026-12-27** — The user approved [ADR-0029](decisions/ADR-0029-attached-images.md). The reader has **Show attached images** under More actions and `Shift+V`. The [Nix checks and packaged dwl tests with Dovecot and Stalwart](logs/index.md#t70--show-attached-images) passed. The implementation uses the ordinary offline renderer and a temporary image stylesheet. The verified package is `/nix/store/mx4fax0xp82xk8cqxaaj6izb5mgv4dd4-aetherd`. Use its window and daemon together. No launcher change, live Gmail test, or commit.
 
-**The user uses Aether with two Gmail accounts of their own,** the second one added by themselves in the window. Both were synced. The daemon has run the build of T65 since 05:19. The user said that the new window works, and has not said yet how the folding accounts are. Ask about that first.
+**T68 • Daily-use follow-up • 2026-12-27** — The user spent one day using Aether and found one short plain-text send without attachments in Gmail Spam. Gmail reported automatic detection. The user later reported one follow-up send that avoided Spam. A live comparison with Gmail web remains open because the approved helper requires one account and the trial profile has two. T70 addresses the reproduced inline-image issue. The running daemon supplied the newer metadata, which ruled out the T65 compatibility gap for that session. [SMTP and image investigation](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)
 
-**Going back:** `.cargo/gmail-trial/aether` links to the build in use, which is `aether-t65`. `aether-t64` is the one before the folding, and `aether-t63` the one with the old window. Link `aether` to one of them. The user then runs `gmail.sh stop` and opens Aether.
+**T67 • First tile on dwl** — The window now sets up the start page before GTK measures it. Verified the fix with the packaged window on isolated dwl. The package remains at `aether-t67` and its predecessor at `aether-t66`. This UI fix works with the running daemon. [Verification log](logs/index.md)
+
+**T66 • GTK redesign** — The user approved the mockups, implementation and optional local metadata compatible with T65. Each account now opens its inbox in one click. Ctrl+0/1/2 switch between All inboxes and the first two accounts. [Mockups](design/mail-preview.html) · [Window design](design/user-interface.md#the-look) · [Test log](logs/index.md)
+
+**Previous T66 rollout** — `.cargo/gmail-trial/aether` previously pointed at the same package as `aether-t66`. The running T65 daemon was left alone. Close the window, run `.cargo/gmail-trial/gmail.sh stop` and reopen from the launcher to enable unread totals and attachment marks. To roll back, point `aether` at the package behind `aether-t65` and repeat the restart. No profile migration. Both Gmail accounts were synced before T66. Only synthetic profiles were used for T66 checks.
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 
@@ -24,17 +28,15 @@
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
-**What is missing most now** is a day of real use at Gmail: `IDLE` for hours, a suspend, another network.
+**Extended Gmail validation** — The user completed a day of use. Behavior across suspend, network changes, and hours of `IDLE` still needs separate confirmation. The report above covers the observed Spam placement.
 
 **Offered, not approved:** making the three tests that depend on timing reliable ([T61](logs/index.md)), and with them a real limit that one of them shows: a change that waits during a full scan is sent up to 30 seconds later. The user was asked and said to stop, so ask again first.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
-- pictures that a mail carries with it (`cid:`). They would be fetched without a key, which ADR-0022 excludes, so it needs a short proposal
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
 - who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review
-- `All Mail`, `Important` and `Starred` behind a line "More" at the side. It was offered, and the user chose only the folding
 
 **With the user's computer:**
 - The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.

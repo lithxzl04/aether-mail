@@ -1,5 +1,5 @@
 //! The page where a mail is written, and how it is stored and sent (ADR-0026).
-use super::{Shared, Undo, Window, ask, connect, elsewhere, label};
+use super::{Shared, Undo, Window, ask, connect, elsewhere, label, picker};
 use crate::{
     attaching::{self, Far, MOST, Source},
     command::Place,
@@ -60,6 +60,8 @@ pub struct Writing {
     path: gtk::Entry,
     path_line: [gtk::Widget; 3],
     fitting: gtk::Label,
+    checking_path: RefCell<Option<glib::JoinHandle<()>>>,
+    picker: RefCell<Option<gtk::Window>>,
     /// How far the file is that is being attached, with a button to stop that.
     far: gtk::Label,
     far_line: gtk::Box,
@@ -131,6 +133,8 @@ impl Writing {
             ],
             path,
             fitting,
+            checking_path: RefCell::default(),
+            picker: RefCell::default(),
             far,
             far_line,
             stop,
@@ -170,7 +174,7 @@ impl Writing {
         let fields = gtk::Grid::builder()
             .row_spacing(6)
             .column_spacing(12)
-            .css_classes(["header"])
+            .css_classes(["header", "fields"])
             .build();
         let lines: [(&str, &gtk::Widget); 5] = [
             ("From", new.from.upcast_ref()),
@@ -179,6 +183,7 @@ impl Writing {
             ("Bcc", new.bcc.upcast_ref()),
             ("Subject", new.subject.upcast_ref()),
         ];
+        new.subject.add_css_class("subject-entry");
         for (at, (name, widget)) in (0..).zip(lines) {
             let left = gtk::Label::builder().label(name).xalign(0.0).build();
             let named = gtk::accessible::Relation::LabelledBy(&[left.upcast_ref()]);
@@ -265,15 +270,14 @@ impl Writing {
         self.page.add_controller(drop);
     }
 
-    pub fn text(&self) -> &gtk::TextView {
-        &self.text
-    }
-
     fn asks_path(&self) -> bool {
         self.path_line[0].is_visible()
     }
 
     fn show_path(&self, on: bool) {
+        if !on && let Some(check) = self.checking_path.take() {
+            check.abort();
+        }
         self.path_line.iter().for_each(|part| part.set_visible(on));
         self.fitting.set_text("");
     }
@@ -309,6 +313,10 @@ impl Writing {
     pub fn clear(&self) {
         self.fill(None, &Typed::default());
         self.halt();
+        let picker = self.picker.take();
+        if let Some(picker) = picker {
+            picker.close();
+        }
         self.path.set_text("");
         self.show_path(false);
         self.files.remove_all();
@@ -473,12 +481,17 @@ impl Window {
         let Some(mail) = self.mail.borrow().clone() else {
             return;
         };
-        let (this, before) = (self.clone(), self.place());
-        let account = self.current().map(|(row, _)| row.account);
+        let (this, before, mailbox) = (self.clone(), self.place(), self.view.borrow().id);
+        let account = self
+            .view
+            .borrow()
+            .owner
+            .or_else(|| self.current().map(|(row, _)| row.account));
         glib::spawn_future_local(async move {
             let answer = ask(&mail, Mail::mailboxes).await;
             // Meanwhile it may have been locked, or another page opened.
-            if !this.is_current(&mail) || this.place() != before {
+            if !this.is_current(&mail) || this.place() != before || this.view.borrow().id != mailbox
+            {
                 return;
             }
             match answer {
@@ -506,10 +519,11 @@ impl Window {
         let Some((row, mail)) = self.current() else {
             return;
         };
-        let (this, before) = (self.clone(), self.place());
+        let (this, before, mailbox) = (self.clone(), self.place(), self.view.borrow().id);
         glib::spawn_future_local(async move {
             let answer = this.ask_answer(&mail, &row, to).await;
-            if !this.is_current(&mail) || this.place() != before {
+            if !this.is_current(&mail) || this.place() != before || this.view.borrow().id != mailbox
+            {
                 return;
             }
             match answer {
@@ -707,7 +721,7 @@ impl Window {
         if !page.page.is_sensitive() {
             return;
         }
-        if page.attaching.get() {
+        if page.attaching.get() || page.checking_path.borrow().is_some() {
             return self.say("Not sent, because a file is still being attached");
         }
         // A reply can be sent without a change to it.
@@ -775,12 +789,47 @@ impl Window {
         });
     }
 
-    /// Shows the line where the path of a file is typed.
+    /// Lets the user choose local files for the current draft.
     pub fn attach(self: &Rc<Self>) {
         let page = &self.writing;
-        if !page.page.is_sensitive() {
+        if !page.page.is_sensitive() || page.picker.borrow().is_some() {
             return;
         }
+        let opened = page.opened.get();
+        let weak = Rc::downgrade(self);
+        let dialog = picker::open(&self.window, move |choice| {
+            let Some(this) = weak.upgrade() else { return };
+            if this.writing.opened.get() != opened || this.place() != Some(Place::Write) {
+                return;
+            }
+            match choice {
+                picker::Choice::Files(paths) => {
+                    this.writing.path.set_text("");
+                    this.writing.show_path(false);
+                    this.writing.text.grab_focus();
+                    this.do_next(
+                        paths
+                            .into_iter()
+                            .map(|path| Job::Attach(Source::Path(path))),
+                    );
+                }
+                picker::Choice::Path => this.show_attachment_path(),
+                picker::Choice::Lock => this.lock(),
+            }
+        });
+        let weak = Rc::downgrade(self);
+        dialog.connect_close_request(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.writing.picker.take();
+            }
+            glib::Propagation::Proceed
+        });
+        page.picker.replace(Some(dialog.clone()));
+        dialog.present();
+    }
+
+    fn show_attachment_path(&self) {
+        let page = &self.writing;
         page.show_path(true);
         if page.path.text().is_empty() {
             page.path.set_text("~/");
@@ -829,13 +878,17 @@ impl Window {
         if typed.ends_with('/') || typed.trim().is_empty() {
             return self.complete_path();
         }
+        if self.writing.checking_path.borrow().is_some() {
+            return;
+        }
         let this = self.clone();
-        glib::spawn_future_local(async move {
+        let check = glib::spawn_future_local(async move {
             let path = attaching::path(&typed);
             let asked = path.clone();
             // The line stays if it is wrong, so that it can be corrected.
             let found = elsewhere(move || attaching::check(&asked)).await;
             let page = &this.writing;
+            page.checking_path.take();
             if page.path.text() != typed || !page.asks_path() {
                 return;
             }
@@ -849,6 +902,7 @@ impl Window {
             page.text.grab_focus();
             this.do_next([Job::Attach(Source::Path(path))]);
         });
+        self.writing.checking_path.replace(Some(check));
     }
 
     fn do_next(self: &Rc<Self>, jobs: impl IntoIterator<Item = Job>) {

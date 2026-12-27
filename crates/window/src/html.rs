@@ -1,6 +1,6 @@
 //! Shows the HTML of mail in WebKit, which draws it in a process of its own without rights. Nothing
 //! in the mail can run, load anything or lead anywhere (ADR-0017).
-use gtk4::{glib, prelude::*};
+use gtk4::{gdk, glib, prelude::*};
 use std::fs;
 use webkit6::{self as webkit, prelude::*};
 
@@ -30,6 +30,14 @@ pub async fn view(clicked: impl Fn(&str) + 'static) -> Result<webkit::WebView, g
     let _ = fs::remove_dir_all(dir);
     let content = webkit::UserContentManager::new();
     content.add_filter(&filter?);
+    let theme = webkit::UserStyleSheet::new(
+        ":root { color-scheme: dark; }",
+        webkit::UserContentInjectedFrames::TopFrame,
+        webkit::UserStyleLevel::User,
+        &[],
+        &[],
+    );
+    content.add_style_sheet(&theme);
 
     let settings = webkit::Settings::new();
     settings.set_enable_javascript(false);
@@ -55,6 +63,7 @@ pub async fn view(clicked: impl Fn(&str) + 'static) -> Result<webkit::WebView, g
         .vexpand(true)
         .visible(false)
         .build();
+    view.set_background_color(&gdk::RGBA::TRANSPARENT);
     view.connect_decide_policy(move |_, decision, _| {
         let action = decision.downcast_ref::<webkit::NavigationPolicyDecision>();
         let Some(action) = action.and_then(|decision| decision.navigation_action()) else {

@@ -1213,7 +1213,7 @@ impl Mailbox for Jmap {
         let args = json!({
             "ids": [key],
             "properties": ["id", "textBody", "htmlBody", "attachments"],
-            "bodyProperties": ["partId", "blobId", "type", "name", "size"],
+            "bodyProperties": ["partId", "blobId", "type", "name", "size", "cid"],
         });
         let reply = session.read("Email/get", args).await?;
         let Some(email) = reply["list"].as_array().ok_or(Protocol)?.first() else {
@@ -1228,6 +1228,7 @@ impl Mailbox for Jmap {
             let most = attachment.size?;
             Some(File {
                 attachment,
+                cid: part["cid"].as_str().and_then(text::content_id),
                 part: blob.to_owned(),
                 most,
             })

@@ -103,6 +103,8 @@ pub struct Refused {
 pub struct Order {
     pub revision: u64,
     pub messages: Vec<i64>,
+    /// Absent when a daemon predates counts.
+    pub unread: Option<usize>,
 }
 
 /// How a list is sorted. Where that is the same for two messages, the newer one comes first.
@@ -131,6 +133,8 @@ pub struct Row {
     /// Seconds since 1970 by the server's clock, or 0.
     pub received: i64,
     pub flags: Vec<String>,
+    /// False also when attachments have not yet been indexed.
+    pub attached: bool,
 }
 
 /// The name in `Name <address>`, or the address if there is none. A sender can choose any name,
@@ -313,6 +317,8 @@ impl Row {
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
     pub attachment: Attachment,
+    /// Content-ID, returned only for an inline preview request.
+    pub cid: Option<String>,
     /// How the daemon finds it.
     part: String,
     /// More bytes than this it cannot have.
@@ -450,20 +456,37 @@ impl Mail {
         let mut order: Option<Order> = None;
         let mut after = Value::Null;
         loop {
-            let question = json!({"ask":"order","mailboxes":mailboxes,"by":by,"after":after});
+            let question =
+                json!({"ask":"order","mailboxes":mailboxes,"by":by,"after":after,"count":true});
             let answer = self.get(&question)?;
             let messages = list(&answer["messages"], |id| number(id.as_i64()))?;
-            let (more, next) = (!messages.is_empty(), answer["next"].clone());
+            let next = answer["next"].clone();
+            let unread = match answer.get("unread") {
+                None | Some(Value::Null) => None,
+                Some(n) => {
+                    Some(number(n.as_u64().filter(|n| *n <= messages.len() as u64))? as usize)
+                }
+            };
             match &mut order {
                 // The first revision counts, so a change in between is not missed.
-                Some(order) => order.messages.extend(messages),
+                Some(order) => {
+                    order.unread = order.unread.zip(unread).map(|(a, b)| a + b);
+                    order.messages.extend(messages);
+                }
                 None => {
                     let revision = number(answer["revision"].as_u64())?;
-                    order = Some(Order { revision, messages });
+                    order = Some(Order {
+                        revision,
+                        messages,
+                        unread,
+                    });
                 }
             }
-            if let Some(order) = order.take_if(|_| next.is_null() || !more) {
+            if let Some(order) = order.take_if(|_| next.is_null()) {
                 return Ok(order);
+            }
+            if after == next {
+                return Err(invalid());
             }
             after = next;
         }
@@ -471,7 +494,7 @@ impl Mail {
 
     /// Up to 200 messages, without those that are gone.
     pub fn rows(&mut self, messages: &[i64]) -> io::Result<Vec<Row>> {
-        let answer = self.get(&json!({"ask":"rows","messages":messages}))?;
+        let answer = self.get(&json!({"ask":"rows","messages":messages,"attachments":true}))?;
         list(&answer["rows"], |row| {
             Ok(Row {
                 id: number(row["id"].as_i64())?,
@@ -482,6 +505,10 @@ impl Mail {
                 subject: text(&row["subject"])?,
                 received: number(row["received"].as_i64())?,
                 flags: list(&row["flags"], text)?,
+                attached: match row.get("attached") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(invalid)?,
+                },
             })
         })
     }
@@ -526,16 +553,33 @@ impl Mail {
 
     /// All files in a message. The daemon asks the server, so this can take minutes.
     pub fn files(&mut self, row: &Row) -> io::Result<Vec<File>> {
-        let question = json!({"ask":"files","account":row.account,"folder":row.folder,
+        Ok(self.list_files(row, false)?.unwrap_or_default())
+    }
+
+    /// `None` means that the daemon does not supply Content-IDs.
+    pub fn inline_files(&mut self, row: &Row) -> io::Result<Option<Vec<File>>> {
+        self.list_files(row, true)
+    }
+
+    fn list_files(&mut self, row: &Row, inline: bool) -> io::Result<Option<Vec<File>>> {
+        let mut question = json!({"ask":"files","account":row.account,"folder":row.folder,
             "remote":row.remote});
+        if inline {
+            question["inline"] = json!(true);
+        }
         let answer = self.ask(&question, None)?;
+        if inline && answer["inline"] != true {
+            return Ok(None);
+        }
         list(&answer["files"], |file| {
             Ok(File {
                 attachment: attachment(file)?,
+                cid: file["cid"].as_str().map(str::to_owned),
                 part: file["part"].as_str().ok_or_else(invalid)?.to_owned(),
                 most: number(file["most"].as_u64())?,
             })
         })
+        .map(Some)
     }
 
     /// A piece of a file, from the beginning with 0. It can take minutes too. After an
@@ -846,6 +890,7 @@ mod tests {
             json!({"revision":6,"messages":[],"next":null}),
         ]);
         let order = mail.order(&[1, 2], Sort::Sender).unwrap();
+        assert_eq!(order.unread, None);
         assert_eq!((order.revision, order.messages), (4, vec![9, 8, 7]));
         let questions: Vec<_> = server.join().unwrap();
         assert!(questions.iter().all(|question| question["by"] == "sender"));
@@ -854,6 +899,20 @@ mod tests {
             .map(|question| &question["after"])
             .collect();
         assert_eq!(after, [&json!(null), &json!([50, 8]), &json!([40, 7])]);
+    }
+
+    #[test]
+    fn unread_counts_span_pages_even_when_moves_hide_a_page() {
+        let (mut mail, server) = scripted(vec![
+            json!({"revision":1,"messages":[4,3],"unread":1,"next":[4,3]}),
+            json!({"revision":1,"messages":[],"unread":0,"next":[3,2]}),
+            json!({"revision":1,"messages":[1],"unread":1,"next":null}),
+            json!({"revision":1,"messages":[1],"unread":2,"next":null}),
+        ]);
+        let page = mail.order(&[1], Sort::Newest).unwrap();
+        assert_eq!((page.messages, page.unread), (vec![4, 3, 1], Some(2)));
+        assert!(mail.order(&[1], Sort::Newest).is_err());
+        server.join().unwrap();
     }
 
     #[test]
@@ -869,6 +928,7 @@ mod tests {
             subject: String::new(),
             received: 0,
             flags: Vec::new(),
+            attached: false,
         };
         let stopper = mail.stopper().unwrap();
         let talk = thread::spawn(move || {
