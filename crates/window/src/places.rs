@@ -7,6 +7,7 @@ pub struct View {
     /// `None` for all inboxes.
     pub id: Option<i64>,
     pub name: String,
+    pub owner: Option<u64>,
     /// The address of the account.
     pub account: String,
     /// What it is for, such as `trash`. `None` for all inboxes.
@@ -18,6 +19,7 @@ impl View {
         Self {
             id: None,
             name: "All inboxes".into(),
+            owner: None,
             account: String::new(),
             role: None,
         }
@@ -77,6 +79,7 @@ pub fn views(all: Mailboxes) -> Vec<View> {
                     None => mailbox.name,
                 },
             },
+            owner: Some(mailbox.account),
             account: match account {
                 Some(account) => account.address.clone(),
                 None => format!("account {}", mailbox.account),
@@ -91,42 +94,73 @@ pub fn views(all: Mailboxes) -> Vec<View> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     Mailbox(View),
-    /// The address of an account, and whether its mailboxes follow.
-    Account(String, bool),
+    Account {
+        id: u64,
+        address: String,
+        number: usize,
+    },
+    More(bool),
     Drafts,
     Outbox,
 }
 
 impl Line {
-    /// Whether both stand for the same thing. An account stays the same when it is unfolded.
     pub fn is(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Mailbox(one), Self::Mailbox(other)) => one.id == other.id,
-            (Self::Account(one, _), Self::Account(other, _)) => one == other,
+            (Self::Account { id: a, .. }, Self::Account { id: b, .. }) => a == b,
+            (Self::More(_), Self::More(_)) => true,
             _ => self == other,
         }
     }
 }
 
-/// The lines at the side. One account at most is unfolded, and an only one is from the start.
-pub fn lines(views: &[View], unfolded: Option<&str>) -> Vec<Line> {
-    let mut accounts: Vec<_> = views.iter().map(|view| &*view.account).collect();
-    accounts.retain(|account| !account.is_empty());
-    accounts.dedup();
-    let unfolded = match (unfolded, &accounts[..]) {
-        (None, [only]) => Some(*only),
-        (chosen, _) => chosen,
-    };
-    let all = views.iter().filter(|view| view.account.is_empty());
-    let mut lines: Vec<_> = all.cloned().map(Line::Mailbox).collect();
-    for account in accounts {
-        let open = unfolded == Some(account);
-        lines.push(Line::Account(account.to_owned(), open));
-        let inside = views.iter().filter(|view| open && view.account == account);
-        lines.extend(inside.cloned().map(Line::Mailbox));
+/// Keep the account targets in place when switching folders.
+pub fn lines(views: &[View], chosen: Option<u64>, expanded: bool) -> Vec<Line> {
+    let mut lines = vec![Line::Mailbox(View::inboxes())];
+    let mut folders = None;
+    let mut last = None;
+    for view in views {
+        let Some(id) = view.owner else { continue };
+        if last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        if folders.is_none() || chosen == Some(id) {
+            folders = Some(id)
+        }
+        lines.push(Line::Account {
+            id,
+            address: view.account.clone(),
+            number: lines.len(),
+        });
+    }
+    let inside = views
+        .iter()
+        .filter(|v| v.id.is_some() && v.owner == folders);
+    let mut extra = Vec::new();
+    for view in inside {
+        if matches!(view.role.as_deref(), Some(INBOX | "sent" | ARCHIVE | TRASH)) {
+            lines.push(Line::Mailbox(view.clone()));
+        } else {
+            extra.push(view);
+        }
+    }
+    if !extra.is_empty() {
+        lines.push(Line::More(expanded));
+        if expanded {
+            lines.extend(extra.into_iter().cloned().map(Line::Mailbox));
+        }
     }
     lines.extend([Line::Drafts, Line::Outbox]);
     lines
+}
+
+pub fn inbox(views: &[View], owner: u64) -> Option<View> {
+    views
+        .iter()
+        .find(|v| v.owner == Some(owner) && v.role.as_deref() == Some(INBOX))
+        .cloned()
 }
 
 #[cfg(test)]
@@ -184,46 +218,38 @@ mod tests {
     }
 
     #[test]
-    fn one_account_is_unfolded_at_most() {
-        let view = |id, account: &str| View {
+    fn switching_accounts_keeps_targets_fixed_and_scopes_folders_by_id() {
+        let view = |id, owner, role: &str| View {
             id: Some(id),
-            name: format!("box {id}"),
-            account: account.into(),
-            role: None,
+            owner: Some(owner),
+            account: "same@example.test".into(),
+            name: role.into(),
+            role: Some(role.into()),
         };
-        let shown = |views: &[View], unfolded| {
-            let lines = lines(views, unfolded).into_iter().map(|line| match line {
-                Line::Mailbox(view) => view.name,
-                Line::Account(name, open) => format!("{name} {open}"),
-                other => format!("{other:?}"),
-            });
-            lines.collect::<Vec<_>>().join(", ")
-        };
-        let one = [View::inboxes(), view(1, "a"), view(2, "a")];
+        let views = [
+            View::inboxes(),
+            view(5, 9, INBOX),
+            view(7, 9, TRASH),
+            view(11, 2, INBOX),
+            view(12, 3, ARCHIVE),
+        ];
+        let first = lines(&views, None, false);
+        let second = lines(&views, Some(2), false);
+        assert_eq!(first[..4], second[..4]);
+        assert_eq!(first[4], Line::Mailbox(views[1].clone()));
         assert_eq!(
-            shown(&one, None),
-            "All inboxes, a true, box 1, box 2, Drafts, Outbox"
+            second[4..],
+            [Line::Mailbox(views[3].clone()), Line::Drafts, Line::Outbox]
         );
-        // Folded by the user.
+        assert_eq!(inbox(&views, 2), Some(views[3].clone()));
+        assert_eq!(inbox(&views, 3), None);
+        assert_eq!(lines(&views, Some(404), false), first);
+        assert_eq!(lines(&[], None, false).len(), 3);
+        let other = [view(6, 1, "drafts"), view(8, 1, INBOX)];
+        assert_eq!(lines(&other, None, false)[3], Line::More(false));
         assert_eq!(
-            shown(&one, Some("")),
-            "All inboxes, a false, Drafts, Outbox"
+            lines(&other, None, true)[4],
+            Line::Mailbox(other[0].clone())
         );
-        let two = [View::inboxes(), view(1, "a"), view(2, "a"), view(3, "b")];
-        assert_eq!(
-            shown(&two, None),
-            "All inboxes, a false, b false, Drafts, Outbox"
-        );
-        assert_eq!(
-            shown(&two, Some("b")),
-            "All inboxes, a false, b true, box 3, Drafts, Outbox"
-        );
-        assert_eq!(
-            shown(&[View::inboxes()], None),
-            "All inboxes, Drafts, Outbox"
-        );
-        let account = |open| Line::Account("a".into(), open);
-        assert!(account(true).is(&account(false)));
-        assert!(!account(true).is(&Line::Mailbox(view(1, "a"))));
     }
 }

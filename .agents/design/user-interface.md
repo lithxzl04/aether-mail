@@ -71,7 +71,7 @@ The program `aether` ([source](../../crates/window/src/window.rs)). The mailboxe
 - **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. A line at the bottom shows how far it is, on every page, and `x` or its button stops it. Nothing is overwritten and nothing is opened.
 - **`m` or `h` gives the keys to the mailboxes** at the side, those with a use first, and `Escape` gives them back. The list has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
 - **`a` in the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
-- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file and `Escape` goes back. Below all mailboxes are **Drafts here** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
+- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file and `Escape` goes back. Below all mailboxes are **Local drafts** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
 - **Changes that the server did not accept** are counted in a line at the bottom, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
@@ -82,10 +82,13 @@ The program `aether` ([source](../../crates/window/src/window.rs)). The mailboxe
 
 [ADR-0028](../decisions/ADR-0028-look-and-order.md), [T64](../logs/index.md).
 
-- **The mailboxes are always at the side,** 220 pixels wide. Each account is a line that unfolds its mailboxes, one at a time, with a click or `Enter`. An only account is unfolded from the start, and with several none is. Before that, the mailboxes of two Gmail accounts pushed the drafts and the outbox out of a window of 768 pixels. If the mailbox on the screen is folded away, its account is marked. Below 800 pixels only they or the page are shown, and a button changes between them. Below 660 the buttons get a line of their own. GTK asks for no width in between, so a tiling desktop can make the window as narrow as 455 pixels, which was tried.
+- **T66** implements the [approved preview](mail-preview.html). Account rows open their inbox directly and stay above the folders. One account’s folders are shown at a time. Inbox, Sent, Archive and Trash stay visible when available. More folders expands the other server mailboxes, including server drafts. Local drafts and Outbox stay separate. All inboxes keeps the previous folder group. Accounts are matched by ID, including when two addresses look alike. The window uses the actual account address and a marker in the unified list and reader.
+- **Ctrl+0, Ctrl+1 and Ctrl+2** open All inboxes, the first account and the second account respectively. These work in the list, reader and mailbox selector. The preview’s Alt combinations are already taken by dwl on the target machine. Text fields retain their own keys.
+- **The sidebar** is 232 pixels wide. Below 800 pixels the window shows the page or the mailbox selector. Below 660 pixels actions get their own line. With under 650 pixels left for mail, subjects get a second line. The reader and editor use a centred column on wide screens.
+- **Days** group adjacent messages in newest-first order using the local time zone. The window only compares loaded neighbours. The unread total and attachment mark depend on optional [local metadata](ipc.md#mailsock). No message bodies are requested to populate the list.
 - **Whoever has the focus gets the keys.** `j` moves in the mailboxes while the focus is at the side, and in the page otherwise. While a menu is open, its own keys work and no others.
 - **`Shift+S` or the menu above the list changes its order:** newest first, unread first, by sender, by subject. The daemon sorts, because the window knows only the rows in view ([question](ipc.md#mailsock)). The window forgets the order when it is closed.
-- **Sorting takes about half a second per answer** with 100,000 invented messages, and those are two answers, because one holds 65,536. Newest first takes 0.05 to 0.1 s. The daemon reads and sorts everything for each answer, and again after each change. With a few thousand messages this does not show.
+- **Before the T66 unread metadata, sorting took about half a second per answer** with 100,000 invented messages, and those are two answers, because one holds 65,536. Newest first takes 0.05 to 0.1 s. The daemon reads and sorts everything for each answer, and again after each change. With a few thousand messages this does not show.
 - **With unread first, a mail that was just read keeps its place.** The daemon would put it further down at once, and `j` would then go on from there. New mail comes in where it belongs. Opening the mailbox again sorts everything.
 - **Icons come from the user's theme.** Each button and mailbox names one or two. If the theme has none of them, the button shows its words. Every button has its name for a screen reader and its key as a tip.
 - **The icon of Aether and its entry for the launcher** are in [`crates/window/data`](../../crates/window/data), and the package installs them. The entry starts only the window. Mail opens with `mailto:` links only once the window can take an address.
@@ -106,13 +109,14 @@ Since [T58](../logs/index.md) everything works with the mouse alone, except typi
 - **After another page came, clicks do nothing for 0.4 s.** Otherwise the second half of a double-click on a mailbox would open the message below the pointer and mark it as read.
 - **A click on a button leaves the focus where it was,** so keys go on working. Tab reaches every button.
 
-Not built: a menu with the right button, choosing several messages, dragging a message into a mailbox, headings for days, filters, unread counts, and keeping the mailboxes hidden in a wide window.
+Not built: a menu with the right button, choosing several messages, dragging a message into a mailbox, filters, per-folder unread counts, and keeping the mailboxes hidden in a wide window.
 
 ### HTML mail
 
 [T55](../logs/index.md), measured in [G4](../research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24). The code is in [html.rs](../../crates/window/src/html.rs).
 
 - **The text comes first,** and the HTML takes its place as soon as it is drawn, unless the user has scrolled already. `v` changes between the two, also for the messages after it. Whoever stays with the text never starts WebKit.
+- **The HTML canvas follows the reader theme.** The WebKit view uses the surrounding surface and defaults to a dark color scheme. Explicit colors in an email can still make its content light.
 - **What stops a mail from loading anything,** from the inside out: scripts are off, a policy allows only its own styles and embedded pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
 - **Name lookups were a hole.** A process without a network could still ask the system's name service, because that listens on a file. A sender who gives every mail its own host name would learn when it is opened. The folders of nscd, systemd-resolved and Avahi are now empty for the window and for WebKit. The rule alone also stopped it.
 - **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
@@ -123,8 +127,8 @@ Not built: a menu with the right button, choosing several messages, dragging a m
 Limits:
 
 - **Up to about 2 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
-- **Pictures that a mail brings as attachments** (`cid:`) are not shown yet. They can be saved. Showing them needs [a decision](saving-attachments.md#7-not-part-of-this), because it would fetch something without a key.
-- **Nothing says that pictures were left out.**
+- **Pictures attached to the mail** (`cid:`) stay hidden until the user chooses **Show attached images** or presses `Shift+V`. The reader previews small PNG and JPEG parts from that message and says when it cannot show them. The preview ends when leaving the reader or locking. [Design](inline-images.md)
+- **Remote pictures** still stay blocked. The reader leaves the message's fallback text or empty image frame in their place.
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 

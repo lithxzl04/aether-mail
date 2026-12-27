@@ -847,7 +847,9 @@ fn files_behind_a_long_one_are_found_by_asking_for_the_next_number() {
         Content-Type: image/png; name=long.png\r\nContent-Transfer-Encoding: base64\r\n\r\n";
     let begin = begin.to_owned() + &"QUJD".repeat(TEXT_BYTES as usize);
     let begin = &begin[..TEXT_BYTES as usize];
-    let file = |name: &str| format!("Content-Type: a/b; name={name}\r\n\r\n");
+    let file = |name: &str| {
+        format!("Content-Type: a/b; name={name}\r\nContent-ID: <{name}@example.test>\r\n\r\n")
+    };
     let mut script = hello(true);
     script.push((SELECT, selected(42, 10, Some(9), "")));
     script.push((
@@ -888,6 +890,7 @@ fn files_behind_a_long_one_are_found_by_asking_for_the_next_number() {
     let (mut imap, server) = peer(vec![script]);
     run(async {
         let found = imap.files("INBOX", "42/0000000003").await.unwrap().unwrap();
+        assert_eq!(found[2].cid.as_deref(), Some("last@example.test"));
         let file = |file: File| {
             assert_eq!((file.most, file.attachment.size), (9_000_000, None));
             format!("{} {}", file.part, file.attachment.name)

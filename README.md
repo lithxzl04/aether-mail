@@ -1,6 +1,8 @@
 # Aether
 
-Linux email and calendar client in early development. The Rust sync core, encrypted profile store, local daemon and a first window run against synthetic data. The window shows mail as text or HTML, saves attachments, and writes and sends mail. Real accounts are not supported. `aetherd serve --sync` contacts the servers of [test accounts](.agents/design/ipc.md) and is the only way to send.
+Aether is an early-development Linux mail client written in Rust. A local daemon handles sync and sending, and keeps mail and drafts in an encrypted profile. The GTK window supports multiple accounts, plain-text and HTML reading, replies, forwards, and attachments. Calendar support is planned.
+
+The window runs without network access and blocks scripts and remote content in HTML mail. The daemon supports IMAP with SMTP and JMAP for opt-in testing. Gmail has been exercised in a limited trial. Use `aetherd serve --sync` to connect test accounts and send mail. The synthetic demo below needs no mail account or credentials. [Connection design](.agents/design/connections.md) · [Offline UI preview](.agents/design/mail-preview.html)
 
 ## Development on x86_64 Linux
 
@@ -13,7 +15,7 @@ nix build --no-link
 nix develop -c cargo audit
 ```
 
-The flake checks formatting, Clippy, tests and the release library build with frozen Cargo resolution. The audit refreshes RustSec separately over the network. To build on another disk, set `build.target-dir` in `.cargo/config.toml`, which Git ignores.
+The flake checks formatting, Clippy, tests and the release package build with frozen Cargo resolution. The audit refreshes RustSec separately over the network. To build on another disk, set `build.target-dir` in `.cargo/config.toml`, which Git ignores.
 
 See [design](.agents/architecture.md) and [test limits](.agents/testing/sync-scenarios.md).
 
@@ -28,21 +30,22 @@ nix develop -c cargo test --locked -p aetherd
 For manual testing, run these commands in one terminal. The subshell isolates both XDG paths. Use only the disposable test phrase shown below. `--synthetic` adds two invented accounts. `init` prints a recovery code, and `confirm` checks that you have it. Here it goes straight from one to the other, because the profile is thrown away.
 
 ```sh
-nix build
 (
+  set -e
+  package=$(nix build --no-link --print-out-paths)
   export XDG_RUNTIME_DIR="$(mktemp -d)"
   export XDG_DATA_HOME="$XDG_RUNTIME_DIR"
-  printf '%s\n' fixture | ./result/bin/aetherd init | ./result/bin/aetherd confirm
-  ./result/bin/aetherd serve --synthetic &
+  printf '%s\n' fixture | "$package/bin/aetherd" init | "$package/bin/aetherd" confirm
+  "$package/bin/aetherd" serve --synthetic &
   server=$!
   sleep 1
-  ./result/bin/aetherd status
-  printf '%s\n' fixture | ./result/bin/aetherd unlock
-  ./result/bin/aetherd status
+  "$package/bin/aetherd" status
+  printf '%s\n' fixture | "$package/bin/aetherd" unlock
+  "$package/bin/aetherd" status
   sleep 4
-  ./result/bin/aetherd status
-  ./result/bin/aetherd lock
-  ./result/bin/aetherd stop
+  "$package/bin/aetherd" status
+  "$package/bin/aetherd" lock
+  "$package/bin/aetherd" stop
   wait "$server"
 )
 ```
@@ -51,21 +54,37 @@ Account 1 should reach `synced@1` while account 2 backs off twice. Both should t
 
 ## Try the window
 
-The window needs a running daemon. This makes a throwaway profile with 5,000 invented messages in each of two accounts. The passphrase is `fixture`.
+Run this from your Linux desktop session. It starts a separate daemon, window and throwaway profile with 5,000 invented messages in each of two accounts. The passphrase is `fixture`.
 
 ```sh
-nix build
 (
-  export XDG_DATA_HOME="$(mktemp -d)"
-  printf '%s\n' fixture | ./result/bin/aetherd init | ./result/bin/aetherd confirm
-  ./result/bin/aetherd serve --synthetic 5000 &
-  sleep 1
-  ./result/bin/aether
-  ./result/bin/aetherd stop
+  set -e
+  package=$(nix build --no-link --print-out-paths)
+  case "${WAYLAND_DISPLAY-}" in
+    ''|/*) ;;
+    *) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
+  esac
+  export XDG_RUNTIME_DIR="$(mktemp -d)"
+  export XDG_DATA_HOME="$XDG_RUNTIME_DIR"
+  printf '%s\n' fixture | "$package/bin/aetherd" init | "$package/bin/aetherd" confirm
+  "$package/bin/aetherd" serve --synthetic 5000 &
+  server=$!
+  trap '"$package/bin/aetherd" stop >/dev/null 2>&1 || kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
+  for attempt in $(seq 100); do
+    [ -S "$XDG_RUNTIME_DIR/aether/control.sock" ] && break
+    sleep 0.1
+  done
+  [ -S "$XDG_RUNTIME_DIR/aether/control.sock" ]
+  nix develop -c dbus-run-session -- "$package/bin/aether"
 )
 ```
 
-Everything works with the mouse and with keys. The mailboxes are at the side. The buttons show their key when the pointer rests on them, and `?` lists all keys. `Shift+S` or the menu above the list changes its order. Marking as read, starring, archiving and deleting work on the invented mail too. `m` gives the keys to the mailboxes, and `a` there shows the accounts, where you can add and remove some. The two invented ones are not listed. In the trash and the archive, `i` moves a message back to the inbox. In the trash, `d` deletes it for good. The message "synthetic beta" refuses every change, so that you can see what the window says then. The mail of "The Weekly Letter" also comes as HTML, and `v` changes between that and its text. It has invented attachments too: `a` lists them, and `Enter` saves one into your real download folder. The window has no network connection, and it does not start if the kernel refuses to take it away (user namespaces must be allowed).
+The window requires Linux user namespaces for network isolation. Buttons show their shortcut when you hover over them, and `?` lists all keys.
+
+- **Switch inboxes.** Click an account in the sidebar or use `Ctrl+1` and `Ctrl+2` for the first two inboxes. `Ctrl+0` opens **All inboxes**, where each message shows its account. Use `Shift+S` or the sort menu to change the order.
+- **Organize mail.** Marking as read, starring, archiving and deleting all work on the invented mail. In the trash and archive, `i` returns a message to the inbox. In the trash, `d` deletes it for good. **Synthetic beta** refuses changes so you can see how failures are reported.
+- **Read and save attachments.** **The Weekly Letter** has HTML and invented attachments. Use `v` to switch between HTML and plain text, or `a` to list attachments. `Enter` saves the selected attachment to your Downloads folder. For HTML messages with supported attached PNG or JPEG images, **More actions → Show attached images** or `Shift+V` previews them. Use a matching window and daemon for image previews.
+- **Compose with files.** **Attach** or `Ctrl+O` opens the local file picker. Select one or more files and choose **Attach selected**. You can also choose **Type a path** or drag files into the composer.
 
 ## Storage tests
 

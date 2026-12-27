@@ -2087,13 +2087,18 @@ impl Mailbox for Imap {
             }
             next.extend(text::beside(&address));
             match text::behind(&header, address.clone()) {
-                Behind::File(attachment, part) => files.push((attachment, part)),
+                Behind::File(file) => files.push(file),
                 Behind::Group => next.push([address, vec![NonZeroU32::MIN]].concat()),
                 Behind::Unnamed => {}
             }
         }
-        let file = |(attachment, part): (_, Part)| File {
+        let file = |text::Listed {
+                        attachment,
+                        part,
+                        cid,
+                    }| File {
             attachment,
+            cid,
             part: part.token(),
             most,
         };

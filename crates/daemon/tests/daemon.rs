@@ -232,6 +232,22 @@ fn mail_is_read_until_the_next_lock() {
         }
         changes.change(order.revision).unwrap();
     };
+    let unread: usize = order
+        .messages
+        .chunks(200)
+        .map(|ids| {
+            mail.rows(ids)
+                .unwrap()
+                .iter()
+                .filter(|row| !row.has(SEEN))
+                .count()
+        })
+        .sum();
+    assert_eq!(order.unread, Some(unread));
+    assert_eq!(
+        mail.order(&inboxes, Sort::Unread).unwrap().unread,
+        Some(unread)
+    );
     let rows = mail.rows(&order.messages[..200]).unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
     assert_eq!(ids, order.messages[..200]);

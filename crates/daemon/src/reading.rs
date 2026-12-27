@@ -142,7 +142,7 @@ fn mailbox(mailbox: Listed) -> Value {
     json!({"id":id,"account":account,"name":name,"role":role})
 }
 
-fn row(row: Row) -> Value {
+fn row(row: Row, attachments: bool) -> Value {
     let Row {
         id,
         account,
@@ -150,9 +150,14 @@ fn row(row: Row) -> Value {
         remote,
         envelope,
         flags,
+        attached,
     } = row;
-    json!({"id":id,"account":account,"folder":folder,"remote":remote,"sender":envelope.sender,
-        "subject":envelope.subject,"received":envelope.received,"flags":flags})
+    let mut value = json!({"id":id,"account":account,"folder":folder,"remote":remote,"sender":envelope.sender,
+        "subject":envelope.subject,"received":envelope.received,"flags":flags});
+    if attachments {
+        value["attached"] = json!(attached);
+    }
+    value
 }
 
 fn attachment(one: Attachment) -> Value {
@@ -160,14 +165,18 @@ fn attachment(one: Attachment) -> Value {
     json!({"name":name,"kind":kind,"size":size})
 }
 
-fn file(file: File) -> Value {
+fn file(file: File, inline: bool) -> Value {
     let File {
         attachment: one,
+        cid,
         part,
         most,
     } = file;
     let mut value = attachment(one);
     (value["part"], value["most"]) = (json!(part), json!(most));
+    if inline {
+        value["cid"] = json!(cid);
+    }
     value
 }
 
@@ -395,8 +404,14 @@ impl Desk {
                 },
                 Some("files" | "piece") => match self.file(&question, socket, woken, bell)? {
                     Ok(Found::Files(files)) => {
-                        let files: Vec<_> = files.into_iter().map(file).collect();
-                        Ok(json!({"files":files}))
+                        let inline = question["inline"] == true;
+                        let files: Vec<_> =
+                            files.into_iter().map(|one| file(one, inline)).collect();
+                        let mut reply = json!({"files":files});
+                        if inline {
+                            reply["inline"] = json!(true);
+                        }
+                        Ok(reply)
                     }
                     Ok(Found::Piece(piece)) => {
                         let Piece {
@@ -766,39 +781,45 @@ impl Desk {
                     "mailboxes":mailboxes.collect::<Vec<_>>(),
                     "refused":{"count":count,"last":last}})
             }
-            Some("order") if question["by"].is_null() => {
-                let mailboxes = numbers(&question["mailboxes"], ROWS)?;
-                let after: Option<Spot> = match &question["after"] {
-                    Value::Null => None,
-                    after => match numbers(after, 2)?[..] {
-                        [time, id] => Some((time, id)),
-                        _ => return Err(Fault::Invalid),
-                    },
-                };
-                let (spots, next) = reader.order(&mailboxes, after, ORDER)?;
-                let messages: Vec<_> = spots.into_iter().map(|(_, id)| id).collect();
-                json!({"revision":revision,"messages":messages,"next":next})
-            }
             Some("order") => {
                 let mailboxes = numbers(&question["mailboxes"], ROWS)?;
-                let from = match &question["after"] {
-                    Value::Null => 0,
-                    after => match numbers(after, 1)?[..] {
-                        [from] => usize::try_from(from).map_err(|_| Fault::Invalid)?,
-                        _ => return Err(Fault::Invalid),
-                    },
+                let (messages, next) = if question["by"].is_null() {
+                    let after: Option<Spot> = match &question["after"] {
+                        Value::Null => None,
+                        after => match numbers(after, 2)?[..] {
+                            [time, id] => Some((time, id)),
+                            _ => return Err(Fault::Invalid),
+                        },
+                    };
+                    let (spots, next) = reader.order(&mailboxes, after, ORDER)?;
+                    let messages: Vec<_> = spots.into_iter().map(|(_, id)| id).collect();
+                    (messages, json!(next))
+                } else {
+                    let from = match &question["after"] {
+                        Value::Null => 0,
+                        after => match numbers(after, 1)?[..] {
+                            [from] => usize::try_from(from).map_err(|_| Fault::Invalid)?,
+                            _ => return Err(Fault::Invalid),
+                        },
+                    };
+                    let all = reader.sorted(&mailboxes, key(&question["by"])?)?;
+                    // shortcut: a longer list is sorted again for each part. If mail arrives between
+                    // two of them, one can be missing or there twice until the window asks again,
+                    // which it does at once.
+                    let next = (all.len().saturating_sub(from) > ORDER).then(|| [from + ORDER]);
+                    let messages: Vec<_> = all.into_iter().skip(from).take(ORDER).collect();
+                    (messages, json!(next))
                 };
-                let all = reader.sorted(&mailboxes, key(&question["by"])?)?;
-                // shortcut: a longer list is sorted again for each part. If mail arrives between
-                // two of them, one can be missing or there twice until the window asks again,
-                // which it does at once.
-                let next = (all.len().saturating_sub(from) > ORDER).then(|| [from + ORDER]);
-                let messages: Vec<_> = all.into_iter().skip(from).take(ORDER).collect();
-                json!({"revision":revision,"messages":messages,"next":next})
+                let mut answer = json!({"revision":revision,"messages":messages,"next":next});
+                if question["count"] == true {
+                    answer["unread"] = json!(reader.unread(&messages)?);
+                }
+                answer
             }
             Some("rows") => {
                 let rows = reader.rows(&numbers(&question["messages"], ROWS)?)?;
-                json!({"rows":rows.into_iter().map(row).collect::<Vec<_>>()})
+                let attachments = question["attachments"] == true;
+                json!({"rows":rows.into_iter().map(|r| row(r,attachments)).collect::<Vec<_>>()})
             }
             Some("text") => {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
@@ -1010,6 +1031,11 @@ mod tests {
             "sender":"Jürgen <j@example.test>","subject":"Größe \"1\"","received":100,
             "flags":["$seen"]});
         assert_eq!(rows, json!({"rows":[row]}));
+        let rows = peer.get(json!({"ask":"rows","messages":[old],"attachments":true}));
+        assert_eq!(rows["rows"][0]["attached"], false);
+        let count =
+            peer.get(json!({"ask":"order","mailboxes":[mailbox],"after":[200,new],"count":true}));
+        assert_eq!(count["unread"], 0);
         let text = peer.get(json!({"ask":"text","message":new}));
         let expected = json!({"text":"line\nline","state":"waiting","html":false,
             "attachments":[]});
@@ -1161,21 +1187,34 @@ mod tests {
         assert_eq!(want.piece, None);
         // Slower than the time to find someone who answers.
         thread::sleep(PATIENCE + Duration::from_millis(100));
-        let file = File {
+        let sample = || File {
             attachment: Attachment {
                 name: "a".into(),
                 kind: "b/c".into(),
                 size: None,
             },
+            cid: Some("image@example.test".into()),
             part: "none 2".into(),
             most: 9,
         };
         want.answer
-            .send(Ok(Some(Found::Files(vec![file]))))
+            .send(Ok(Some(Found::Files(vec![sample()]))))
             .unwrap();
         drop(want.bell);
         let file = json!({"name":"a","kind":"b/c","size":null,"part":"none 2","most":9});
         assert_eq!(peer.hear(), Some(json!({"files":[file]})));
+
+        let mut inline = about_files(None);
+        inline["inline"] = json!(true);
+        peer.ask(&inline);
+        let want = wanted(&wishes);
+        want.answer
+            .send(Ok(Some(Found::Files(vec![sample()]))))
+            .unwrap();
+        drop(want.bell);
+        let mut file = file;
+        file["cid"] = json!("image@example.test");
+        assert_eq!(peer.hear(), Some(json!({"files":[file],"inline":true})));
 
         peer.ask(&about_files(Some("none 2")));
         let want = wanted(&wishes);

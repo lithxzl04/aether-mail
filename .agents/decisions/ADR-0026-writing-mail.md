@@ -14,6 +14,10 @@
 
 An external editor is not part of this and gets its own proposal.
 
+## Composer file picker • 2026-12-27
+
+The user approved adding a file picker. This extends decision 3. The Attach button and `Ctrl+O` open an in-app local file picker with multi-selection. Typed paths and drag-and-drop still feed the same draft attachment queue. The picker runs inside the existing window, with its portal restrictions and network isolation. File contents still go through the existing draft storage path.
+
 ## Consequences
 
 - A harmful program of the user can write in the user's name. After 10 seconds nobody can take it back.

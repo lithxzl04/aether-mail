@@ -307,7 +307,12 @@ pub(crate) mod tests {
         let inbox = reader.mailboxes().unwrap()[0].id;
         let (spots, _) = reader.order(&[inbox], None, 100).unwrap();
         let ids: Vec<_> = spots.into_iter().map(|(_, id)| id).collect();
-        let rows = reader.rows(&ids).unwrap().into_iter();
+        let rows = reader.rows(&ids).unwrap();
+        assert_eq!(
+            reader.unread(&ids).unwrap(),
+            rows.iter().filter(|r| !r.flags.contains(SEEN)).count()
+        );
+        let rows = rows.into_iter();
         rows.map(|row| (row.remote, row.flags)).collect()
     }
 

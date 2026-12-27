@@ -110,4 +110,26 @@ New mail shows after one to two seconds instead of up to 30 ([ADR-0027](decision
 
 ## A nicer window • 2026-12-26
 
-The mailboxes stay at the side, the colours are neutral and dark, buttons have icons, and `?` shows all keys ([ADR-0028](decisions/ADR-0028-look-and-order.md), [T64](logs/index.md), [design](design/user-interface.md#the-look)). The list can be sorted by time, unread first, by sender and by subject. The package has an icon and an entry for the launcher. No package and no profile version changed.
+The mailboxes stay at the side, the colours are neutral and dark, buttons have icons, and `?` shows all keys ([ADR-0028](decisions/ADR-0028-look-and-order.md), [T64](logs/index.md), [design](design/user-interface.md#the-look)). The list can be sorted by time, unread first, by sender and by subject. The package has an icon and an entry for the launcher. No package and no profile version changed. Accounts fold at the side, one is open at most, and the form for a new account fills in the servers of Gmail ([T65](logs/index.md)).
+
+## Mail UI preview • 2026-12-26
+
+The [offline prototype](design/mail-preview.html) demonstrates one-click account switching, the combined list, reader and composer. The [checks](logs/index.md) use fictional accounts. The preview was reviewed against T65.
+
+## Faster account switching • 2026-12-26
+
+The [GTK window](design/user-interface.md#the-look) now opens each inbox directly. The combined list and reader identify the account. The [optional local metadata](design/ipc.md#mailsock) adds unread totals and attachment marks without a profile or sync change. [T66](logs/index.md) passed the Nix checks and isolated native trials, including a T65 daemon. The local launcher was switched to T66. The existing daemon was left running.
+
+## First window on dwl • 2026-12-26
+
+[T67](logs/index.md) fixes the clipped unlock page by applying the start layout before presenting the window. The local launcher was switched to T67. The daemon and profile were unchanged.
+
+## Attached images in the reader • 2026-12-27
+
+[ADR-0029](decisions/ADR-0029-attached-images.md) is implemented in the window and daemon. **Show attached images** or `Shift+V` previews bounded PNG and JPEG parts of the open HTML message, and the ordinary reader continues to block remote content. [T70](logs/index.md#t70--show-attached-images) records the synthetic trials. The live Gmail launcher was still on T67 at this point.
+
+## Composer file picker and reader theme • 2026-12-27
+
+**Attach** and `Ctrl+O` browse local files and add them through the draft attachment queue. Send waits for both typed-path validation and the upload into the draft. The default HTML surface follows the dark window and authored colors can still take effect. [T71 verification and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
+
+The local Gmail launcher now points to the approved T71 package. The packaged window passed the picker trial with a T67 daemon. The live Gmail daemon was left in place.
