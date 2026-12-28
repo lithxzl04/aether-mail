@@ -742,3 +742,13 @@ T67 • 2026-12-26 • First tile on dwl
 - The build disk came back from a suspend as a new device and was mounted at a path with a `1` at the end. The user approved that path for these runs through `CARGO_TARGET_DIR`. The 10 tests in `tests/daemon.rs` failed there at first, because their program had the old path built in. `touch crates/daemon/tests/daemon.rs` corrects that, and is needed again once the disk has its old path back.
 
 Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server that is really slow. 60 seconds is a choice and not measured.
+
+### T75 • Rollout of T74 and the check at Gmail
+
+2026-12-29 • The user asked for the rollout, the deletion of the two mails of T73 and the same trial again. `nix build --no-link -L .#default` passed with all 256 enabled tests and without a build of WebKit. It produced `/nix/store/42sil4wwkbn63zgn9ll7bg3d07bmps7n-aetherd`. The outbox was empty, the T72 daemon stopped through its control socket, and T74 started with the same profile, locked and registered with logind. `aether` and `aether-t74` link to it, and `aether-t72` stays for going back. The user unlocked it. The T72 window stayed open.
+
+**Passed** ([D55](../research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)): Aether noticed the outage after 60 s, and the star was at Gmail 27 s after Wi-Fi was turned on, instead of more than 2 minutes.
+
+- `try.py clean` deleted the two mails of T73 for good, and later the two of this trial, each time as the user asked.
+- The process that turns Wi-Fi on again in an emergency kept the output of `try.py` open for a minute. Corrected in the local script and not run since.
+- `nix flake check` was not run.

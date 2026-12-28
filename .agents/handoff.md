@@ -2,9 +2,11 @@
 
 ## Start here
 
-**T74 • A limit on silence in a call • 2026-12-29** — The user approved the fix for T73 without a rollout. A server that owes an answer may be silent for 60 seconds instead of 5 minutes, over IMAP and JMAP. All tests pass. **The launcher and the running daemon are still T72.** Proposed next, each with the user's yes: `nix build`, the rollout, and `try.py offline` again to see it at Gmail. [Checks and the build disk](logs/index.md#t74--a-limit-on-silence-in-a-call)
+**T75 • Rollout of T74 • 2026-12-29** — No task is in progress. The launcher and the Gmail daemon use `/nix/store/42sil4wwkbn63zgn9ll7bg3d07bmps7n-aetherd` with the limit of 60 seconds on silence ([T74](logs/index.md#t74--a-limit-on-silence-in-a-call)). The trial at Gmail passed: the star came 27 s after the reconnect. `aether-t72` stays for going back. The mails of the trial are deleted. Everything up to here is pushed to `nicer-window`, as the user asked, and not merged into `master`. [Rollout](logs/index.md#t75--rollout-of-t74-and-the-check-at-gmail) · [Times](research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)
 
-**T73 • Reconnect check at Gmail • 2026-12-29** — Partly failed. A star set without a network reached Gmail and nothing was lost, but only minutes after the reconnect, and Aether showed "up to date" while Wi-Fi was off. The likely cause is a server call that may stay silent for 5 minutes, which T74 limits. Two mails of the trial are still at Gmail, and `try.py clean` deletes them for good, also only with the user's yes. [Times and cause](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail) · [Log](logs/index.md#t73--reconnect-check-at-gmail)
+**The build disk • 2026-12-29** — After a suspend it is mounted at a path with a `1` at the end, because the dead mount keeps the old name. Cargo fails with the path of `.cargo/config.toml` until the user frees that name or restarts. [What was done](logs/index.md#t74--a-limit-on-silence-in-a-call)
+
+**T73 • Reconnect check at Gmail • 2026-12-29** — Partly failed. A star set without a network reached Gmail and nothing was lost, but only minutes after the reconnect, and Aether showed "up to date" while Wi-Fi was off. The likely cause is a server call that may stay silent for 5 minutes, which T74 limits. [Times and cause](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail) · [Log](logs/index.md#t73--reconnect-check-at-gmail)
 
 **T72 • Full-scan queue delay • 2026-12-28** — The user requested the update. The launcher and Gmail daemon now use `/nix/store/bbqfdzirdwn0w39gfl3c8pj3d3yy44xf-aetherd`. The old daemon shut down gracefully. T72 restarted locked and registered with logind. The next unlock uses the existing Gmail trial profile. The `aether-t71` link remains available for rollback. The other two timing-sensitive tests from T61 remain separate. [Checks and rollout](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
 
@@ -34,7 +36,7 @@
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
-**Extended Gmail validation** — The user completed a day of use. The check with a star without a network is done and found a fault (T73 above). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. Still to be checked: Wi-Fi that goes off while Aether is idle, and incoming mail after suspend and after several hours of `IDLE`. The T68 report above covers the observed Spam placement.
+**Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. Still to be checked: Wi-Fi that goes off while Aether is idle, and incoming mail after suspend and after several hours of `IDLE`. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own
