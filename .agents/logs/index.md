@@ -716,3 +716,39 @@ T67 • 2026-12-26 • First tile on dwl
 - `cargo fmt --all -- --check`, workspace Clippy with warnings denied, the debug window build, and `nix flake check --offline --no-build` passed. This dwl trial used the debug window and the T70 packaged daemon. The GUI assertions passed before the harness reported its cleanup error from stopping an already terminated SMTP fixture.
 - `cargo test --workspace --locked --offline` passed 253 tests with one pre-existing ignored measurement. `cargo audit --no-fetch` passed with the existing `chrono` maintenance warning, RUSTSEC-2026-0543.
 - After the user found that their launcher still opened T67, `nix build --offline --no-link --print-out-paths -L .#default` produced `/nix/store/5bk5cvp1mhrjarlxycni25nyw3jf2mdn-aetherd`. Formatting, Clippy, all 253 enabled tests and the optimized build passed. A copy of `gmail.sh open` started that packaged window with a T67 daemon on isolated dwl. Loopback SMTP received the selected PNG and text file byte for byte. With the user's approval, `.cargo/gmail-trial/aether` was switched to T71. The T67 rollback link is still present. The live Gmail daemon kept the same process ID across the switch.
+
+### T72 • Resume queued changes after a full scan
+
+2026-12-27 • The user approved fixing the extra poll wait after a scan. The write queue was checked before pulling a folder, so publishing the scan could unblock a change after the check had already happened. The same visit now checks again after the scan is published and the catch-up pages are committed. A second expired write releases the claim, resets the folder, and takes the existing account backoff. Server pauses, undo windows and uncertain-write handling still apply. The task visits folders serially, so work in other folders can still wait for a long scan. [Adapter contract](../design/provider-interface.md#writes)
+
+- Replaced the timing-sensitive T61 scan test with a scripted test that checks the exact order of calls. The test failed with the old scheduler after the scan and catch-up completed without a second write. With the fix it verified the same-round write and confirmed that the repeated-expiry case preserves the blocked intent and returns the backoff error.
+- Formatting, workspace Clippy with warnings denied, and `cargo test --workspace --locked --offline` passed in the pinned dev shell. All 253 enabled tests passed and one existing measurement stayed ignored. Cached `cargo audit --no-fetch` reported the existing `chrono` maintenance warning. `nix flake check --offline --no-build` evaluated successfully. Verification used synthetic data and loopback fixtures.
+- 2026-12-28 • `nix build --offline --no-link --print-out-paths -L .#default` passed formatting, Clippy, all 253 enabled tests and the optimized build. It produced `/nix/store/bbqfdzirdwn0w39gfl3c8pj3d3yy44xf-aetherd`. T71 shut down cleanly in a disposable profile, and T72 reopened the same profile and synced both synthetic accounts. The launcher moved to T72 at the user's request. The live daemon shut down through its control socket, and T72 restarted with the same profile path, reported locked, and registered its sleep inhibitor with logind. The T71 rollback link is retained.
+
+### T73 • Reconnect check at Gmail
+
+2026-12-29 • The user asked an agent to run the check that the handoff proposed. Partial result: the star that was set without a network reached Gmail once and nothing was lost, but only 2 to 3.5 minutes after Wi-Fi was back, and Aether called itself up to date all the time. [D54](../research/protocol-trials.md#d54--a-star-without-a-network-at-gmail) has the times and the likely cause, a call without a limit on silence. No code changed.
+
+- The new step `offline` of the local `try.py` was tried first against a stand-in for `mail.sock`: it changed only its own mail, and a separate process turns the network on again if the script is killed. The stand-in run with a star that never arrives was cut off by its own time limit before the end. The local Dovecot of the older trials is no longer in the Nix store, so nothing was tried with a real local server.
+- The user first reported that the check had worked and then called that a wrong click. The recorded state showed no Wi-Fi drop, so nothing of it was written down.
+- Left at Gmail: the two mails of this trial. `try.py clean` removes them for good and needs the user's yes.
+
+### T74 • A limit on silence in a call
+
+2026-12-29 • The user approved the fix for [T73](#t73--reconnect-check-at-gmail), without a rollout. A call whose connection died waited for the 5 minutes of the whole call. Now a server may send nothing for 60 seconds while it owes an answer (`ANSWER_LIMIT`), over IMAP and JMAP. Every byte that arrives starts the time again, so a long scan is not cut off. `IDLE` and the event source have limits of their own and are unchanged. So are uploads and SMTP, because what is still on its way out looks like silence. No new package, profile version or window code.
+
+- Three new tests: a connection that dies in the middle of an IMAP answer, the same over JMAP before and during the answer, and a slow list and a slow upload that must not be cut off. With the old limits put back the first two failed, and without the exception for uploads the third did.
+- In the pinned dev shell: formatting, workspace Clippy with warnings denied and `cargo test --workspace --locked` passed, 256 tests, one existing measurement ignored. `cargo audit --no-fetch` reported only the known `chrono` warning.
+- The build disk came back from a suspend as a new device and was mounted at a path with a `1` at the end. The user approved that path for these runs through `CARGO_TARGET_DIR`. The 10 tests in `tests/daemon.rs` failed there at first, because their program had the old path built in. `touch crates/daemon/tests/daemon.rs` corrects that, and is needed again once the disk has its old path back.
+
+Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server that is really slow. 60 seconds is a choice and not measured.
+
+### T75 • Rollout of T74 and the check at Gmail
+
+2026-12-29 • The user asked for the rollout, the deletion of the two mails of T73 and the same trial again. `nix build --no-link -L .#default` passed with all 256 enabled tests and without a build of WebKit. It produced `/nix/store/42sil4wwkbn63zgn9ll7bg3d07bmps7n-aetherd`. The outbox was empty, the T72 daemon stopped through its control socket, and T74 started with the same profile, locked and registered with logind. `aether` and `aether-t74` link to it, and `aether-t72` stays for going back. The user unlocked it. The T72 window stayed open.
+
+**Passed** ([D55](../research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)): Aether noticed the outage after 60 s, and the star was at Gmail 27 s after Wi-Fi was turned on, instead of more than 2 minutes.
+
+- `try.py clean` deleted the two mails of T73 for good, and later the two of this trial, each time as the user asked.
+- The process that turns Wi-Fi on again in an emergency kept the output of `try.py` open for a minute. Corrected in the local script and not run since.
+- `nix flake check` was not run.

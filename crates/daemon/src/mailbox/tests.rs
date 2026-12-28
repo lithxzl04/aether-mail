@@ -764,79 +764,55 @@ fn put(id: &str) -> (String, Item) {
 }
 
 #[test]
-fn a_queued_change_wakes_the_task_and_survives_a_new_scan() {
+fn a_queued_change_resumes_in_the_round_that_rebuilds_its_folder() {
     let bench = Bench::new();
-    let (db, events) = (bench.db(1), bench.events());
-    let script = Script {
-        pages: [
-            page(Coverage::Full("s1".into()), vec![put("a")]),
-            // Nothing new.
-            page(
-                Coverage::Delta {
-                    cursor: "s1".into(),
-                    more: false,
-                },
-                vec![],
-            ),
-            // The first try finds the position void.
-            page(Coverage::Full("s2".into()), vec![put("a")]),
-        ]
-        .into(),
-        writes: [
-            Some(Written::NotSent(Failure::Expired)),
-            Some(Written::Done),
-        ]
-        .into(),
-        ..Script::default()
-    };
-    let calls = script.calls.clone();
-    let queued = Arc::<Wishes>::default();
-    let task = sync(1, script, events, queued.clone(), None::<(Smtp, Outbox)>);
-    let user = async {
-        while !bench
-            .states()
-            .iter()
-            .any(|state| state.starts_with("synced"))
-        {
-            sleep(Duration::from_millis(5)).await;
-        }
-        let start = Instant::now();
-        let wish = |on| Mutation {
-            id: "a".into(),
-            flag: "$seen".into(),
-            on,
+    for (account, sent) in [(1, true), (2, false)] {
+        let db = bench.db(account);
+        let expired = || Written::NotSent(Failure::Expired);
+        let mut script = Script {
+            pages: [
+                page(Coverage::Part("p1".into()), vec![put("a")]),
+                page(Coverage::Full("s2".into()), vec![put("b")]),
+                page(
+                    Coverage::Delta {
+                        cursor: "s2".into(),
+                        more: false,
+                    },
+                    vec![],
+                ),
+            ]
+            .into(),
+            writes: [
+                Some(expired()),
+                Some(if sent { Written::Done } else { expired() }),
+            ]
+            .into(),
+            ..Script::default()
         };
-        for on in [true, false, true] {
-            db.ask(move |store| {
-                let scope = store.bind(1, "INBOX")?;
-                store.set_flag(scope, &wish(on))
-            })
-            .await
-            .unwrap();
-            queued.change();
-        }
-        loop {
-            let marks = db.ask(|store| {
-                let scope = store.bind(1, "INBOX")?;
-                store.marks(scope, "a")
-            });
-            if marks.await.unwrap().unwrap().flags.contains("$seen") {
-                break;
+        run(async {
+            let scope = queue(&db, &["+$seen a"]).await;
+            let result = round(&db, &mut script).await;
+            assert_eq!(
+                *script.calls.lock().unwrap(),
+                ["write a", "page", "page", "page", "write a"]
+            );
+            let (head, seen) = db
+                .ask(move |store| {
+                    let head = store.outstanding(scope)?.map(|(_, state)| state);
+                    let seen = store.marks(scope, "a")?.unwrap().flags.contains("$seen");
+                    Ok((head, seen))
+                })
+                .await
+                .unwrap();
+            if sent {
+                assert_eq!(result, Ok("synced@4".into()));
+                assert_eq!((head, seen), (None, true));
+            } else {
+                assert_eq!(result, Err(Stop::Server(Failure::Expired)));
+                assert_eq!((head, seen), (Some(OperationState::Blocked), false));
             }
-            sleep(Duration::from_millis(5)).await;
-        }
-        start.elapsed()
-    };
-    let took = run(async {
-        let task = tokio::spawn(task);
-        let took = user.await;
-        task.abort();
-        took
-    });
-    assert!((SETTLE..POLL / 2).contains(&took), "{took:?}");
-    let calls = calls.lock().unwrap();
-    let writes: Vec<_> = calls.iter().filter(|call| *call != "page").collect();
-    assert_eq!(writes, ["write a", "write a"]);
+        });
+    }
 }
 
 type Bodies = Result<Vec<(String, Body)>, Failure>;

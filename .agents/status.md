@@ -132,4 +132,14 @@ The [GTK window](design/user-interface.md#the-look) now opens each inbox directl
 
 **Attach** and `Ctrl+O` browse local files and add them through the draft attachment queue. Send waits for both typed-path validation and the upload into the draft. The default HTML surface follows the dark window and authored colors can still take effect. [T71 verification and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
 
-The local Gmail launcher now points to the approved T71 package. The packaged window passed the picker trial with a T67 daemon. The live Gmail daemon was left in place.
+The local Gmail launcher was switched to T71. The packaged window passed the picker trial with a T67 daemon. The live Gmail daemon was left in place during that rollout.
+
+## Full-scan queue delay • 2026-12-27
+
+The daemon rechecks a folder's queued changes in the visit that publishes its full scan and finishes catching up. A second expired write resets the position and takes the normal account backoff. [T72 verification](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
+
+On 2026-12-28 the local Gmail launcher and daemon moved to T72. The daemon restarted locked and registered with logind. T71 remains available for rollback.
+
+## Reconnect check at Gmail • 2026-12-29
+
+A star that was set without a network reached Gmail, and nothing was lost or doubled. It took minutes instead of seconds, and the account showed as up to date while Wi-Fi was off. A call to the server that is running when the network goes away can hold up the account for 5 minutes ([D54](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail), [T73](logs/index.md#t73--reconnect-check-at-gmail)). Since [T74](logs/index.md#t74--a-limit-on-silence-in-a-call) the code gives up after 60 seconds of silence. The local launcher and daemon have it since [T75](logs/index.md#t75--rollout-of-t74-and-the-check-at-gmail). The same trial then passed: the outage was noticed after 60 s, and the star was at Gmail 27 s after the reconnect ([D55](research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)).

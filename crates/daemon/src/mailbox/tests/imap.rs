@@ -3,8 +3,9 @@
 use super::{Bench, PAGE, Random, Server, converge, run};
 use crate::{
     mailbox::{
-        Batch, Body, Coverage, Db, Failure, File, Goal, Item, Mailbox, Move, Mutation, PIECE,
-        Piece, Place, Position, Refusal, Stop, TEXT_BYTES, Written, imap::Imap, pull, push,
+        ANSWER_LIMIT, Batch, Body, Coverage, Db, Failure, File, Goal, Item, Mailbox, Move,
+        Mutation, PIECE, Piece, Place, Position, Refusal, Stop, TEXT_BYTES, Written, imap::Imap,
+        pull, push,
     },
     outbox::since_1970,
     tls::{
@@ -30,6 +31,8 @@ pub(super) type Script = Vec<(&'static str, String)>;
 pub(super) const END: &str = "END";
 /// An empty line from the client. An empty command means that it sends nothing.
 const BLANK: &str = "BLANK";
+/// The server sends nothing for a while. Two of these are longer than the limit.
+const PAUSE: &str = "PAUSE";
 /// The user `me` with the password `synthetic password`.
 const LOGIN: &str = "AUTHENTICATE PLAIN AG1lAHN5bnRoZXRpYyBwYXNzd29yZA==";
 
@@ -62,7 +65,9 @@ pub(super) fn serve_text(scripts: Vec<Script>) -> (u16, JoinHandle<()>) {
             let mut stream = BufReader::new(encrypt(&socket));
             let mut tag = String::new();
             for (expected, answer) in script {
-                if expected == END {
+                if expected == PAUSE {
+                    thread::sleep(ANSWER_LIMIT * 2 / 3);
+                } else if expected == END {
                     let mut rest = Vec::new();
                     // Dropping the client ends the connection without a TLS goodbye.
                     let _ = stream.read_to_end(&mut rest);
@@ -164,6 +169,9 @@ fn shown(page: Result<Batch, Failure>) -> Result<(String, Vec<String>), Failure>
 pub(super) const LIST: &str = "LIST \"\" *";
 pub(super) const SELECT: &str = "SELECT INBOX";
 const SINCE_9: &str = "SELECT INBOX (QRESYNC (42 9))";
+/// The list of a folder whose next UID is 100.
+const ALL: &str =
+    "UID FETCH 1:99 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>)";
 
 #[test]
 fn a_scan_resumes_after_its_last_uid_and_keeps_its_first_modseq() {
@@ -444,7 +452,7 @@ fn without_qresync_a_folder_is_compared_only_when_it_may_have_changed() {
             stored(&db, scope).await,
             ["42/4", "42/8 $answered", "42/11"]
         );
-        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        push(&db, &mut imap, "INBOX", scope, false).await.unwrap();
         let flagged = ["42/4", "42/8 $answered $flagged", "42/11"];
         assert_eq!(stored(&db, scope).await, flagged);
         pull(&db, &mut imap, "INBOX", scope).await.unwrap();
@@ -517,7 +525,7 @@ fn with_condstore_only_changed_flags_are_asked_for() {
         };
         let queue = move |store: &mut Store| store.enqueue(&store.checkpoint(scope)?, &own);
         db.ask(queue).await.unwrap();
-        push(&db, &mut imap, "INBOX", scope).await.unwrap();
+        push(&db, &mut imap, "INBOX", scope, false).await.unwrap();
         for expected in [
             &["42/4", "42/7 $seen", "42/8 $draft $flagged"][..],
             &["42/4", "42/8 $draft $flagged"],
@@ -661,7 +669,11 @@ fn a_list_that_ends_early_deletes_nothing() {
         run(async {
             let scope = store(&db, &[4, 7, 8]).await;
             let result = pull(&db, &mut imap, "INBOX", scope).await;
-            assert_eq!(result, expected.map_err(Stop::Server), "{account}");
+            assert_eq!(
+                result,
+                expected.map(|()| false).map_err(Stop::Server),
+                "{account}"
+            );
             let left = stored(&db, scope).await;
             let ids: Vec<_> = left.iter().map(|m| m.split(' ').next().unwrap()).collect();
             match expected {
@@ -1617,6 +1629,56 @@ fn a_connection_that_died_since_the_last_round_is_noticed_soon() {
         assert!(start.elapsed() < 2 * CONNECT_LIMIT);
     });
     drop(imap);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_dies_during_an_answer_is_noticed_soon() {
+    let begin = |rest: String| {
+        let mut script = hello(false);
+        script.push((SELECT, selected(42, 100, None, "")));
+        script.push((ALL, mail(3, "", "first") + &rest));
+        script
+    };
+    let mut dead = begin(String::new());
+    dead.push((END, String::new()));
+    let (mut imap, server) = peer(vec![dead, begin("TAG OK done\r\n".into())]);
+    run(async {
+        let start = Instant::now();
+        let page = imap.page("INBOX", Position::Start, PAGE).await;
+        assert_eq!(shown(page), Err(Failure::Interrupted));
+        assert!(start.elapsed() < 2 * ANSWER_LIMIT);
+        imap.disconnect();
+        let page = shown(imap.page("INBOX", Position::Start, PAGE).await).unwrap();
+        assert_eq!(page.1, ["42/3 put first {}"]);
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_slow_answer_and_a_slow_upload_are_waited_for() {
+    let mut script = hello(false);
+    let list = "* LIST () \"/\" INBOX\r\n* LIST (\\Sent) \"/\" Sent\r\nTAG OK done\r\n";
+    script.extend([
+        (LIST, list.into()),
+        ("APPEND Sent (\\Seen) {2}", "+ go\r\n".into()),
+        ("Hi", String::new()),
+        // Longer than an answer may take.
+        (PAUSE, String::new()),
+        (PAUSE, "TAG OK done\r\n".into()),
+        (SELECT, selected(42, 100, None, "")),
+        // As long, but never silent for that long.
+        (ALL, mail(3, "", "first")),
+        (PAUSE, mail(70, "", "second")),
+        (PAUSE, "TAG OK done\r\n".into()),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        imap.folders().await.unwrap();
+        assert_eq!(imap.keep(b"Hi", false).await, Ok(true));
+        let page = shown(imap.page("INBOX", Position::Start, PAGE).await).unwrap();
+        assert_eq!(page.1, ["42/3 put first {}", "42/70 put second {}"]);
+    });
     server.join().unwrap();
 }
 

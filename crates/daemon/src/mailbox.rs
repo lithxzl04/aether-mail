@@ -48,6 +48,10 @@ const HINTS: u32 = if cfg!(test) { 3 } else { 10 };
 pub const HOLD: Duration = Duration::from_secs(10);
 /// Bound on one adapter call, so a server that stops answering cannot hold an account forever.
 const CALL_LIMIT: Duration = Duration::from_secs(300);
+/// How long a server may send nothing while it owes an answer. A network that went away during a
+/// call gives no other sign. Longer than a busy server needs, because one that always took longer
+/// would be asked the same again without end.
+const ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
 const PAGE: usize = if cfg!(test) { 3 } else { 125 };
 const PAGE_BYTES: usize = 1 << 20;
@@ -941,11 +945,18 @@ async fn visit<M: Mailbox>(
         }
         let places = call(mailbox.mailboxes(&folder)).await?;
         db.ask(move |store| store.describe(scope, &places)).await?;
-        let queue = push(db, mailbox, &folder, scope).await;
-        let done = match queue {
+        let done = match push(db, mailbox, &folder, scope, false).await {
+            Ok((held, moved)) => match pull(db, mailbox, &folder, scope).await {
+                // Publishing the scan unblocked the queue. Recheck it before the next poll.
+                Ok(true) => push(db, mailbox, &folder, scope, true)
+                    .await
+                    .map(|(held, later)| (held, moved || later)),
+                Ok(false) => Ok((held, moved)),
+                Err(stop) => Err(stop),
+            },
             // A change that cannot be sent must not stop new mail from arriving.
-            Ok(_) | Err(Stop::Server(Failure::Protocol)) => {
-                pull(db, mailbox, &folder, scope).await.and(queue)
+            Err(stop @ Stop::Server(Failure::Protocol)) => {
+                pull(db, mailbox, &folder, scope).await.and(Err(stop))
             }
             stopped => stopped,
         };
@@ -991,14 +1002,15 @@ async fn visit<M: Mailbox>(
     Ok(round)
 }
 
-/// Fetches and commits pages until the folder is current.
+/// Fetches and commits pages until the folder is current. Returns whether a scan was published.
 async fn pull<M: Mailbox>(
     db: &Db,
     mailbox: &mut M,
     folder: &str,
     scope: Scope,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let mut scanned = false;
+    let mut published = false;
     // Where a comparison continues, and how far it has come.
     let mut after: Option<String> = None;
     let mut reached: Option<String> = None;
@@ -1028,7 +1040,8 @@ async fn pull<M: Mailbox>(
             batch => commit(db, base.clone(), batch?).await?,
         };
         match next {
-            Next::Current => return Ok(()),
+            Next::Current => return Ok(published),
+            Next::Published => published = true,
             Next::More => {}
             Next::Compare(from) if reached.as_ref() < Some(&from) => {
                 reached = Some(from.clone());
@@ -1051,6 +1064,7 @@ async fn pull<M: Mailbox>(
 enum Next {
     Current,
     More,
+    Published,
     Compare(String),
     Rescan,
 }
@@ -1087,7 +1101,7 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
     }
     let (page, next) = match coverage {
         Coverage::Part(token) => (Page::More(token), Next::More),
-        Coverage::Full(cursor) => (Page::Complete(cursor), Next::More),
+        Coverage::Full(cursor) => (Page::Complete(cursor), Next::Published),
         Coverage::Delta { cursor, more } => {
             let next = if more { Next::More } else { Next::Current };
             (Page::Delta(cursor), next)
@@ -1137,6 +1151,7 @@ async fn push<M: Mailbox>(
     mailbox: &mut M,
     folder: &str,
     scope: Scope,
+    after_scan: bool,
 ) -> Result<(Option<Duration>, bool), Stop> {
     let mut moved = false;
     while let Some((operation, state)) = db.ask(move |store| store.outstanding(scope)).await? {
@@ -1179,6 +1194,10 @@ async fn push<M: Mailbox>(
                             store.apply(&base, Page::Reset, &[])
                         };
                         db.ask(reset).await?;
+                        if after_scan {
+                            // A position rebuilt in this round expired again. Back off.
+                            return Err(Failure::Expired.into());
+                        }
                     }
                     Written::NotSent(failure) => {
                         mailbox.disconnect();

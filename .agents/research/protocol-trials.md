@@ -989,3 +989,37 @@ This hit every mail longer than 256 KiB with a file as the last part that is see
 **Again with the correction,** the same mail on the same day: the list came, and the file of 3,000,000 bytes was the same as the one that was sent. It took 5 pieces and 9.4 s. Gmail kept the Message-ID that Aether had given the mail.
 
 High confidence for this account. Not covered: a refused recipient, a full account, a day of use, a suspend, other networks, and more than one mail at a time.
+
+## D54 • A star without a network at Gmail
+
+2026-12-29 • The user asked for the reconnect check and confirmed that the one account left in the trial profile is the approved one ([ADR-0024](../decisions/ADR-0024-first-hosted-account.md)). T72 on the laptop. The new step `offline` of `.cargo/gmail-trial/try.py` sent mail a from the account to itself, turned Wi-Fi off for 2 minutes, starred a meanwhile, and sent mail b two minutes after Wi-Fi was back. One run. A script beside it recorded `aetherd status` and the Wi-Fi state.
+
+|What|Result|
+|---|---|
+|Star without a network|stored and shown at once. The copy in `All Mail` did not have it|
+|Star after the reconnect|**not at Gmail within 2 minutes.** It was in `All Mail` and the starred folder at the next look, 3 min 24 s after Wi-Fi was turned on|
+|Mail b|asked for 2 minutes after the reconnect, in the inbox 64.5 s later. Mail a needed 17.4 s with a network. Both include the 10 s for taking it back|
+|State of the account while Wi-Fi was off|**`synced` for the whole 2 minutes.** The window calls that "up to date"|
+|Changes that Aether gave up|none, and nothing was there twice|
+
+**Why it was late.** Wi-Fi went off about 3 s after mail a had arrived, most likely while Aether was still looking at the other folders. A whole call has a limit of 5 minutes (`CALL_LIMIT`), and nothing limits the silence inside it. Only the first command of a round, the start of `IDLE` and its end have a short one. So a call that waits for a dead connection holds up the account, its changes and its sending until the 5 minutes are over. The times fit that: they end at about 05:24:10, and the star and mail b came between 05:23:18 and 05:24:39. The limit was [known](../design/provider-interface.md#order-of-work) for a silent server. That a lost Wi-Fi is enough was not.
+
+High confidence for what was seen, medium for the cause: it comes from the code and the times, no trace was taken. Not covered: Wi-Fi that goes off while Aether is idle, where the design expects about 40 s until it is noticed, a mail from somebody else that arrives meanwhile, a suspend, and several hours of `IDLE`. This run does not test the full scan of T72.
+
+## D55 • The same with a limit on silence
+
+2026-12-29 • The trial of [D54](#d54--a-star-without-a-network-at-gmail) again, with the build of 2fe04dd ([T74](../logs/index.md#t74--a-limit-on-silence-in-a-call)). The same account, laptop, Wi-Fi and script, one run. Wi-Fi went off at the same point, right after mail a had arrived.
+
+|What|T72 (D54)|T74|
+|---|---|---|
+|Aether notices that Wi-Fi is off|not in 2 minutes|after 60.0 s|
+|Account up to date after Wi-Fi was turned on|not measured, it had shown `synced` all the time|27.2 s|
+|Star in `All Mail` and the starred folder|not in 2 minutes, there after 3 min 24 s|27 s|
+|Mail b until it is in the inbox, with the 10 s for taking it back|64.5 s|18.5 s|
+|Changes that Aether gave up, or doubled|none|none|
+
+Of the 27 s, 3 were Wi-Fi itself, 16 the wait for the next try (`backoff-6`, at most 32 s) and 8 the login and a look at all folders.
+
+The 60.0 s are the limit on silence. An idle connection would have been given up after at most 40 s. So the call that was running when Wi-Fi went off was the cause in D54 too, which was only a conclusion from the code before.
+
+High confidence for this account. Not covered: Wi-Fi that goes off while Aether is idle, a longer outage, where the wait for the next try grows to a minute, a mail from somebody else that arrives meanwhile, a suspend, several hours of `IDLE`, and a server that is really slow.
