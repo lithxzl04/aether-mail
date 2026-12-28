@@ -989,3 +989,19 @@ This hit every mail longer than 256 KiB with a file as the last part that is see
 **Again with the correction,** the same mail on the same day: the list came, and the file of 3,000,000 bytes was the same as the one that was sent. It took 5 pieces and 9.4 s. Gmail kept the Message-ID that Aether had given the mail.
 
 High confidence for this account. Not covered: a refused recipient, a full account, a day of use, a suspend, other networks, and more than one mail at a time.
+
+## D54 • A star without a network at Gmail
+
+2026-12-29 • The user asked for the reconnect check and confirmed that the one account left in the trial profile is the approved one ([ADR-0024](../decisions/ADR-0024-first-hosted-account.md)). T72 on the laptop. The new step `offline` of `.cargo/gmail-trial/try.py` sent mail a from the account to itself, turned Wi-Fi off for 2 minutes, starred a meanwhile, and sent mail b two minutes after Wi-Fi was back. One run. A script beside it recorded `aetherd status` and the Wi-Fi state.
+
+|What|Result|
+|---|---|
+|Star without a network|stored and shown at once. The copy in `All Mail` did not have it|
+|Star after the reconnect|**not at Gmail within 2 minutes.** It was in `All Mail` and the starred folder at the next look, 3 min 24 s after Wi-Fi was turned on|
+|Mail b|asked for 2 minutes after the reconnect, in the inbox 64.5 s later. Mail a needed 17.4 s with a network. Both include the 10 s for taking it back|
+|State of the account while Wi-Fi was off|**`synced` for the whole 2 minutes.** The window calls that "up to date"|
+|Changes that Aether gave up|none, and nothing was there twice|
+
+**Why it was late.** Wi-Fi went off about 3 s after mail a had arrived, most likely while Aether was still looking at the other folders. A whole call has a limit of 5 minutes (`CALL_LIMIT`), and nothing limits the silence inside it. Only the first command of a round, the start of `IDLE` and its end have a short one. So a call that waits for a dead connection holds up the account, its changes and its sending until the 5 minutes are over. The times fit that: they end at about 05:24:10, and the star and mail b came between 05:23:18 and 05:24:39. The limit was [known](../design/provider-interface.md#order-of-work) for a silent server. That a lost Wi-Fi is enough was not.
+
+High confidence for what was seen, medium for the cause: it comes from the code and the times, no trace was taken. Not covered: Wi-Fi that goes off while Aether is idle, where the design expects about 40 s until it is noticed, a mail from somebody else that arrives meanwhile, a suspend, and several hours of `IDLE`. This run does not test the full scan of T72.

@@ -139,3 +139,7 @@ The local Gmail launcher was switched to T71. The packaged window passed the pic
 The daemon rechecks a folder's queued changes in the visit that publishes its full scan and finishes catching up. A second expired write resets the position and takes the normal account backoff. [T72 verification](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
 
 On 2026-12-28 the local Gmail launcher and daemon moved to T72. The daemon restarted locked and registered with logind. T71 remains available for rollback.
+
+## Reconnect check at Gmail • 2026-12-29
+
+A star that was set without a network reached Gmail, and nothing was lost or doubled. It took minutes instead of seconds, and the account showed as up to date while Wi-Fi was off. A call to the server that is running when the network goes away can hold up the account for 5 minutes ([D54](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail), [T73](logs/index.md#t73--reconnect-check-at-gmail)). Not corrected yet.

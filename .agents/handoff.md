@@ -1,8 +1,8 @@
-# Handoff • 2026-12-28
+# Handoff • 2026-12-29
 
 ## Start here
 
-**Paused at the user's request • 2026-12-28** — No task is in progress. T72 is verified, deployed locally and recorded on `nicer-window`. The next proposed work is the Gmail reconnect check below. Wait for the user before resuming.
+**T73 • Reconnect check at Gmail • 2026-12-29** — Partly failed. A star set without a network reached Gmail and nothing was lost, but only minutes after the reconnect, and Aether showed "up to date" while Wi-Fi was off. The likely cause is a server call that may stay silent for 5 minutes. The proposed next work is a limit on that silence, with a test. It needs the user's yes. Two mails of the trial are still at Gmail, and `try.py clean` deletes them for good, also only with the user's yes. [Times and cause](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail) · [Log](logs/index.md#t73--reconnect-check-at-gmail)
 
 **T72 • Full-scan queue delay • 2026-12-28** — The user requested the update. The launcher and Gmail daemon now use `/nix/store/bbqfdzirdwn0w39gfl3c8pj3d3yy44xf-aetherd`. The old daemon shut down gracefully. T72 restarted locked and registered with logind. The next unlock uses the existing Gmail trial profile. The `aether-t71` link remains available for rollback. The other two timing-sensitive tests from T61 remain separate. [Checks and rollout](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
 
@@ -10,7 +10,7 @@
 
 **T70 • Attached images • 2026-12-27** — The user approved [ADR-0029](decisions/ADR-0029-attached-images.md). The reader has **Show attached images** under More actions and `Shift+V`. The [Nix checks and packaged dwl tests with Dovecot and Stalwart](logs/index.md#t70--show-attached-images) passed. The implementation uses the ordinary offline renderer and a temporary image stylesheet. The verified package is `/nix/store/mx4fax0xp82xk8cqxaaj6izb5mgv4dd4-aetherd`. Use its window and daemon together. No launcher change, live Gmail test, or commit.
 
-**T68 • Daily-use follow-up • 2026-12-27** — The user spent one day using Aether and found one short plain-text send without attachments in Gmail Spam. Gmail reported automatic detection. The user later reported one follow-up send that avoided Spam. A live comparison with Gmail web remains open because the approved helper requires one account and the trial profile has two. T70 addresses the reproduced inline-image issue. The running daemon supplied the newer metadata, which ruled out the T65 compatibility gap for that session. [SMTP and image investigation](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)
+**T68 • Daily-use follow-up • 2026-12-27** — The user spent one day using Aether and found one short plain-text send without attachments in Gmail Spam. Gmail reported automatic detection. The user later reported one follow-up send that avoided Spam. A live comparison with Gmail web remains open. It was blocked because the approved helper requires one account and the trial profile had two. Since 2026-12-29 the profile has only the first one. T70 addresses the reproduced inline-image issue. The running daemon supplied the newer metadata, which ruled out the T65 compatibility gap for that session. [SMTP and image investigation](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)
 
 **T67 • First tile on dwl** — The window now sets up the start page before GTK measures it. Verified the fix with the packaged window on isolated dwl. The package remains at `aether-t67` and its predecessor at `aether-t66`. This UI fix works with the running daemon. [Verification log](logs/index.md)
 
@@ -32,7 +32,7 @@
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
-**Extended Gmail validation** — The user completed a day of use. The next proposed check is for the user to star a test email in T72 while offline, reconnect, and confirm that the star appears in Gmail and new test mail arrives in Aether. Incoming mail after suspend and after several hours of `IDLE` also remains to be checked. The T68 report above covers the observed Spam placement.
+**Extended Gmail validation** — The user completed a day of use. The check with a star without a network is done and found a fault (T73 above). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. Still to be checked: Wi-Fi that goes off while Aether is idle, and incoming mail after suspend and after several hours of `IDLE`. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
 - writing in an external editor. ADR-0026 leaves it to a proposal of its own
