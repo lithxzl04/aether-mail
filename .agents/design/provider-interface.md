@@ -175,5 +175,6 @@ Before live accounts: the rest of the [connection design](connections.md#order-o
 Known limits of the sync task:
 
 - Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
-- A server that accepts a connection and then says nothing holds the account for up to 5 minutes, because only whole calls have a limit. The same happens if the network goes away during a call, and the account shows `synced` meanwhile ([D54](../research/protocol-trials.md#d54--a-star-without-a-network-at-gmail)).
+- A server that says nothing while it owes an answer, or a network that went away during a call, holds the account for up to 60 seconds (`ANSWER_LIMIT`, since [T74](../logs/index.md#t74--a-limit-on-silence-in-a-call)). The account shows `synced` until then. A whole call still has 5 minutes. A server that needs more than 60 seconds before the first byte of an answer would be asked the same again and again.
+- Uploads keep the 5 minutes: the copy in Sent over IMAP, and the message and its submission over JMAP. SMTP has [limits of its own](submission.md).
 - Serializing JMAP sends and sync honors login-wide pauses but a long scan can delay the next send.

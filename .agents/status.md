@@ -142,4 +142,4 @@ On 2026-12-28 the local Gmail launcher and daemon moved to T72. The daemon resta
 
 ## Reconnect check at Gmail • 2026-12-29
 
-A star that was set without a network reached Gmail, and nothing was lost or doubled. It took minutes instead of seconds, and the account showed as up to date while Wi-Fi was off. A call to the server that is running when the network goes away can hold up the account for 5 minutes ([D54](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail), [T73](logs/index.md#t73--reconnect-check-at-gmail)). Not corrected yet.
+A star that was set without a network reached Gmail, and nothing was lost or doubled. It took minutes instead of seconds, and the account showed as up to date while Wi-Fi was off. A call to the server that is running when the network goes away can hold up the account for 5 minutes ([D54](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail), [T73](logs/index.md#t73--reconnect-check-at-gmail)). Since [T74](logs/index.md#t74--a-limit-on-silence-in-a-call) the code gives up after 60 seconds of silence. The local launcher and daemon are still T72, and it was not tried at Gmail.

@@ -1,8 +1,9 @@
 //! IMAP over TLS with a password (ADR-0011). One scope per folder, with message IDs
 //! `UIDVALIDITY/UID`. See ADR-0009 and trials D7–12.
 use super::{
-    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item, Mailbox,
-    Marks, Move, Mutation, PIECE, Piece, Place, Position, Refusal, SENT, TEXT_BYTES, Written,
+    ANSWER_LIMIT, ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item,
+    Mailbox, Marks, Move, Mutation, PIECE, Piece, Place, Position, Refusal, SENT, TEXT_BYTES,
+    Written,
     jmap::submission::message_id,
     label, recognize, target,
     text::{self, ATTACHMENTS, Address, Behind, Found, Header, Part, time},
@@ -197,6 +198,8 @@ struct Connection {
     tags: u32,
     /// A command has not completed. After a dropped call the next one must not start.
     busy: bool,
+    /// How long the server may send nothing while it owes an answer.
+    patience: Duration,
     /// The server confirmed QRESYNC, so it reports changed flags and deletions.
     qresync: bool,
     /// It has CONDSTORE, so it reports changed flags, but no deletions.
@@ -625,6 +628,7 @@ impl Connection {
             client: Client::new(options),
             tags: 0,
             busy: false,
+            patience: ANSWER_LIMIT,
             qresync: false,
             condstore: false,
             moves: false,
@@ -735,7 +739,8 @@ impl Connection {
             if let Some(event) = self.step().await? {
                 return Ok(event);
             }
-            self.fill().await?;
+            let filled = timeout(self.patience, self.fill()).await;
+            filled.map_err(|_| Interrupted)??;
         }
     }
 
@@ -1590,7 +1595,11 @@ impl Connection {
             date: None,
             message: LiteralOrLiteral8::Literal(message),
         };
+        // The end of the message can still be on its way after all of it was handed over, and that
+        // looks like silence.
+        self.patience = CALL_LIMIT;
         let end = self.end(append).await?;
+        self.patience = ANSWER_LIMIT;
         match end.kind {
             StatusKind::No if passing(end.code.as_ref()) => Err(Interrupted),
             kind => Ok(kind == StatusKind::Ok),

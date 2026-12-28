@@ -732,3 +732,13 @@ T67 • 2026-12-26 • First tile on dwl
 - The new step `offline` of the local `try.py` was tried first against a stand-in for `mail.sock`: it changed only its own mail, and a separate process turns the network on again if the script is killed. The stand-in run with a star that never arrives was cut off by its own time limit before the end. The local Dovecot of the older trials is no longer in the Nix store, so nothing was tried with a real local server.
 - The user first reported that the check had worked and then called that a wrong click. The recorded state showed no Wi-Fi drop, so nothing of it was written down.
 - Left at Gmail: the two mails of this trial. `try.py clean` removes them for good and needs the user's yes.
+
+### T74 • A limit on silence in a call
+
+2026-12-29 • The user approved the fix for [T73](#t73--reconnect-check-at-gmail), without a rollout. A call whose connection died waited for the 5 minutes of the whole call. Now a server may send nothing for 60 seconds while it owes an answer (`ANSWER_LIMIT`), over IMAP and JMAP. Every byte that arrives starts the time again, so a long scan is not cut off. `IDLE` and the event source have limits of their own and are unchanged. So are uploads and SMTP, because what is still on its way out looks like silence. No new package, profile version or window code.
+
+- Three new tests: a connection that dies in the middle of an IMAP answer, the same over JMAP before and during the answer, and a slow list and a slow upload that must not be cut off. With the old limits put back the first two failed, and without the exception for uploads the third did.
+- In the pinned dev shell: formatting, workspace Clippy with warnings denied and `cargo test --workspace --locked` passed, 256 tests, one existing measurement ignored. `cargo audit --no-fetch` reported only the known `chrono` warning.
+- The build disk came back from a suspend as a new device and was mounted at a path with a `1` at the end. The user approved that path for these runs through `CARGO_TARGET_DIR`. The 10 tests in `tests/daemon.rs` failed there at first, because their program had the old path built in. `touch crates/daemon/tests/daemon.rs` corrects that, and is needed again once the disk has its old path back.
+
+Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server that is really slow. 60 seconds is a choice and not measured.

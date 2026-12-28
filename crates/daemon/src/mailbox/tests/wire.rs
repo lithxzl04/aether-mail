@@ -3,8 +3,8 @@
 use super::{Bench, round, run};
 use crate::{
     mailbox::{
-        Body, Failure, File, Goal, Item, LABEL, Mailbox, Move, Mutation, PIECE, Parts, Piece,
-        Position, Refusal, Stop, Written,
+        ANSWER_LIMIT, Body, Failure, File, Goal, Item, LABEL, Mailbox, Move, Mutation, PIECE,
+        Parts, Piece, Position, Refusal, Stop, Written,
         jmap::{Jmap, REPLY, download, endpoint, unix},
     },
     tls::{
@@ -1235,6 +1235,34 @@ fn a_session_kept_from_the_last_round_is_not_trusted_to_be_alive() {
         jmap.folders().await.unwrap();
         jmap.folders().await.unwrap();
         assert_eq!(jmap.write("a", &change).await, Written::Done);
+        server.await.unwrap();
+    });
+}
+
+#[test]
+fn a_connection_that_dies_during_a_request_is_noticed_soon() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut jmap = jmap("localhost", listener.local_addr().unwrap().port(), false);
+        let server = tokio::spawn(async move {
+            // Before the answer, and in the middle of it.
+            for begin in ["", "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{"] {
+                let mut conn = accept(&listener).await;
+                receive(&mut conn).await.unwrap();
+                answer(&mut conn, session(3), false).await;
+                assert_eq!(receive(&mut conn).await.unwrap().line, "POST /api");
+                answer(&mut conn, json!(begin), false).await;
+                assert!(receive(&mut conn).await.is_none());
+            }
+        });
+        for _ in 0..2 {
+            let page = jmap.page("a", Position::Since("s"), 3);
+            let page = timeout(2 * ANSWER_LIMIT, page)
+                .await
+                .expect("still waiting");
+            assert_eq!(page.err(), Some(Failure::Interrupted));
+            jmap.disconnect();
+        }
         server.await.unwrap();
     });
 }

@@ -1,9 +1,9 @@
 //! JMAP Mail over TLS with a password or an access token (ADR-0011). One Email state per
 //! account, with mailbox membership in Marks. See ADR-0009 and trials D15–27.
 use super::{
-    ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item, Mailbox,
-    Marks, Move, Mutation, PAGE_BYTES, PIECE, Parts, Piece, Place, Position, Refusal, Written,
-    label, recognize, sender, target,
+    ANSWER_LIMIT, ARCHIVE, Batch, Body, CALL_LIMIT, Coverage, Envelope, Failure, File, Goal, Item,
+    Mailbox, Marks, Move, Mutation, PAGE_BYTES, PIECE, Parts, Piece, Place, Position, Refusal,
+    Written, label, recognize, sender, target,
     text::{self, ATTACHMENTS},
 };
 use crate::{
@@ -17,10 +17,12 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     mem,
+    ops::Deref,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time::timeout;
 use tokio_rustls::rustls::ClientConfig;
 use zeroize::Zeroizing;
 
@@ -261,6 +263,18 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     })
 }
 
+/// Sends a request that is short itself, so a long silence can only be the server or the network.
+async fn ask(request: RequestBuilder) -> Result<Response> {
+    let answer = timeout(ANSWER_LIMIT, send(request)).await;
+    answer.map_err(|_| Interrupted)?
+}
+
+/// The next part of an answer that has begun.
+async fn more(response: &mut Response) -> Result<Option<impl Deref<Target = [u8]>>> {
+    let chunk = timeout(ANSWER_LIMIT, response.chunk()).await;
+    chunk.map_err(|_| Interrupted)?.map_err(|_| Interrupted)
+}
+
 async fn exchange(request: RequestBuilder) -> Result<Value> {
     decode(send(request).await?).await
 }
@@ -288,7 +302,7 @@ async fn decode(mut response: Response) -> Result<Value> {
         return Err(Protocol);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Interrupted)? {
+    while let Some(chunk) = more(&mut response).await? {
         if chunk.len() > REPLY - bytes.len() {
             return Err(Protocol);
         }
@@ -432,7 +446,7 @@ impl Session {
         let mut base = home.clone();
         let mut redirects = 0;
         let doc = loop {
-            let response = send(login.sign(http.get(base.clone()))).await?;
+            let response = ask(login.sign(http.get(base.clone()))).await?;
             if !response.status().is_redirection() {
                 break decode(response).await?;
             }
@@ -554,7 +568,7 @@ impl Session {
         if mem::take(&mut self.idle) {
             request = request.timeout(CONNECT_LIMIT);
         }
-        let envelope = exchange(request).await?;
+        let envelope = decode(ask(request).await?).await?;
         let (error, reply) = self.unpack(envelope, method)?;
         if self.stale {
             return Err(Interrupted);
@@ -616,7 +630,7 @@ impl Session {
                     return Err(Protocol);
                 }
                 let request = self.http.get(download(&self.home, &self.base, &address)?);
-                let response = send(self.login.sign(request).timeout(DOWNLOAD)).await?;
+                let response = ask(self.login.sign(request).timeout(DOWNLOAD)).await?;
                 if response.status().as_u16() == 404 {
                     return Ok(None);
                 }
@@ -646,7 +660,7 @@ impl Session {
             if read >= PIECE && running.at < from {
                 break (Vec::new(), true);
             }
-            match running.response.chunk().await.map_err(|_| Interrupted)? {
+            match more(&mut running.response).await? {
                 Some(chunk) => {
                     read += chunk.len();
                     running.held.extend_from_slice(&chunk);
@@ -812,7 +826,8 @@ impl Session {
         let Ok(request) = self.request("Email/set", args) else {
             return Written::Refused(Refusal::Invalid);
         };
-        let envelope = match exchange(request).await {
+        let answer = async { decode(ask(request).await?).await };
+        let envelope = match answer.await {
             Ok(reply) => reply,
             Err(failure @ (Paused(_) | LoginRefused | AccessLost | Untrusted)) => {
                 return Written::NotSent(failure);

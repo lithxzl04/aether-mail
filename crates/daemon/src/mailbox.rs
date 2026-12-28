@@ -48,6 +48,10 @@ const HINTS: u32 = if cfg!(test) { 3 } else { 10 };
 pub const HOLD: Duration = Duration::from_secs(10);
 /// Bound on one adapter call, so a server that stops answering cannot hold an account forever.
 const CALL_LIMIT: Duration = Duration::from_secs(300);
+/// How long a server may send nothing while it owes an answer. A network that went away during a
+/// call gives no other sign. Longer than a busy server needs, because one that always took longer
+/// would be asked the same again without end.
+const ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// Page cap (ADR-0005), so that a lock never waits for a long commit.
 const PAGE: usize = if cfg!(test) { 3 } else { 125 };
 const PAGE_BYTES: usize = 1 << 20;
