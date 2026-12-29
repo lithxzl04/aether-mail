@@ -831,7 +831,7 @@ Not checked: the new window on the user's screen and with real mail. That is the
 
 2026-12-29 • After the rollout the user missed the logo and an icon in a real mail, and showed how another program displays it. They chose to have pictures loaded always and approved the [proposal](../design/remote-pictures.md) with both exceptions and the changed words in PROJECT.md and AGENTS.md ([ADR-0033](../decisions/ADR-0033-remote-pictures.md)). [What was built and what differs](../design/remote-pictures.md#built). The user's mail was not opened.
 
-- **Tests:** `cargo test --workspace --locked` passed with 276 tests, one more ignored as before, 7 of them new. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests, and `nix flake check` passed. The package is `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`.
+- **Tests:** `cargo test --workspace --locked` passed with 276 tests, one more ignored as before. 8 are new, and one went with the old key. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests, and `nix flake check` passed. The package is `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`.
 - **The real window and daemon,** both from the package, with a mail server and a picture server on the same computer and no network: all checks of `look` and `hard` passed.
 - **Found by a trial:** WebKit showed the logo of one mail in the next one.
 - **Found by reading the change again:** a mail with thousands of colours that never end could have kept the window busy.
@@ -839,3 +839,11 @@ Not checked: the new window on the user's screen and with real mail. That is the
 - **Mistakes of the trial:** its first run pressed a wrong key and never opened a mail, so its checks of what must not be loaded had passed for nothing.
 
 Not rolled out and not pushed. `aether-t83` in `.cargo/gmail-trial` is the new package, and `aether` still points at T81.
+
+### T84 • Rollout of the pictures
+
+2026-12-29 • The user asked for the rollout, without a push. The outbox was empty and no draft was open in an editor. The T77 daemon stopped through its control socket, and `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` started with the same profile, locked and registered with logind. `aether` links to it, and `aether-t81` stays for going back. The profile was not changed, so the older version can open it too.
+
+- **The window of the user was gone afterwards.** Nothing in the logs says why, and the user may have closed it. In a trial with invented mails, the windows of T81 and of T83 both stayed open when the daemon stopped, and asked for the passphrase after it was back.
+
+Not checked: the new version with real mail. The user unlocks it and looks.

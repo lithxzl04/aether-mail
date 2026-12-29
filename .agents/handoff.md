@@ -2,7 +2,9 @@
 
 ## Start here
 
-**T83 • Pictures from the internet • 2026-12-29** — Built and tested on the branch `dark-mail`, package `aether-t83`. Opening a mail loads its pictures through the daemon, except invisible ones and those in spam. Dark bars stay dark, and attached pictures need no key any more. **Open, each only with the user's yes:** the rollout, which restarts the daemon, so the user unlocks once, then the push and a pull request. Then the user looks at real mails, which no trial has. [Log](logs/index.md#t83--pictures-from-the-internet) · [Design](design/remote-pictures.md#built)
+**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. **Open:** the user looks at real mails. The push and a pull request of `dark-mail` only with the user's yes. [Log](logs/index.md#t84--rollout-of-the-pictures)
+
+**T83 • Pictures from the internet • 2026-12-29** — Built and tested on the branch `dark-mail`, package `aether-t83`. Opening a mail loads its pictures through the daemon, except invisible ones and those in spam. Dark bars stay dark, and attached pictures need no key any more. Rolled out with T84. [Log](logs/index.md#t83--pictures-from-the-internet) · [Design](design/remote-pictures.md#built)
 
 **T82 • Rollout of T80 and T81 • 2026-12-29** — The launcher starts `/nix/store/6386jvhkv66qnqs3v5igmp51m07ax0db-aetherd` with the editor and dark mail from the next window on. The Gmail daemon is still the one of T77, unlocked, and needs no restart because only the window changed. `aether-t77` stays for going back. The user tried it with a real mail and missed its logo and icon, which led to T83. The user has not said yet how the editor feels. [Log](logs/index.md#t82--rollout-of-the-editor-and-dark-mail)
 
