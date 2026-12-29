@@ -1023,3 +1023,20 @@ Of the 27 s, 3 were Wi-Fi itself, 16 the wait for the next try (`backoff-6`, at 
 The 60.0 s are the limit on silence. An idle connection would have been given up after at most 40 s. So the call that was running when Wi-Fi went off was the cause in D54 too, which was only a conclusion from the code before.
 
 High confidence for this account. Not covered: Wi-Fi that goes off while Aether is idle, a longer outage, where the wait for the next try grows to a minute, a mail from somebody else that arrives meanwhile, a suspend, several hours of `IDLE`, and a server that is really slow.
+
+## D56 • A star right before a suspend at Gmail
+
+2026-12-29 • The user asked for it. The build of 2fe04dd, the account and the laptop of [D55](#d55--the-same-with-a-limit-on-silence), Wi-Fi on. The new steps `sleep` and `woke` of the local `try.py` starred a mail of their own and asked logind for the suspend 0.03 s later, before Aether sends a change (it waits a second for more). A script outside the desktop app recorded the state. The laptop woke by a timer after 179 s of real sleep (`deep`), with the lid open. One run.
+
+|What|Result|
+|---|---|
+|State right after waking|`locked`, as [ADR-0016](../decisions/ADR-0016-session-lock.md) wants it|
+|Wi-Fi|connected 4 s after waking|
+|The star at the first look after the unlock|stored, and not at the server yet|
+|The star in `All Mail`|5 s after that look, about 10 s after the unlock|
+|Account up to date|9.9 s after the unlock|
+|Changes that Aether gave up, or doubled|none|
+
+Aether fetches nothing between waking and the unlock, because it is locked. So a connection that died during the sleep cannot matter: the lock has closed it.
+
+High confidence for this laptop. Not covered: closing the lid instead of asking logind, a sleep of many hours, a mail that is being sent or a file that is being fetched at that moment, and waking up without a network.

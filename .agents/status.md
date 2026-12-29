@@ -143,3 +143,7 @@ On 2026-12-28 the local Gmail launcher and daemon moved to T72. The daemon resta
 ## Reconnect check at Gmail • 2026-12-29
 
 A star that was set without a network reached Gmail, and nothing was lost or doubled. It took minutes instead of seconds, and the account showed as up to date while Wi-Fi was off. A call to the server that is running when the network goes away can hold up the account for 5 minutes ([D54](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail), [T73](logs/index.md#t73--reconnect-check-at-gmail)). Since [T74](logs/index.md#t74--a-limit-on-silence-in-a-call) the code gives up after 60 seconds of silence. The local launcher and daemon have it since [T75](logs/index.md#t75--rollout-of-t74-and-the-check-at-gmail). The same trial then passed: the outage was noticed after 60 s, and the star was at Gmail 27 s after the reconnect ([D55](research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)).
+
+## Suspend check at Gmail • 2026-12-29
+
+Aether locked before the suspend and was up to date 10 s after the unlock. A star set right before the suspend was not lost ([D56](research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail), [T76](logs/index.md#t76--suspend-check-at-gmail)).

@@ -752,3 +752,11 @@ Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server
 - `try.py clean` deleted the two mails of T73 for good, and later the two of this trial, each time as the user asked.
 - The process that turns Wi-Fi on again in an emergency kept the output of `try.py` open for a minute. Corrected in the local script and not run since.
 - `nix flake check` was not run.
+
+### T76 • Suspend check at Gmail
+
+2026-12-29 • The user asked for the check and approved the suspend. **Passed** ([D56](../research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail)): Aether was locked after waking, and a star set 0.03 s before the suspend was at Gmail about 10 s after the unlock. No code changed.
+
+- The steps `sleep` and `woke` were tried first against a stand-in for `mail.sock`, without a real sleep.
+- **The build disk survived this suspend,** because it was unmounted before and mounted after it. It came back as `sdb1` instead of `sdc1`, under its usual path. Without that, the same change of the device leaves a dead mount ([T74](#t74--a-limit-on-silence-in-a-call)).
+- `try.py clean` deleted the mail of this trial for good, as the user asked.
