@@ -224,3 +224,20 @@ The user showed a mail in another mail app, with a white logo on a dark bar that
 - **A coloured picture** without a background looks right either way.
 
 The pictures were part of the mail. Whether the ones in the user's mail come from the internet was not looked at, because the mail is not the agent's. Not tried: other ways to write the colour, light boxes inside a dark bar, and dark backgrounds from a style sheet.
+
+# G10 • Pictures that the window hands to WebKit • 2026-12-29
+
+A small program apart from Aether, WebKitGTK as in G8, on an invisible dwl in a network with nothing in it. Invented mails like the one of the user. The scripts are in the untracked `.cargo/webkit-update/trials/pictures`.
+
+**The way works.** Addresses of pictures in the HTML were replaced by `aether-picture:0`, `:1` and so on. WebKit asked the program for each one ([register_uri_scheme](https://webkitgtk.org/reference/webkit2gtk/stable/method.WebContext.register_uri_scheme.html)), with JavaScript off, after the scheme was allowed in the blocking rules and in `img-src`.
+
+- **Kinds:** `img`, a background in a style, and an `img` inside `picture` whose `srcset` was made ineffective. A missing picture shows its text and a small sign.
+- **The text does not wait.** The mail was drawn completely at the first look, 0.3 s after the start of the load, and the pictures appeared after 1.2 s, when the program gave them out.
+- **`Finished` waits for all pictures.** With one that never came, the view was still loading at the end of the trial, 5.5 s later. Aether shows a mail at `Finished` and ends WebKit after 5 s, so both have to change.
+- **Dark bars:** one rule for each background colour in the HTML, `none` for dark ones and the filter for light ones. The bar and a dark box stayed, and a light box inside the dark one was darkened. This goes further than G9.
+
+**The web library** ([reqwest 0.13.5](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html#method.dns_resolver), in use for JMAP) can be given its own lookup of names, where private addresses can be refused. A number in place of a name does not go through it (`try_parse` in hyper-util 0.1.22), so that has to be checked apart, also after each redirect.
+
+**Others.** [Gmail](https://support.google.com/mail/answer/145919) shows pictures by default, asks first if a sender or a message looks suspicious, and says that senders may sometimes know that a mail was opened. It loads them through [servers of Google](https://support.google.com/a/answer/3299041). Thunderbird [blocks them](https://support.mozilla.org/kb/remote-content-in-messages) by default and can allow all. Its page was read only as a search result, and so was a [study of 44,449 mails](https://www.eecis.udel.edu/~hnw/paper/infocom18b.pdf) that found trackers in up to 24.7 %.
+
+High confidence for these mails and this version. Not tried: real mails, a real server, large or animated pictures, and many at a time.

@@ -24,4 +24,6 @@ All application work requires explicit implementation approval. IDs refer to pre
 
 **J • Dark mail** — Designed mail is darkened, and nothing is white on white any more ([ADR-0032](decisions/ADR-0032-dark-mail.md), T81). Repeat its trial with every new WebKit.
 
+**J • Pictures from the internet** — The user wants them in every mail. [Proposed](design/remote-pictures.md), not approved. It changes a promise of PROJECT.md §11.
+
 **J • Composer file picker and reader canvas** — The composer browses local files and holds Send during attachment checks. The HTML canvas follows the window theme. [Compose design](design/writing-mail.md#built) · [Reader design](design/user-interface.md#html-mail)
