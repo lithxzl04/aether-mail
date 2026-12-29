@@ -2,7 +2,7 @@
 
 ## Start here
 
-**T78 • Rollout of T77 • 2026-12-29** — No task is in progress. The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. As the user asked, the branch `folder-turns` was pushed for a pull request into `master`, which the user merges. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
+**T78 • Rollout of T77 • 2026-12-29** — No task is in progress. The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. Everything up to here is in `master` with pull request 4, merged as the user asked, after all 263 enabled tests had passed once more on its last commit. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
 
 **T77 • Folders that take turns • 2026-12-29** — Built, tested and passed at a local Dovecot: a star during the scan of 20,000 mails was at the server after 0.1 s instead of 10.6 s. The scripts are in `.cargo/webkit-update/trials/turns`. [Log](logs/index.md#t77--folders-that-take-turns) · [Numbers](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)
 
@@ -30,7 +30,7 @@
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 
-**In `master`:** everything up to T75, with pull requests 1 to 3 from `nicer-window`, which the user merged. The notes of T76 were pushed straight to it, as the user asked. **In `folder-turns`:** T77 and T78, pushed for a pull request. Ask before the next push. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
+**In `master`:** everything up to T78, with pull requests 1 to 3 from `nicer-window` and 4 from `folder-turns`. The notes of T76 were pushed straight to it, as the user asked. Ask before the next push. Both branches are deleted, here and on GitHub, as the user asked. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
 
 **Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
 
