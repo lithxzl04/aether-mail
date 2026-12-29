@@ -9,7 +9,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Versions that can be upgraded. The copy that is kept of one holds old passwords and mail.
-const OLD: RangeInclusive<i64> = 6..=9;
+const OLD: RangeInclusive<i64> = 6..=10;
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Possession grants full access. Never print, log or store beside the profile.
@@ -121,6 +121,7 @@ const NEW: &str = concat!(
     include_str!("schema.sql"),
     include_str!("mail.sql"),
     include_str!("writing.sql"),
+    include_str!("calendar.sql"),
     "COMMIT;"
 );
 const V9: &str = concat!(
@@ -130,6 +131,7 @@ const V9: &str = concat!(
     "COMMIT;"
 );
 const V10: &str = concat!("BEGIN IMMEDIATE;", include_str!("writing.sql"), "COMMIT;");
+const V11: &str = concat!("BEGIN IMMEDIATE;", include_str!("calendar.sql"), "COMMIT;");
 
 /// 0 if this is not a profile.
 fn version(db: &Connection) -> Result<i64> {
@@ -183,6 +185,14 @@ fn migrate(dir: &Path, key: &str, db: Connection, from: i64) -> Result<Connectio
         WHERE state IN ('pending','uncertain','blocked') AND substr(payload,1,1)=X'3E'",
         [],
     )?;
+    if from >= 10 {
+        // The copy of a sent mail may be in its folder before someone goes back, and then a second
+        // one would be too many.
+        copy.execute(
+            "UPDATE submission SET copy='failed' WHERE copy='wanted'",
+            [],
+        )?;
+    }
     let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if check != "ok" || version(&copy)? != from {
         return Err(Error::Unreadable);
@@ -198,7 +208,10 @@ fn migrate(dir: &Path, key: &str, db: Connection, from: i64) -> Result<Connectio
     if from < 9 {
         db.execute_batch(V9)?;
     }
-    db.execute_batch(V10)?;
+    if from < 10 {
+        db.execute_batch(V10)?;
+    }
+    db.execute_batch(V11)?;
     Ok(db)
 }
 
@@ -211,7 +224,7 @@ fn profile(dir: &Path, key: &str, create: bool) -> Result<Connection> {
         db.execute_batch(NEW)?;
     }
     let db = match version(&db)? {
-        10 => db,
+        11 => db,
         old if OLD.contains(&old) => migrate(dir, key, db, old)?,
         _ => return Err(Error::UnsupportedSchema),
     };
