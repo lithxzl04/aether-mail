@@ -109,6 +109,7 @@ pub const WRITE: &str = "Compose";
 pub const ATTACHMENTS: &str = "Attachments";
 pub const FORMAT: &str = "HTML/text";
 pub const INLINE: &str = "Show attached images";
+pub const COLOURS: &str = "Original colours";
 
 /// The arrow keys, Home, End, Page Up, Page Down and Enter work too. GTK brings them.
 pub const COMMANDS: &[Command] = &[
@@ -375,6 +376,13 @@ pub const COMMANDS: &[Command] = &[
         Window::show_inline,
     )
     .button(INLINE),
+    on(
+        Place::Message,
+        "b",
+        "original colours",
+        Window::turn_colours,
+    )
+    .button(COLOURS),
     on(Place::Message, "c", "write", Window::write),
     on(Place::Message, "z", "undo", Window::take_back),
     on(Place::Message, "j", "down", |w| w.scroll(0.1)),

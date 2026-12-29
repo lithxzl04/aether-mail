@@ -805,3 +805,14 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 - **The first runs of the trial failed for reasons of its own:** it typed before the page was there, and with a key of the window manager that the user does not have.
 
 Not rolled out. `aether-t80` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77. `gmail.sh` sets `VISUAL=nvim`, which only the new one uses.
+
+### T81 • Dark mail
+
+2026-12-29 • The user showed a mail with missing text and asked for the cause. Since [T71](#t71--composer-file-picker-and-html-canvas) mail got light text to fit the dark window, and this one has a white background and names no colour for its text ([G8](../research/gui-frameworks.md#g8--designed-mail-on-a-dark-page--2026-12-29)). The mail itself was not opened. The user chose to have every mail darkened and approved the [proposal](../design/dark-mail.md) ([ADR-0032](../decisions/ADR-0032-dark-mail.md)). [What was built and what differs](../design/dark-mail.md#built).
+
+- **Tests:** `cargo test --workspace --locked` passed with 269 tests, one more ignored as before, 2 of them new. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests in 33 minutes, and `nix flake check` passed. The package is `/nix/store/6386jvhkv66qnqs3v5igmp51m07ax0db-aetherd`. It has the editor of [T80](#t80--an-external-editor) too.
+- **The real window:** ten invented mails, and the package once more with dark mail and the editor.
+- **Found by a trial:** a mail that was dark already was seen light for 50 ms. The first explanation, that WebKit needs a little longer, was wrong, and waiting did not help. The record of the colours over time showed the cause.
+- **Found by reading the change again:** text that a sender made light for dark windows would have become dark. The first correction looked for the word "background" and failed, because the invented mail has that word in its text. Now the picture decides.
+
+Not rolled out and not pushed. `aether-t81` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77.

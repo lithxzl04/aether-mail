@@ -22,6 +22,6 @@ All application work requires explicit implementation approval. IDs refer to pre
 
 **J • Attached images** — [ADR-0029](decisions/ADR-0029-attached-images.md) adds a bounded PNG/JPEG preview for `img src` references after a reader action. The remote-image block remains in force. [T70](logs/index.md#t70--show-attached-images)
 
-**J • Dark mail** — Designed mail can be white on white. [Proposed](design/dark-mail.md), not approved.
+**J • Dark mail** — Designed mail is darkened, and nothing is white on white any more ([ADR-0032](decisions/ADR-0032-dark-mail.md), T81). Repeat its trial with every new WebKit.
 
 **J • Composer file picker and reader canvas** — The composer browses local files and holds Send during attachment checks. The HTML canvas follows the window theme. [Compose design](design/writing-mail.md#built) · [Reader design](design/user-interface.md#html-mail)

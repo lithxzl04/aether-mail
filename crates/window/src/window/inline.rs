@@ -261,7 +261,7 @@ impl Window {
                     );
                     manager.add_style_sheet(&style);
                     preview.style.replace(Some(style));
-                    this.load_html(&canvas, row.id, &html);
+                    this.load_html(&canvas, row.id, &html, true);
                     this.say(if missed {
                         "Some attached images could not be shown"
                     } else {
