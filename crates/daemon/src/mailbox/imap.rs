@@ -63,6 +63,9 @@ const RESPONSE: u32 = 1 << 20;
 /// Bound on what is held in memory at once: folders, or changes in one flag report or
 /// comparison.
 const HELD: usize = if cfg!(test) { 100 } else { 10_000 };
+/// How many messages of a scan are asked for at once. Something else that has to go first waits
+/// until the server has sent them.
+const PART: u32 = if cfg!(test) { 6 } else { 1000 };
 /// How long flags may be out of date where only a comparison shows that they changed.
 const COMPARE_EVERY: Duration = Duration::from_secs(600);
 /// The same where the server says so itself, in case it leaves something out.
@@ -145,8 +148,11 @@ struct Ahead {
     settled: Option<Spot>,
     /// UIDs from here on arrived after the folder was selected.
     end: u32,
-    /// The tag of a running FETCH whose responses are still being read.
+    /// The tag of a running FETCH whose responses are still being read, and where it ends.
     fetch: Option<String>,
+    until: u32,
+    /// Where the parts of a scan end, by the last UID of each.
+    parts: BTreeSet<u32>,
     /// Without QRESYNC, new messages are counted.
     count_new: bool,
     /// Whether another number of messages calls for a comparison. Not after there was one.
@@ -702,7 +708,7 @@ impl Connection {
             let body = CommandBody::authenticate(AuthMechanism::Plain);
             (body, Some(secret))
         };
-        let tag = self.send(body)?;
+        let tag = self.send(body).await?;
         loop {
             let status = match self.event().await? {
                 Event::AuthenticateStarted { .. } | Event::DataReceived { .. } => continue,
@@ -842,7 +848,7 @@ impl Connection {
         if self.selected.as_ref().map(Selected::look) != self.seen {
             return Ok((true, None));
         }
-        let tag = self.send(CommandBody::Idle)?;
+        let tag = self.send(CommandBody::Idle).await?;
         let mut news = false;
         // The library ignores a DONE before the server has accepted.
         while let Some(heard) = self.hear(&tag, pin!(pending())).await? {
@@ -896,7 +902,12 @@ impl Connection {
     }
 
     /// Queues a command. Its bytes leave with the first `reply`.
-    fn send(&mut self, body: CommandBody<'static>) -> Result<String> {
+    async fn send(&mut self, body: CommandBody<'static>) -> Result<String> {
+        // It goes before the rest of a scan. What is still on its way for that is dropped, and the
+        // scan asks for it again, because its position is before it.
+        if let Some(tag) = self.ahead.as_mut().and_then(|ahead| ahead.fetch.take()) {
+            while !matches!(self.reply(&tag).await?, Reply::End(_)) {}
+        }
         if self.busy {
             return Err(Interrupted);
         }
@@ -991,7 +1002,7 @@ impl Connection {
         body: CommandBody<'static>,
         mut each: impl FnMut(Reply) -> Result<()>,
     ) -> Result<StatusBody<'static>> {
-        let tag = self.send(body)?;
+        let tag = self.send(body).await?;
         loop {
             match self.reply(&tag).await? {
                 Reply::End(end) => return Ok(end),
@@ -1003,8 +1014,6 @@ impl Connection {
     /// Opens a folder. With `since`, returns what QRESYNC reports about the messages below
     /// `since.next`, and every deletion.
     async fn select(&mut self, folder: &str, since: Option<Spot>) -> Result<Vec<(u32, Item)>> {
-        self.selected = None;
-        self.ahead = None;
         let resync = since.filter(|spot| self.qresync && spot.modseq > 0);
         let mut parameters = Vec::new();
         if let Some(spot) = resync {
@@ -1019,10 +1028,13 @@ impl Connection {
             parameters.push(SelectParameter::CondStore);
         }
         let mailbox = Name::try_from(folder.to_owned()).map_err(|_| AccessLost)?;
-        let tag = self.send(CommandBody::Select {
+        let select = CommandBody::Select {
             mailbox,
             parameters,
-        })?;
+        };
+        let tag = self.send(select).await?;
+        self.selected = None;
+        self.ahead = None;
         let (mut epoch, mut next, mut modseq, mut permanent) = (None, None, 0, None);
         let mut exists = None;
         let mut report = BTreeMap::new();
@@ -1167,7 +1179,7 @@ impl Connection {
                 began: since_1970().as_secs(),
                 tag: match end {
                     1 => None,
-                    _ => Some(self.send(fetch(1, end - 1, false)?)?),
+                    _ => Some(self.send(fetch(1, end - 1, false)?).await?),
                 },
                 held: None,
                 last: 0,
@@ -1254,11 +1266,12 @@ impl Connection {
         limit: usize,
     ) -> Result<Batch> {
         let here = self.selected.as_ref().is_some_and(|s| s.folder == folder);
-        let mut ahead = match self.ahead.take() {
-            Some(ahead) if here && Some(ahead.at) == at => ahead,
+        let fits = |ahead: &mut Ahead| here && Some(ahead.at) == at;
+        let mut ahead = match self.ahead.take_if(fits) {
+            Some(ahead) => ahead,
             // The list it would continue is gone.
-            _ if matches!(way, Way::Compare(_)) => return Err(Interrupted),
-            _ => self.start(folder, at, &way).await?,
+            None if matches!(way, Way::Compare(_)) => return Err(Interrupted),
+            None => self.start(folder, at, &way).await?,
         };
         if let Way::Compare(stored) = way
             && let Some(batch) = self.compare(&mut ahead, stored, limit).await?
@@ -1295,13 +1308,20 @@ impl Connection {
             return Ok(Batch { coverage, changes });
         }
 
-        if ahead.fetch.is_none() && ahead.at.next < ahead.end {
-            ahead.fetch = Some(self.send(fetch(ahead.at.next, ahead.end - 1, true)?)?);
-        }
-        while let Some(tag) = ahead.fetch.as_ref().filter(|_| changes.len() < limit) {
+        while changes.len() < limit {
+            let Some(tag) = &ahead.fetch else {
+                if ahead.at.next >= ahead.end {
+                    break;
+                }
+                let part = ahead.parts.range(ahead.at.next..ahead.end).next();
+                ahead.until = part.map_or(ahead.end, |last| last + 1);
+                let part = fetch(ahead.at.next, ahead.until - 1, true)?;
+                ahead.fetch = Some(self.send(part).await?);
+                continue;
+            };
             match self.reply(tag).await? {
                 Reply::Message(mut message) => {
-                    let new = |uid: &u32| (ahead.at.next..ahead.end).contains(uid);
+                    let new = |uid: &u32| (ahead.at.next..ahead.until).contains(uid);
                     let head = match message.head() {
                         Some(head) => head,
                         None if message.cut && message.uid.as_ref().is_some_and(new) => {
@@ -1315,7 +1335,7 @@ impl Connection {
                     let none = message.cut.then(BTreeSet::new);
                     let flags = message.flags.or(none).ok_or(Protocol)?;
                     // The position is the last UID, so nothing may come after it out of order.
-                    if uid < ahead.at.next || uid >= ahead.end {
+                    if uid < ahead.at.next || uid >= ahead.until {
                         return Err(Protocol);
                     }
                     ahead.at.next = uid + 1;
@@ -1327,13 +1347,13 @@ impl Connection {
                 Reply::End(end) => {
                     done(&end)?;
                     ahead.fetch = None;
-                    ahead.at.next = ahead.end;
+                    ahead.at.next = ahead.until;
                 }
                 _ => {}
             }
         }
         let changes = named(changes);
-        let more = ahead.fetch.is_some();
+        let more = ahead.fetch.is_some() || ahead.at.next < ahead.end;
         let exists = self.selected.as_ref().ok_or(Interrupted)?.exists;
         let due = match ahead.comparison {
             Comparison::Due => true,
@@ -1387,6 +1407,7 @@ impl Connection {
         }
         // QRESYNC reports deletions. Otherwise the messages are counted.
         let count_new = !(self.qresync && modseq > 0);
+        let exists = selected.exists;
         let now = since_1970().as_secs();
         let at = at.unwrap_or(Spot {
             epoch,
@@ -1427,6 +1448,10 @@ impl Connection {
                     blind || old(COMPARE_ANYWAY)
                 }
             };
+        let parts = match way {
+            Way::Scan => self.parts(exists).await?,
+            _ => BTreeSet::new(),
+        };
         Ok(Ahead {
             at,
             report: report.into_iter(),
@@ -1436,6 +1461,8 @@ impl Connection {
             settled: since.filter(|_| !blind).map(|_| Spot { modseq, ..at }),
             end,
             fetch: None,
+            until: end,
+            parts,
             count_new,
             check_count,
             comparison: if due {
@@ -1444,6 +1471,32 @@ impl Connection {
                 Comparison::None
             },
         })
+    }
+
+    /// The UID of every message that ends a part of a scan. Not worked out from the highest UID,
+    /// because there can be any number of gaps, and at any place.
+    async fn parts(&mut self, exists: u32) -> Result<BTreeSet<u32>> {
+        // Some servers refuse a command of more than 8 KB.
+        let size = PART.max(exists / 1000 + 1);
+        let last: Vec<_> = (1..exists.div_ceil(size)).map(|n| n * size).collect();
+        let mut found = BTreeSet::new();
+        if last.is_empty() {
+            return Ok(found);
+        }
+        let numbers = SequenceSet::try_from(last.as_slice()).map_err(|_| Protocol)?;
+        let mut command = command(numbers, vec![MessageDataItemName::Uid]);
+        if let CommandBody::Fetch { uid, .. } = &mut command {
+            *uid = false;
+        }
+        let each = |reply| {
+            if let Reply::Message(message) = reply {
+                found.extend(message.uid);
+            }
+            Ok(())
+        };
+        // Without some of them, or all, the parts are only longer.
+        self.ended(command, each).await?;
+        Ok(found)
     }
 
     /// A piece of a message, or of a section of it. Without a section also the size of the message.
@@ -1525,7 +1578,7 @@ impl Connection {
         let Ok(sequence_set) = SequenceSet::try_from(uid) else {
             return Written::Refused(Refusal::Invalid);
         };
-        let sent = self.send(CommandBody::Store {
+        let store = CommandBody::Store {
             sequence_set,
             kind: if change.on {
                 StoreType::Add
@@ -1537,8 +1590,8 @@ impl Connection {
             flags: vec![flag],
             uid: true,
             modifiers: Vec::new(),
-        });
-        let tag = match sent {
+        };
+        let tag = match self.send(store).await {
             Ok(tag) => tag,
             Err(failure) => return Written::NotSent(failure),
         };
@@ -1701,12 +1754,12 @@ impl Connection {
         else {
             return Written::Refused(Refusal::Invalid);
         };
-        let sent = self.send(CommandBody::Move {
+        let transfer = CommandBody::Move {
             sequence_set,
             mailbox,
             uid: true,
-        });
-        let tag = match sent {
+        };
+        let tag = match self.send(transfer).await {
             Ok(tag) => tag,
             Err(failure) => return Written::NotSent(failure),
         };
@@ -1888,7 +1941,16 @@ impl Mailbox for Imap {
             (name.strip_prefix(&*self.root).map(str::to_owned), place)
         });
         self.places = recognize(places.collect());
-        Ok(found.into_keys().collect())
+        // The inbox first. Last the folder that has everything once more, so that it holds up
+        // nothing.
+        let turn = |role: &Option<String>| match role.as_deref() {
+            Some("inbox") => 0,
+            Some("all") => 2,
+            _ => 1,
+        };
+        let mut folders: Vec<_> = found.into_iter().collect();
+        folders.sort_by_key(|(_, (role, _))| turn(role));
+        Ok(folders.into_iter().map(|(name, _)| name).collect())
     }
 
     async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>> {

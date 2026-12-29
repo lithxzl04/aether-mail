@@ -147,3 +147,7 @@ A star that was set without a network reached Gmail, and nothing was lost or dou
 ## Suspend check at Gmail • 2026-12-29
 
 Aether locked before the suspend and was up to date 10 s after the unlock. A star set right before the suspend was not lost ([D56](research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail), [T76](logs/index.md#t76--suspend-check-at-gmail)).
+
+## Folders that take turns • 2026-12-29
+
+[ADR-0030](decisions/ADR-0030-folder-turns.md) is built and passed at a local Dovecot ([T77](logs/index.md#t77--folders-that-take-turns), [D57](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)). A long scan or an ordinary look no longer holds up changes, opened messages, files and mail to send, and the inbox is looked at every 30 seconds during a scan. The user's Aether has it since [T78](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail). At Gmail a star in the middle of a look leaves within a second.

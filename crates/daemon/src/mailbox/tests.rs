@@ -126,6 +126,8 @@ struct Server {
     busy: bool,
     /// Expired positions, lost pages, deltas that took more than one page.
     seen: [u32; 3],
+    /// What Aether asked to be marked as read, or as unread.
+    stored: Vec<bool>,
 }
 
 impl Server {
@@ -141,6 +143,7 @@ impl Server {
             random: Random(seed),
             busy: true,
             seen: [0; 3],
+            stored: Vec::new(),
         }
     }
 
@@ -399,7 +402,7 @@ fn both_protocol_shapes_converge_on_the_server_after_random_faults() {
     let bench = Bench::new();
     for account in 1..=60_u64 {
         let jmap = account % 2 == 0;
-        let model = |server| Model {
+        let model = |server, _| Model {
             jmap,
             server,
             rest: None,
@@ -418,13 +421,14 @@ fn converge<M: Mailbox>(
     account: u64,
     join: char,
     seen: &mut [u32; 3],
-    connect: impl FnOnce(Arc<Mutex<Server>>) -> M,
+    connect: impl FnOnce(Arc<Mutex<Server>>, Arc<Wishes>) -> M,
 ) {
     let case = format!("account {account}");
     let server = Server::new(account.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let server = Arc::new(Mutex::new(server));
     let mut dice = Random(account ^ 0x5555);
-    let mut mailbox = connect(server.clone());
+    let mut urgent = calm();
+    let mut mailbox = connect(server.clone(), urgent.wishes.clone());
     let db = bench.db(account);
     run(async {
         for _ in 0..40 {
@@ -436,7 +440,7 @@ fn converge<M: Mailbox>(
                         server.lock().unwrap().edit();
                     }
                 }
-                _ => match round(&db, &mut mailbox).await {
+                _ => match super::round(&db, &mut mailbox, &mut urgent, true, None).await {
                     Ok(_) => {}
                     // A folder may expire twice in a round while others keep changing it.
                     Err(Stop::Server(Failure::Interrupted | Failure::Expired)) => {}
@@ -447,8 +451,9 @@ fn converge<M: Mailbox>(
         server.lock().unwrap().busy = false;
         // A split report is as old as its first page, so poll once more after it.
         for _ in 0..2 {
-            let quiet = timeout(Duration::from_secs(10), round(&db, &mut mailbox));
-            quiet.await.expect("no progress").unwrap();
+            let quiet = super::round(&db, &mut mailbox, &mut urgent, true, None);
+            let quiet = timeout(Duration::from_secs(10), quiet).await;
+            quiet.expect("no progress").unwrap();
         }
     });
 
@@ -549,9 +554,24 @@ impl Mailbox for Script {
     fn disconnect(&mut self) {}
 }
 
+/// Nothing that goes first, and no messages to send.
+fn calm() -> Urgent<Smtp> {
+    Urgent::new(Arc::default(), None)
+}
+
 /// Looks at every folder.
 async fn round<M: Mailbox>(db: &Db, mailbox: &mut M) -> Result<String, Stop> {
-    Ok(super::round(db, mailbox, true, None).await?.state.unwrap())
+    let round = super::round(db, mailbox, &mut calm(), true, None).await?;
+    Ok(round.state.unwrap())
+}
+
+async fn pull<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    folder: &str,
+    scope: Scope,
+) -> Result<bool, Stop> {
+    super::pull(db, mailbox, &mut calm(), folder, scope).await
 }
 
 /// Queues one change per payload, with IDs from 1.
@@ -1250,10 +1270,13 @@ fn a_move_waits_until_it_may_be_sent() {
             move_to_archive("a", HOLD).await,
             Ok(aether_storage::Asked::Stored)
         );
-        let waits = super::round(&db, &mut script, false, None).await.unwrap();
-        let held = waits.held.unwrap();
+        let mut urgent = calm();
+        super::round(&db, &mut script, &mut urgent, false, None)
+            .await
+            .unwrap();
+        let held = urgent.held.unwrap() - Instant::now();
         assert!(
-            (HOLD / 2..=HOLD).contains(&held) && !waits.moved,
+            (HOLD / 2..=HOLD).contains(&held) && !urgent.soon,
             "{held:?}"
         );
         let undo = |store: &mut Store| {
@@ -1261,13 +1284,17 @@ fn a_move_waits_until_it_may_be_sent() {
             store.take_back(scope, "a")
         };
         assert_eq!(db.ask(undo).await, Ok(true));
-        let nothing = super::round(&db, &mut script, false, None).await.unwrap();
-        assert_eq!((nothing.held, nothing.moved), (None, false));
+        super::round(&db, &mut script, &mut urgent, false, None)
+            .await
+            .unwrap();
+        assert_eq!((urgent.held, urgent.soon), (None, false));
         assert!(sent().is_empty());
         // The clock was set back since.
         move_to_archive("a", HOLD * 9).await.unwrap();
-        let done = super::round(&db, &mut script, false, None).await.unwrap();
-        assert_eq!((done.held, done.moved), (None, true));
+        super::round(&db, &mut script, &mut urgent, false, None)
+            .await
+            .unwrap();
+        assert_eq!((urgent.held, urgent.soon), (None, true));
         assert_eq!(sent(), ["move a archive"]);
 
         // The task wakes up for it. Only prepared pages are counted.
@@ -1390,7 +1417,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
     run(async {
         queue(&db, &["+$seen a"]).await;
         assert!(
-            super::round(&db, &mut two, false, None)
+            super::round(&db, &mut two, &mut calm(), false, None)
                 .await
                 .unwrap()
                 .state
@@ -1398,7 +1425,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
         );
         assert_eq!(two.0, ["INBOX"]);
         assert!(
-            super::round(&db, &mut two, false, None)
+            super::round(&db, &mut two, &mut calm(), false, None)
                 .await
                 .unwrap()
                 .state
@@ -1406,7 +1433,7 @@ fn a_round_for_a_change_leaves_the_other_folders_alone() {
         );
         assert_eq!(two.0, ["INBOX"]);
         assert!(
-            super::round(&db, &mut two, true, None)
+            super::round(&db, &mut two, &mut calm(), true, None)
                 .await
                 .unwrap()
                 .state
@@ -1847,4 +1874,5 @@ mod imap;
 mod imap_idle;
 mod listening;
 mod stored;
+mod turns;
 mod wire;

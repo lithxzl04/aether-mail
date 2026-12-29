@@ -1,11 +1,11 @@
 //! The IMAP adapter against scripted TLS connections on loopback, and against a server that
 //! speaks real IMAP text while others change its mailbox.
-use super::{Bench, PAGE, Random, Server, converge, run};
+use super::{Bench, PAGE, Random, Server, converge, pull, run};
 use crate::{
     mailbox::{
         ANSWER_LIMIT, Batch, Body, Coverage, Db, Failure, File, Goal, Item, Mailbox, Move,
-        Mutation, PIECE, Piece, Place, Position, Refusal, Stop, TEXT_BYTES, Written, imap::Imap,
-        pull, push,
+        Mutation, PIECE, Piece, Place, Position, Refusal, Stop, TEXT_BYTES, Wishes, Written,
+        imap::Imap, push,
     },
     outbox::since_1970,
     tls::{
@@ -18,7 +18,10 @@ use aether_storage::{Change, Envelope, Marks, Operation, OperationState, Page, S
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -1699,6 +1702,115 @@ fn only_folders_that_open_are_listed() {
     server.join().unwrap();
 }
 
+#[test]
+fn the_inbox_comes_first_and_the_folder_with_everything_last() {
+    let mut script = hello(false);
+    let list = "* LIST () \"/\" Another\r\n* LIST (\\All) \"/\" \"[Gmail]/All Mail\"\r\n\
+        * LIST (\\Trash) \"/\" \"[Gmail]/Trash\"\r\n* LIST () \"/\" INBOX\r\nTAG OK done\r\n";
+    script.push((LIST, list.into()));
+    let (mut imap, server) = peer(vec![script]);
+    let folders = run(imap.folders()).unwrap();
+    let expected = ["INBOX", "Another", "[Gmail]/Trash", "[Gmail]/All Mail"];
+    assert_eq!(folders, expected);
+    server.join().unwrap();
+}
+
+/// A folder with 14 messages, so its list comes in three parts.
+fn long(next: u32) -> (&'static str, String) {
+    let folder = selected(42, next, None, "").replace("* 3 EXISTS", "* 14 EXISTS");
+    (SELECT, folder)
+}
+
+/// The request for a part.
+fn part(first: u32, last: u32) -> &'static str {
+    let items = "UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.8192>";
+    format!("UID FETCH {first}:{last} ({items})").leak()
+}
+
+#[test]
+fn a_scan_comes_in_parts_and_others_may_ask_in_between() {
+    const PARTS: &str = "FETCH 6,12 UID";
+    const DONE: &str = "TAG OK done\r\n";
+    let mails = |uids: &[u32]| -> String {
+        let mails = uids.iter().map(|uid| mail(*uid, "", &format!("m{uid}")));
+        mails.collect()
+    };
+    let ends = |uids: [u32; 2]| {
+        let [a, b] = uids;
+        format!("* 6 FETCH (UID {a})\r\n* 12 FETCH (UID {b})\r\n{DONE}")
+    };
+    let mut script = hello(false);
+    script.extend([
+        // Most of the messages are at the end, behind a long gap.
+        long(9001),
+        (PARTS, ends([8001, 8900])),
+        // The rest of this part is read and dropped, with a change that somebody else made.
+        (
+            part(1, 8001),
+            mails(&[2, 7, 11]) + "* 9 FETCH (UID 8500 FLAGS (\\Seen))\r\n" + &mails(&[8000, 8001]),
+        ),
+        ("", DONE.into()),
+        // In the same folder, which does not have to be opened again.
+        (
+            "UID FETCH 2 (UID FLAGS)",
+            "* 1 FETCH (UID 2 FLAGS (\\Seen))\r\n".to_owned() + DONE,
+        ),
+        (part(8, 8001), mails(&[11, 8000, 8001]) + DONE),
+        // All of the next part was deleted meanwhile, so the page goes on in the one after it.
+        (part(8002, 8900), DONE.into()),
+        (
+            part(8901, 9000),
+            mails(&[8950, 8960]) + "* 15 EXISTS\r\n" + &mails(&[8970]),
+        ),
+        ("", DONE.into()),
+        // In another folder. The new message is in the last part then.
+        ("SELECT Other", selected(5, 10, None, "")),
+        (
+            "UID STORE 3 +FLAGS (\\Seen)",
+            "* 1 FETCH (UID 3 FLAGS (\\Seen))\r\n".to_owned() + DONE,
+        ),
+        long(9002),
+        // Without an answer to this, all of the rest is one part.
+        (PARTS, "TAG NO not now\r\n".into()),
+        (part(8961, 9001), mails(&[8970, 9001]) + DONE),
+    ]);
+    let (mut imap, server) = peer(vec![script]);
+    run(async {
+        let page = async |imap: &mut Imap, from: Position<'_>, limit| {
+            let (coverage, changes) = shown(imap.page("INBOX", from, limit).await).unwrap();
+            let id = |change: &String| change.split_once(' ').unwrap().0.to_owned();
+            (coverage, changes.iter().map(id).collect::<Vec<_>>())
+        };
+        let (at, ids) = page(&mut imap, Position::Start, 2).await;
+        assert_eq!(
+            (&*at, ids),
+            ("part 42 0 8 2 0", vec!["42/2".into(), "42/7".into()])
+        );
+        let marks = imap.observe("INBOX", "42/2").await.unwrap().unwrap();
+        assert!(marks.flags.contains("$seen"));
+
+        let (at, ids) = page(&mut imap, Position::Resume("42 0 8 2 0"), 5).await;
+        assert_eq!(at, "part 42 0 8961 7 0");
+        assert_eq!(ids, ["42/11", "42/8000", "42/8001", "42/8950", "42/8960"]);
+        let star = Mutation {
+            id: "5/3".into(),
+            flag: "$seen".into(),
+            on: true,
+        };
+        assert_eq!(imap.write("Other", &star).await, Written::Done);
+
+        let (at, ids) = page(&mut imap, Position::Resume("42 0 8961 7 0"), 5).await;
+        assert_eq!(
+            (&*at, ids),
+            (
+                "full 42 0 9002 9 0",
+                vec!["42/8970".into(), "42/9001".into()]
+            )
+        );
+    });
+    server.join().unwrap();
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Offer {
     Nothing,
@@ -1726,13 +1838,16 @@ fn fetched(random: &mut Random, uid: u32, seen: bool, subject: Option<String>) -
     format!("* 1 FETCH ({})\r\n", parts.join(" "))
 }
 
-/// Serves the shared mailbox as IMAP text. `None` ends the connection.
-fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()> {
+/// Serves the inbox and another folder as IMAP text. `None` ends the connection.
+fn serve(socket: &TcpStream, folders: &[Arc<Mutex<Server>>; 2], offer: Offer) -> Option<()> {
+    // Or every other answer waits 40 ms for the client to confirm the one before.
+    socket.set_nodelay(true).ok()?;
     let qresync = offer == Offer::Qresync;
     let vanished = qresync || offer == Offer::Unconfirmed;
     let mut stream: BufReader<Box<dyn Stream>> = BufReader::new(encrypt(socket));
     stream.get_mut().write_all(b"* OK ready\r\n").ok()?;
     let mut epoch = 0;
+    let mut server = &folders[0];
     loop {
         let mut line = String::new();
         stream.read_line(&mut line).ok()?;
@@ -1751,8 +1866,9 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()>
             "AUTHENTICATE" => assert_eq!(command, LOGIN),
             "ENABLE" if qresync => answer += "* ENABLED QRESYNC\r\n",
             "ENABLE" => {}
-            "LIST" => answer += "* LIST () \"/\" INBOX\r\n",
+            "LIST" => answer += "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Other\r\n",
             "SELECT" => {
+                server = &folders[usize::from(words[1] == "Other")];
                 let mut server = server.lock().unwrap();
                 if server.busy && server.random.below(25) == 0 {
                     server.forget();
@@ -1793,6 +1909,33 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()>
                 } else if since.is_some() {
                     server.seen[0] += 1;
                 }
+            }
+            // The UIDs of some messages by their number.
+            "FETCH" => {
+                assert!(command.ends_with(" UID"), "{command}");
+                let server = server.lock().unwrap();
+                if server.epoch != epoch {
+                    return None;
+                }
+                for n in words[1].split(',').map(|n| n.parse::<usize>().unwrap()) {
+                    if let Some(uid) = server.mail.keys().nth(n - 1) {
+                        answer += &format!("* {n} FETCH (UID {uid})\r\n");
+                    }
+                }
+            }
+            "UID" if words[1] == "STORE" => {
+                let mut server = server.lock().unwrap();
+                let uid = words[2].parse().unwrap();
+                let on = words[3] == "+FLAGS";
+                server.stored.push(on);
+                server.mail.get_mut(&uid).unwrap().seen = on;
+                server.touch(uid, false);
+                // It happened, but Aether does not hear about it.
+                if server.random.below(30) == 0 {
+                    return None;
+                }
+                let flags = if on { "\\Seen" } else { "" };
+                answer += &format!("* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n");
             }
             "UID" => {
                 let first: u32 = words[2].parse().unwrap();
@@ -1846,35 +1989,125 @@ fn serve(socket: &TcpStream, server: &Mutex<Server>, offer: Offer) -> Option<()>
     }
 }
 
+/// At every page of a scan, the user opens a message and changes one in the other folder.
+struct Restless {
+    imap: Imap,
+    db: Db,
+    wishes: Arc<Wishes>,
+    on: bool,
+    interrupted: Arc<AtomicU32>,
+}
+
+impl Mailbox for Restless {
+    async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+        self.imap.folders().await
+    }
+
+    async fn page(
+        &mut self,
+        folder: &str,
+        from: Position<'_>,
+        limit: usize,
+    ) -> Result<Batch, Failure> {
+        let page = self.imap.page(folder, from, limit).await?;
+        if matches!(page.coverage, Coverage::Part(_)) {
+            let (account, on) = (self.db.account, self.on);
+            let change = move |store: &mut Store| {
+                let inbox = store.bind(account, "INBOX")?;
+                let scope = store.bind(account, "Other")?;
+                // Not before the first round has come that far.
+                let Some(id) = store.search(scope, "all")?.pop() else {
+                    return Ok(None);
+                };
+                let flag = "$seen".into();
+                store.set_flag(scope, &Mutation { id, flag, on })?;
+                Ok(Some((inbox, store.search(inbox, "all")?.pop())))
+            };
+            if let Some((inbox, id)) = self.db.ask(change).await.unwrap() {
+                self.on = !on;
+                self.wishes.change();
+                self.interrupted.fetch_add(1, Ordering::SeqCst);
+                if let Some(id) = id {
+                    self.wishes.open(inbox, id);
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    async fn write(&mut self, folder: &str, change: &Mutation) -> Written {
+        self.imap.write(folder, change).await
+    }
+
+    async fn observe(&mut self, folder: &str, id: &str) -> Result<Option<Marks>, Failure> {
+        self.imap.observe(folder, id).await
+    }
+
+    async fn bodies(
+        &mut self,
+        folder: &str,
+        ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(String, Body)>, Failure> {
+        self.imap.bodies(folder, ids, limit).await
+    }
+
+    fn disconnect(&mut self) {
+        self.imap.disconnect();
+    }
+}
+
 fn converges(offers: [Offer; 2]) {
     let bench = Bench::new();
     let mut seen = [0; 3];
+    let interrupted = Arc::new(AtomicU32::new(0));
     for account in 1..=20 {
-        converge(
-            &bench,
-            account,
-            '/',
-            &mut seen,
-            |server: Arc<Mutex<Server>>| {
-                server.lock().unwrap().random = Random(account ^ 0xaaaa);
-                let offer = offers[account as usize % 2];
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                // Ends with the process.
-                thread::spawn(move || {
-                    for socket in listener.incoming() {
-                        serve(&socket.unwrap(), &server, offer);
-                    }
-                });
-                let mut imap = imap("localhost", port);
-                // Ten minutes would never pass here.
-                imap.compare_every = Duration::ZERO;
-                imap
-            },
-        );
+        // Only Aether changes this one.
+        let mut other = Server::new(account);
+        other.busy = false;
+        other.edit();
+        let other = Arc::new(Mutex::new(other));
+        let folder = other.clone();
+        let connect = |server: Arc<Mutex<Server>>, wishes| {
+            server.lock().unwrap().random = Random(account ^ 0xaaaa);
+            let offer = offers[account as usize % 2];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // Ends with the process.
+            thread::spawn(move || {
+                let folders = [server, folder];
+                for socket in listener.incoming() {
+                    serve(&socket.unwrap(), &folders, offer);
+                }
+            });
+            let mut imap = imap("localhost", port);
+            // Ten minutes would never pass here.
+            imap.compare_every = Duration::ZERO;
+            Restless {
+                imap,
+                db: bench.db(account),
+                wishes,
+                on: true,
+                interrupted: interrupted.clone(),
+            }
+        };
+        converge(&bench, account, '/', &mut seen, connect);
+        // Each change once, and in the order in which they were made.
+        let other = other.lock().unwrap();
+        let expected = (0..other.stored.len()).map(|n| n % 2 == 0);
+        assert!(other.stored.iter().copied().eq(expected), "{account}");
+        let left = move |store: &mut Store| {
+            let scope = store.bind(account, "Other")?;
+            Ok((
+                store.outstanding(scope)?.is_none(),
+                store.refused(scope)?.len(),
+            ))
+        };
+        assert_eq!(run(bench.db(account).ask(left)), Ok((true, 0)), "{account}");
     }
-    println!("expired, lost, split: {seen:?}");
-    assert!(seen[1] > 30, "{seen:?}");
+    let interrupted = interrupted.load(Ordering::SeqCst);
+    println!("expired, lost, split: {seen:?}, interrupted: {interrupted}");
+    assert!(seen[1] > 30 && interrupted > 100, "{seen:?} {interrupted}");
     let reports = offers[0] == Offer::Qresync;
     assert!(!reports || seen[0] > 10 && seen[2] > 10, "{seen:?}");
 }
