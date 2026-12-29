@@ -781,4 +781,4 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 
 - The step `look` was tried first at a local Dovecot, with both builds. The first try found that `aetherd status` says `fetching` only before the first sync, so the step goes by the times of the requests.
 - The first try to switch stopped at a check of the script, before it had changed anything: the daemon had been started through the link and not by its full path.
-- One mail of this trial is still at Gmail, unstarred. `try.py clean` removes it for good and needs the user's yes.
+- `try.py clean` deleted the mail of this trial for good, as the user asked.
