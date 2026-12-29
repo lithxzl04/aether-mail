@@ -57,7 +57,7 @@
 **Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. A suspend passed too (T76). Wi-Fi that goes off while Aether is idle passed (T79). Still to be checked: incoming mail after several hours of `IDLE`, and a full scan. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
-- the calendar ([proposed](design/calendar.md))
+- the calendar ([proposed](design/calendar.md)). The user answered its questions on 2026-12-30: it is at Google, both packages may be added, every program may read it, and reminders while locked say only the time. The yes to build is missing
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
 - who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review

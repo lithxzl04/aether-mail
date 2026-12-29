@@ -1,6 +1,6 @@
 # Calendar • proposal • 2026-12-29
 
-**Not approved.** The user asked for a plan. Nothing is built before the user says yes, and each step can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
+**Not approved yet.** The user asked for a plan and [answered its questions](#answers) on 2026-12-30. Nothing is built before the user says yes, and each step can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
 
 ## In short
 
@@ -104,6 +104,17 @@ A list comes before the week view because it is much less work, fits the keyboar
 - **Going back:** an older Aether refuses profile v11. The copy of v10 is kept for 7 days ([ADR-0014](../decisions/ADR-0014-migration-copy.md)).
 - **A calendar from a link** can be hours old. Google does not say how often it is renewed.
 - **At Google with an own client ID** the user has to click through Google's console once, and sees a warning when signing in.
+
+## Answers
+
+From the user on 2026-12-30, to the questions below:
+
+1. **The calendar is at Google.**
+2. **Both packages may be added,** and the trial may download `calcard-next` and `ical-rs`.
+3. **Every program of the user may read the calendar** while Aether is unlocked, as with mail.
+4. **Reminders while locked say only the time.**
+
+**What follows for the order** (recommended): 1, 2, **5**, then 3, 4 and **7** in a row, then 6. The week view and the reminders only need reading, so they are useful with the secret link at once. Steps 3 and 4 give this user nothing before the sign-in of step 7, because Google refuses passwords, so the three belong together.
 
 ## Questions
 
