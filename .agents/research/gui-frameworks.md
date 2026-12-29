@@ -149,7 +149,40 @@ An invented text was typed into a file with Neovim and nano, each with an empty 
 
 - Neovim's files are in `~/.local/state/nvim`. The user's own settings and plugins were not loaded, and they can write more.
 - From [Vim's](https://raw.githubusercontent.com/vim/vim/master/runtime/doc/starting.txt) and [Helix's](https://raw.githubusercontent.com/helix-editor/helix/master/helix-view/src/document.rs) sources and manuals, not tried: Vim has its swap file beside the file and `~/.viminfo`. Helix has a short-lived `.bck` beside the file and a log.
-- **`$XDG_RUNTIME_DIR` is in memory, but memory can be swapped out.** The development laptop has a swap file on a disk that is not encrypted. Leaving a file out of swap needs a mount option that an ordinary user cannot set.
+- **`$XDG_RUNTIME_DIR` is in memory, but memory can be swapped out.** The development laptop has a swap file on a disk that is not encrypted. Leaving a file out of swap needs a mount option that an ordinary user cannot set. (Corrected on 2026-12-29: `ramfs` does it, see [G7](#g7--an-editor-that-leaves-nothing-on-the-disk--2026-12-29).)
 - **When is the editor closed?** `xdg-terminal-exec` starts a terminal, but some terminals return at once, so its end says nothing ([README](https://raw.githubusercontent.com/Vladimir-csp/xdg-terminal-exec/master/README.md)). It is not installed on the laptop, foot and kitty are.
 
 High confidence for the table.
+
+# G7 • An editor that leaves nothing on the disk • 2026-12-29
+
+Invented text, an invented empty home folder, Linux 7.3.10, Neovim 0.13.0, nano 9.3. Everything ran in a private namespace like the one that the window [makes for itself](../../crates/window/src/main.rs), without a network.
+
+**G6 was wrong in one point: an ordinary user can keep a file out of swap.** Not with `tmpfs`, whose option for that the kernel [refuses](https://github.com/torvalds/linux/blob/master/mm/shmem.c) in a private namespace, but with `ramfs`, which it [allows there](https://github.com/torvalds/linux/blob/master/fs/ramfs/inode.c) and never swaps.
+
+|60 MB of content, then the kernel is told to free memory|Swapped out|
+|---|---|
+|`tmpfs`, as in `$XDG_RUNTIME_DIR`|61.0 MB|
+|`ramfs`|1.1 MB of the programs, nothing of the content|
+
+**Side files.** With `XDG_STATE_HOME` and `XDG_CACHE_HOME` pointing into the `ramfs`:
+
+|Ended by|Neovim, on the disk|nano, on the disk|What was typed but not saved|
+|---|---|---|---|
+|closing|nothing|nothing|—|
+|hangup|nothing (without this: the swap file)|nothing|Neovim: in its swap file. nano: in `mail.txt.save`. Both in memory|
+|kill|nothing (without this: the swap file)|nothing|Neovim: in its swap file. nano: lost|
+
+Neovim's plugins stay usable, because `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are left alone.
+
+**Saving without `:w`.** With one `autocmd` on the command line Neovim wrote every key to the file, after 2 ms, 3 ms at worst. Undo still worked. When its terminal was taken away while typing, it was gone after 1 to 7 ms and the text was complete, five times of five.
+
+**An ordinary terminal works.** On an invisible dwl, `foot` 1.28 and `kitty` were started from inside the namespace. Both saw the private file and returned only after Neovim had ended.
+
+**What it does not hide.** The private folder is not visible to other programs in the usual way. But one that looks for it on purpose can read it through `/proc/PID/root` of the editor. The editor's own memory can be swapped out like that of every program.
+
+**The name of the file matters.** For `.eml` Neovim breaks lines at 72 characters, for `.txt` it does not.
+
+**A terminal inside the window** would be [VTE](https://gnome.pages.gitlab.gnome.org/vte/gtk4/class.Terminal.html): 0.84.1 in the pinned nixpkgs, LGPL-3.0-or-later, 0.6 MB to download, with the crate [vte4](https://crates.io/crates/vte4) 0.10 (MIT) for our GTK version. The NVD lists four security notices since 2003, the last from 2024. Not tried.
+
+High confidence for what was run. Not tried: Helix, Vim, other terminals, and the user's own Neovim settings. From their sources: Helix can [save by itself](https://docs.helix-editor.com/editor.html) if its settings say so, and does not handle a hangup.

@@ -3,7 +3,7 @@
 Review [architecture and approval questions](../architecture.md) alongside the [source ledger](references.md). All 38 named links and 22 required RFC texts returned HTTP 200 including redirects. This is a targeted source review. No exhaustive source audit, full errata analysis, dependency clearance or performance claim.
 
 - [Clients C1–10](existing-clients.md) and [protocols P1–6](protocols.md) support separating remote identity from durable local intent. [Sync Y1–2](synchronization.md) argues against a single global cursor.
-- [Providers V1–4](providers.md) constrain consent, deployment and recovery. [Calendar K1–2](calendar.md) separates sync from scheduling. [Booking B1–2](booking.md) identifies a cross-writer guarantee gap.
+- [Providers V1–4](providers.md) constrain consent, deployment and recovery. [Calendar K1–5](calendar.md) separates sync from scheduling, and says which providers and packages are fit. [Booking B1–2](booking.md) identifies a cross-writer guarantee gap.
 - [Dependencies D1–2](rust-ecosystem.md) show why exact releases matter for SMTP. [GUI G1](gui-frameworks.md) and [Linux L1–2](linux-integration.md) require hardware trials and pinned native dependency review.
 - Access exceptions and substitutions are recorded under C10 and V3. S36 is a redirect page. S113 is a challenge despite HTTP success. Source links describe observed upstream behavior only.
 
