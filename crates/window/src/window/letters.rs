@@ -122,8 +122,7 @@ impl Letters {
         let lines = gtk::Overlay::new();
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         lines.set_child(Some(&scrolled.child(&new.list).build()));
-        new.none.set_can_target(false);
-        lines.add_overlay(&new.none);
+        lines.add_overlay(&super::empty_state("mail-unread-symbolic", &new.none));
         new.page.append(&lines);
         new
     }

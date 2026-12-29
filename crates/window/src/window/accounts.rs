@@ -1,6 +1,6 @@
 //! The page with the accounts and calendars, and the form that adds or removes one (ADR-0025,
 //! ADR-0034).
-use super::{Window, ask, calendar, command, row_of, select, step};
+use super::{Window, ask, calendar, command, label, select, step};
 use crate::command::Place;
 use aether_ipc::{
     ADD, ADD_CALENDAR, Account, Calendar, Mail, REMOVE, REMOVE_CALENDAR, STATUS, lines,
@@ -217,6 +217,7 @@ impl Accounts {
                 .build(),
             store: gtk::Button::builder()
                 .label("Save")
+                .css_classes(["main"])
                 .halign(gtk::Align::Start)
                 .build(),
             edited: RefCell::default(),
@@ -228,7 +229,11 @@ impl Accounts {
             lines: RefCell::default(),
             opened: Cell::new(0),
             title: gtk::Label::builder().css_classes(["title"]).build(),
-            about: gtk::Label::builder().wrap(true).xalign(0.0).build(),
+            about: gtk::Label::builder()
+                .wrap(true)
+                .max_width_chars(64)
+                .xalign(0.0)
+                .build(),
             fields: gtk::Grid::builder()
                 .row_spacing(6)
                 .column_spacing(12)
@@ -266,8 +271,7 @@ impl Accounts {
         let lines = gtk::Overlay::new();
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         lines.set_child(Some(&scrolled.child(&self.list).build()));
-        self.none.set_can_target(false);
-        lines.add_overlay(&self.none);
+        lines.add_overlay(&super::empty_state("avatar-default-symbolic", &self.none));
         self.page.append(&lines);
         let name = gtk::accessible::Property::Label("Accounts");
         self.list.update_property(&[name]);
@@ -520,6 +524,10 @@ impl Accounts {
         self.link_fields
             .set_visible(matches!(purpose, Purpose::AddCalendar));
         self.go.set_label(go);
+        self.go.set_css_classes(match purpose {
+            Purpose::Add | Purpose::AddCalendar => &["main"],
+            Purpose::Remove(_) | Purpose::RemoveCalendar(_) => &["remove"],
+        });
         self.purpose.replace(purpose);
     }
 
@@ -637,11 +645,23 @@ impl Window {
             let page = &this.accounts;
             page.list.remove_all();
             page.none.set_visible(all.is_empty());
-            let lines = all.into_iter().filter_map(|who| {
-                let row = row_of(&who.name(), "", &who.name());
+            let lines = all.into_iter().map(|who| {
+                let name = who.name();
+                let title = label("title-line");
+                title.set_text(&name);
+                let state = gtk::Label::builder()
+                    .css_classes(["quiet"])
+                    .xalign(0.0)
+                    .wrap(true)
+                    .build();
+                let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                details.add_css_class("account-details");
+                details.append(&title);
+                details.append(&state);
+                let row = gtk::ListBoxRow::builder().child(&details).build();
+                row.update_property(&[gtk::accessible::Property::Label(&name)]);
                 page.list.append(&row);
-                let state = row.child()?.last_child().and_downcast()?;
-                Some(Line { who, state, row })
+                Line { who, state, row }
             });
             let lines = lines.collect();
             page.lines.replace(lines);

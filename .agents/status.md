@@ -167,3 +167,7 @@ Aether locked before the suspend and was up to date 10 s after the unlock. A sta
 ## The calendar, for reading • 2026-12-30
 
 Steps 1 and 2 of the [calendar](design/calendar.md#built) are built ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). Aether reads a calendar from its secret link every 30 minutes, keeps the events as the server sent them, and lists the next 30 days on the page **Calendar**. Nothing can be changed there. The dates of repeating events are calculated by own code, which was compared with `python-dateutil` in 35,000 cases. The profile is now v11. All of it was built in the cloud, with invented calendars. It is on the branch `calendar`, was never built as a package and never saw a real link.
+
+## GTK window • 2026-12-30
+
+The calendar reached the laptop in [T88](logs/index.md#t88--rollout-of-the-calendar). The [window redesign](design/user-interface.md#the-look) in [T89](logs/index.md#t89--a-clearer-window) is in source only. It keeps the dark two-pane layout and existing commands. The inbox now shows local sender initials, the reader wraps long subjects, and the toolbar and message rows adapt to the space beside the sidebar. The daemon, profile and installed package are unchanged.

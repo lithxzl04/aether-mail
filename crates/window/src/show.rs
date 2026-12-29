@@ -2,6 +2,17 @@
 use aether_ipc::{Attachment, State};
 use gtk4::glib::{DateTime, format_size};
 
+/// Keep the same monogram in the list and reader, even when uppercasing expands a letter.
+pub fn initials(sender: &str) -> String {
+    sender
+        .split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect()
+}
+
 /// The time today, the day this year, or the full date. `received` is in seconds since 1970, and
 /// 0 means unknown.
 pub fn date(received: i64, now: &DateTime) -> String {
@@ -140,6 +151,15 @@ pub fn attachments(all: &[Attachment]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initials_fit_two_characters() {
+        assert_eq!(initials("  юрий  Weiß Jr"), "ЮW");
+        assert_eq!(initials("山田 花子"), "山花");
+        assert_eq!(initials("ß abc"), "SS");
+        assert_eq!(initials("alice@example.test"), "A");
+        assert_eq!(initials(""), "");
+    }
 
     #[test]
     fn attachments_fit_in_a_line() {

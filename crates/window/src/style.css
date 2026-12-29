@@ -1,93 +1,145 @@
-/* Flat and dark. Everything below uses only these names. */
-@define-color surface #101113;
-@define-color raised #17181b;
-@define-color line #292c31;
-@define-color text #e8eaed;
-@define-color quiet #a2a7b1;
-@define-color accent #91b8ff;
-@define-color on-accent #0b1526;
-@define-color second #83d7c1;
-@define-color star #edbf78;
-@define-color error #ff7b72;
+/* The sidebar recedes behind the reading surface. */
+@define-color rail #101217;
+@define-color surface #16191f;
+@define-color raised #20242c;
+@define-color line #303641;
+@define-color text #f0f3f9;
+@define-color quiet #a2adbf;
+@define-color accent #93baff;
+@define-color on-accent #101d35;
+@define-color second #8ed5c7;
+@define-color star #ffcc75;
+@define-color error #ff918c;
 
 window, listview, list, textview, textview text { background: @surface; color: @text; }
-list row { min-height: 34px; padding: 0 12px; border-radius: 0; }
-/* The line itself has the space at its sides, so that a click there counts too. */
-listview row { padding: 0; border-radius: 0; }
-listview .mail-row { min-height: 38px; padding: 0 16px; border-bottom: 1px solid alpha(@line,0.65); }
-listview row:hover, list row:hover { background: @raised; }
-listview row:selected, list row:selected { background: alpha(@accent, 0.14); color: @text; box-shadow: inset 3px 0 @accent; }
-listview row:focus-visible, list row:focus-visible { outline: 1px solid alpha(@accent, 0.6); outline-offset: -1px; }
-/* What was read steps back. */
-listview .sender, listview .title-line { color: mix(@quiet,@text,0.22); }
-.unread, listview .unread { color: @text; font-weight: bold; }
-.quiet, .hints, listview .quiet.unread { color: @quiet; }
-listview row:selected .sender, listview row:selected .title-line { color: @text; }
-listview label.star { color: alpha(@quiet, 0.72); font-weight: normal; }
-listview label.star.starred { color: @star; }
-.letter { padding: 6px 0; }
-
-.side { background: @raised; padding: 10px 12px; border-right: 1px solid @line; }
-.side list, .side list row { background: none; }
-.side list row { min-height: 34px; padding: 0 10px; border-radius: 6px; }
-.side list row:hover { background: alpha(@text, 0.05); }
-.side list row:selected { background: alpha(@accent, 0.18); box-shadow: none; }
-.side image { color: @quiet; }
-.side row:selected image { color: @accent; }
-.brand { padding: 2px 6px 10px; font-size: 1.3em; font-weight: bold; }
-.side button.main { margin: 0 1px 12px; min-height: 28px; }
-.side .quiet { font-size: 0.84em; }
-.group { color: @quiet; font-size: 0.78em; font-weight: bold; letter-spacing: 1px; padding: 18px 10px 6px; }
-.badge, .dot { color: @accent; font-weight: bold; }
-.dot { font-size: 0.65em; }
-.identity { color: @quiet; font-size: 0.9em; }
-.second { color: @second; }
-listview grid { padding: 6px 0; }
-.received-by { font-size: 0.95em; color: @quiet; }
-.header .sender { font-weight: bold; }
-.fields label { color: @quiet; }
-.fields entry { background: @surface; border-width: 0 0 1px; border-radius: 0; }
-.fields .subject-entry { font-size: 1.12em; font-weight: bold; }
-.bar menubutton > button { background: none; border-color: transparent; }
-.bar menubutton > button:hover { background: @line; }
-
-.bar { padding: 10px 14px; min-height: 36px; border-bottom: 1px solid @line; }
-.bar .apart { margin-left: 14px; }
-.heading { font-weight: bold; font-size: 1.25em; padding: 0 4px; }
-.hints.said { color: @text; }
-.notice { background: @raised; border-top: 1px solid @line; padding: 6px 16px; }
-.header { padding: 24px 24px 18px; border-bottom: 1px solid @line; }
-.about { padding: 14px 24px 0 24px; color: @accent; }
-.subject { font-size: 1.55em; font-weight: bold; }
-.title { font-size: 1.4em; font-weight: bold; }
+.quiet, .hints { color: @quiet; }
+.title, .heading, .subject { font-weight: 700; letter-spacing: -0.45px; }
+.title, .heading { font-size: 1.4em; }
+.subject { font-size: 1.65em; }
 .error { color: @error; }
-.form { padding: 24px 16px; min-width: 400px; }
-.keys { padding: 18px; }
-.keys > flowboxchild { padding: 6px 12px 18px 12px; }
-textview { padding: 18px 24px; font-size: 1.08em; }
-
-entry, passwordentry { background: @raised; color: @text; min-height: 32px; border: 1px solid @line; box-shadow: none; }
-entry:focus-within, passwordentry:focus-within { outline: 2px solid @accent; }
-button { background: @raised; color: @text; min-height: 24px; padding: 3px 12px; border: 1px solid @line; border-radius: 6px; box-shadow: none; }
-button:hover { background: @line; }
-button:active { background: alpha(@accent, 0.3); }
-button:focus-visible { outline: 2px solid @accent; }
-button.main { background: @accent; border-color: @accent; color: @on-accent; font-weight: bold; }
-button.main:hover { background: shade(@accent, 1.08); }
-/* With an icon instead of words they need no frame. */
+entry, passwordentry, button { box-shadow: none; border: 1px solid @line; border-radius: 8px; }
+entry, passwordentry { background: @rail; color: @text; min-height: 34px; }
+entry placeholder, passwordentry placeholder { color: @quiet; opacity: 1; }
+entry:focus-within, passwordentry:focus-within, button:focus-visible { outline: 2px solid @accent; }
+button { background: @raised; color: @text; min-height: 26px; padding: 3px 12px; }
 button.image-button { padding: 3px 7px; }
-button.image-button:not(.main) { background: none; border-color: transparent; color: @quiet; }
-button.image-button:not(.main):hover { background: @line; color: @text; }
-dropdown > button { background: none; }
-popover > contents { background: @raised; color: @text; border: 1px solid @line; }
-check, radio { background: @raised; border: 1px solid @quiet; }
+button.image-button:not(.main), .footer button, .actions button {
+  background: none; border-color: transparent; color: mix(@quiet,@text,0.45);
+}
+button:hover, button.image-button:not(.main):hover, .footer button:hover, .actions button:hover {
+  background: @line; color: @text;
+}
+button:active { background: alpha(@accent,0.28); }
+button.main {
+  background: linear-gradient(120deg, shade(@accent,1.08), @accent);
+  color: @on-accent; font-weight: 700; border-color: alpha(@text,0.15);
+}
+button.main:hover { background: shade(@accent,1.12); }
+button.main:active { background: shade(@accent,0.92); }
+button.remove { color: @error; border-color: alpha(@error,0.4); }
+button:disabled { opacity: 0.55; }
+check, radio { background: @rail; border: 1px solid @quiet; }
 check:checked, radio:checked { background: @accent; color: @on-accent; }
+popover > contents { background: @raised; color: @text; border: 1px solid @line; border-radius: 12px; }
+popover listview { background: @raised; }
+popover listview row { padding: 6px 10px; border-radius: 6px; }
+popover listview row:hover { background: @line; }
+.keycap {
+  background: alpha(@text,0.045); border: 1px solid alpha(@quiet,0.2); border-radius: 5px;
+  padding: 1px 5px; color: @quiet; font-size: 0.82em; font-weight: 500;
+}
 
-/* The name of the day stands inside the first line of it, over its whole width. */
-.days row { padding: 0; min-height: 0; }
-.days .event-row { min-height: 34px; padding: 0 16px; border-bottom: 1px solid alpha(@line,0.65); }
-.day { background: @raised; color: @quiet; padding: 8px 20px; font-weight: bold; font-size: 0.86em; border-bottom: 1px solid @line; }
-.initials { min-width: 38px; min-height: 38px; background: alpha(@accent,0.2); color: @accent; border-radius: 50%; font-weight: bold; }
+/* Navigation */
+.side { background: @rail; padding: 0 14px 10px; border-right: 1px solid @line; }
+.brand { min-height: 58px; padding: 0 6px; font-size: 1.4em; font-weight: 700; letter-spacing: -0.5px; }
+.side button.main { min-height: 32px; margin-bottom: 10px; border-radius: 10px; }
 .side button.main image { color: @on-accent; }
-.side list row.active-account { background: alpha(@accent,0.08); }
-.side list row.active-account:selected { background: alpha(@accent,0.2); }
+.side button.main .keycap { color: @on-accent; background: alpha(@text,0.12); border-color: alpha(@on-accent,0.3); }
+.side list, .side list row { background: none; }
+.side list row {
+  min-height: 36px; padding: 0 10px; border-radius: 8px; border: none;
+  color: mix(@quiet,@text,0.7); box-shadow: none;
+}
+.side image { color: @quiet; }
+.side list row.active-account { background: alpha(@text,0.045); }
+.side list row:hover { background: alpha(@text,0.08); color: @text; }
+.side list row:selected { background: alpha(@accent,0.16); color: @accent; font-weight: 600; box-shadow: none; }
+.side row:selected image, .side row:selected .keycap, .side .badge { color: @accent; }
+.side .account .title-line { font-size: 0.92em; }
+.side .badge { font-weight: 700; }
+.side .badge.second, .identity.second { color: @second; }
+.group { padding: 18px 10px 6px; color: @quiet; font-size: 0.74em; font-weight: 700; letter-spacing: 1.3px; }
+.footer { border-top: 1px solid @line; padding-top: 10px; }
+.footer button { padding: 3px 6px; }
+.side:disabled { opacity: 0.6; }
+
+/* Page toolbar */
+.bar { padding: 10px 20px; min-height: 43px; border-bottom: 1px solid @line; }
+.bar .apart { margin-left: 10px; }
+.heading { padding: 0 4px; }
+.caption { padding: 0 4px; color: @quiet; font-size: 0.88em; }
+.count { color: @accent; background: alpha(@accent,0.12); border-radius: 12px; padding: 3px 9px; font-size: 0.86em; font-weight: 600; }
+.bar dropdown > button { margin-right: 10px; font-size: 0.92em; }
+.actions button { padding: 4px 10px; }
+.actions image { color: @quiet; }
+
+/* Keep the entire line clickable. A day heading belongs to the first row below it. */
+list row { min-height: 44px; padding: 0 24px; border-bottom: 1px solid alpha(@line,0.6); border-radius: 0; }
+listview row, .days row { padding: 0; min-height: 0; border: none; border-radius: 0; }
+listview .mail-row, .days .event-row { min-height: 45px; padding: 0 22px 0 14px; border-bottom: 1px solid alpha(@line,0.58); }
+listview row:hover, list row:hover { background: @raised; }
+listview row:selected, list row:selected { background: alpha(@accent,0.14); color: @text; box-shadow: inset 3px 0 @accent; }
+listview row:focus-visible, list row:focus-visible { outline: 1px solid @accent; outline-offset: -1px; }
+.day { padding: 9px 24px; background: mix(@surface,@raised,0.6); border-bottom: 1px solid @line; color: @quiet; font-size: 0.86em; font-weight: 600; }
+listview grid { padding: 6px 0; }
+listview .sender { color: mix(@quiet,@text,0.48); font-weight: 500; margin-right: 8px; }
+listview .title-line { color: mix(@quiet,@text,0.25); }
+.unread, listview .unread { color: @text; font-weight: 650; }
+listview row:selected .sender, listview row:selected .title-line { color: @text; }
+listview .star { color: alpha(@quiet,0.75); font-size: 1.15em; }
+listview .star:hover { color: @text; }
+listview .star.starred { color: @star; }
+.dot { color: @accent; font-size: 0.63em; }
+.identity, listview .quiet { color: @quiet; font-size: 0.91em; font-variant-numeric: tabular-nums; }
+.initials {
+  min-width: 42px; min-height: 42px; border-radius: 50%; font-weight: 650;
+  color: mix(@accent,@text,0.4); background: alpha(@accent,0.18);
+}
+listview .initials { min-width: 30px; min-height: 30px; font-size: 0.8em; color: mix(@accent,@text,0.5); }
+listview .initials:not(.unread) { background: alpha(@quiet,0.12); color: mix(@quiet,@text,0.35); }
+.days .event-row { padding-left: 24px; }
+.slot { color: @accent; font-size: 0.94em; font-variant-numeric: tabular-nums; }
+.letter { padding: 10px 0; }
+.account-details { padding: 12px 0; }
+.account-details .title-line { font-weight: 600; }
+.account-details .quiet { font-size: 0.93em; }
+.empty { padding: 24px; }
+.empty image { color: @accent; padding: 16px; background: alpha(@accent,0.1); border-radius: 20px; }
+.empty label { font-size: 1.1em; font-weight: 500; color: mix(@quiet,@text,0.65); }
+
+/* Reading and writing */
+.header { padding: 30px 24px 22px; border-bottom: 1px solid @line; }
+.header .sender { font-weight: 600; }
+.received-by, .header .quiet { font-size: 0.92em; color: @quiet; }
+.header .attachments { background: @raised; padding: 10px 12px; border-radius: 8px; color: @text; }
+textview { padding: 22px 24px; font-size: 1.08em; }
+.fields { padding-top: 20px; padding-bottom: 12px; }
+.fields > label { color: @quiet; font-size: 0.92em; }
+.fields entry { background: @surface; border-width: 0 0 1px; border-radius: 0; min-height: 36px; }
+.fields entry:focus-within { outline: none; border-color: @accent; background: alpha(@accent,0.05); }
+.fields .subject-entry { font-size: 1.15em; font-weight: 600; }
+.fields .error { color: @error; }
+.about { padding: 14px 24px 0; color: @accent; }
+.hints.said { color: @text; }
+.notice { background: @raised; border-top: 1px solid @line; padding: 8px 18px; }
+.notice button { background: alpha(@accent,0.12); color: @accent; }
+.notice button:hover { background: alpha(@accent,0.22); }
+
+.unlock { padding: 32px; background: @raised; border: 1px solid @line; border-radius: 22px; box-shadow: 0 12px 36px alpha(black,0.2); }
+.unlock .title { margin-bottom: 8px; }
+.unlock entry, .unlock passwordentry { min-height: 42px; }
+.unlock button.main { min-height: 34px; }
+.form { padding: 24px 16px; min-width: 400px; }
+.keys { padding: 12px; }
+.keys > flowboxchild { padding: 12px 14px 20px; }
+.keys .unread { color: @accent; font-size: 1.08em; margin-bottom: 8px; }

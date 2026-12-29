@@ -113,7 +113,7 @@ fn row(
     let when = show::slot(date.start, date.end, date.whole, now);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.add_css_class("event-row");
-    let time = label("quiet");
+    let time = label("slot");
     time.set_text(&when);
     time.set_width_request(TIMES);
     let name = label("title-line");
@@ -172,9 +172,7 @@ impl Calendar {
         let lines = gtk::Overlay::new();
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         lines.set_child(Some(&scrolled.child(&new.list).build()));
-        new.none.set_can_target(false);
-        new.none.set_wrap(true);
-        lines.add_overlay(&new.none);
+        lines.add_overlay(&super::empty_state("x-office-calendar-symbolic", &new.none));
         new.page.append(&new.about);
         new.page.append(&lines);
         new.list.add_css_class("days");
@@ -244,7 +242,7 @@ impl Calendar {
                 }
                 let mut feeds = days.calendars.iter();
                 self.none.set_text(&match feeds.len() {
-                    0 => "No calendar yet. Press a to add one from its secret link.".into(),
+                    0 => "No calendar yet\nPress A to add a calendar from its secret link.".into(),
                     _ if feeds.any(|feed| feed.checked.is_some()) => {
                         format!("Nothing in the next {COMING} days")
                     }

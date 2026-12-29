@@ -20,6 +20,8 @@ All application work requires explicit implementation approval. IDs refer to pre
 
 **J • GTK redesign** — The [window](design/user-interface.md#the-look) implements the [reviewed mockups](design/mail-preview.html) with direct account selection and optional metadata. Follow up on the cost of unread totals on large mailboxes and test with Orca.
 
+**J • GTK refresh** — [T89](logs/index.md#t89--a-clearer-window) updates the inbox, reader, composer, calendar, account pages and shortcuts within ADR-0028. The HTML preview above records the earlier design.
+
 **J • Attached images** — [ADR-0029](decisions/ADR-0029-attached-images.md) adds a bounded PNG/JPEG preview for `img src` references after a reader action. Since T83 they appear without an action. [T70](logs/index.md#t70--show-attached-images)
 
 **J • Dark mail** — Designed mail is darkened, and nothing is white on white any more ([ADR-0032](decisions/ADR-0032-dark-mail.md), T81). Repeat its trial with every new WebKit.

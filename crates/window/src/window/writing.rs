@@ -151,10 +151,12 @@ impl Writing {
             page: gtk::Box::new(gtk::Orientation::Vertical, 0),
             from: gtk::DropDown::from_strings(&[]),
             accounts: RefCell::default(),
-            to: gtk::Entry::new(),
+            to: gtk::Entry::builder().placeholder_text("Recipients").build(),
             cc: gtk::Entry::new(),
             bcc: gtk::Entry::new(),
-            subject: gtk::Entry::new(),
+            subject: gtk::Entry::builder()
+                .placeholder_text("Add a subject")
+                .build(),
             about: gtk::Label::builder()
                 .css_classes(["about"])
                 .wrap(true)
@@ -172,6 +174,8 @@ impl Writing {
                 // It leads to the next field, as everywhere else.
                 .accepts_tab(false)
                 .wrap_mode(gtk::WrapMode::WordChar)
+                .pixels_inside_wrap(4)
+                .pixels_below_lines(2)
                 .build(),
             state: label("quiet"),
             thread: RefCell::default(),

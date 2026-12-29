@@ -61,7 +61,7 @@ const NARROW: i32 = 800;
 /// Below this one the buttons need a line of their own.
 const CRAMPED: i32 = 660;
 /// How wide the mailboxes are, and how wide a line of text may get.
-const SIDE: i32 = 232;
+const SIDE: i32 = 256;
 const LINE: i32 = 840;
 /// The name above the drafts and the outbox. GTK names a row after its class if nobody else does.
 const OWN: &str = "On this device";
@@ -153,6 +153,7 @@ pub struct Window {
     sorter: gtk::DropDown,
     /// The name of the page.
     heading: gtk::Label,
+    account: gtk::Label,
     count: gtk::Label,
     empty: gtk::Label,
     list: gtk::ListView,
@@ -310,6 +311,27 @@ fn row_of(name: &str, more: &str, spoken: &str) -> gtk::ListBoxRow {
     row
 }
 
+/// The message owns visibility, including while we wait for the first answer.
+fn empty_state(names: &str, message: &gtk::Label) -> gtk::Box {
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    panel.add_css_class("empty");
+    panel.set_valign(gtk::Align::Center);
+    panel.set_can_target(false);
+    if let Some(image) = icon(names) {
+        image.set_pixel_size(32);
+        image.set_halign(gtk::Align::Center);
+        panel.append(&image);
+    }
+    message.set_wrap(true);
+    message.set_justify(gtk::Justification::Center);
+    panel.append(message);
+    message
+        .bind_property("visible", &panel, "visible")
+        .sync_create()
+        .build();
+    panel
+}
+
 /// The first of these icons that the user's theme has.
 fn icon(names: &str) -> Option<gtk::Image> {
     let theme = gtk::IconTheme::for_display(&gdk::Display::default()?);
@@ -332,6 +354,26 @@ fn face(button: &gtk::Button, name: &str, image: &str, key: &str) {
             button.set_tooltip_text(Some(key));
         }
     }
+}
+
+/// A full label with the shortcut at the far end.
+fn action(button: &gtk::Button, name: &str, image: &str, key: &str) {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    if let Some(image) = icon(image) {
+        line.append(&image);
+    }
+    let title = gtk::Label::new(Some(name));
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    line.append(&title);
+    if !key.is_empty() {
+        let key = gtk::Label::new(Some(key));
+        key.add_css_class("keycap");
+        key.set_valign(gtk::Align::Center);
+        line.append(&key);
+    }
+    button.set_child(Some(&line));
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
 }
 
 fn marker(number: usize) -> &'static str {
@@ -399,6 +441,16 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
         ),
     };
     let row = row_of(&name, &count, &spoken);
+    if !count.is_empty()
+        && let Some(key) = row.child().and_then(|line| line.last_child())
+    {
+        key.set_valign(gtk::Align::Center);
+        key.add_css_class(if matches!(line, Line::Drafts | Line::Outbox) {
+            "badge"
+        } else {
+            "keycap"
+        });
+    }
     if let (Some(line), Some(image)) = (row.child().and_downcast::<gtk::Box>(), icon(image)) {
         line.prepend(&image);
     }
@@ -418,6 +470,10 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
             row.add_css_class("account");
             row.set_tooltip_text(Some(address));
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                line.set_spacing(7);
+                if let Some(address) = line.first_child().and_downcast::<gtk::Label>() {
+                    address.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                }
                 let badge = label("badge");
                 badge.set_text(marker(*number));
                 if *number == 2 {
@@ -471,9 +527,9 @@ fn now() -> Option<glib::DateTime> {
 
 /// The star is the only separate click target. Both layouts reuse the same labels.
 fn line() -> gtk::Box {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let star = label("star");
-    star.set_width_request(22);
+    star.set_width_request(28);
     star.set_xalign(0.5);
     line.append(&star);
     let grid = gtk::Grid::builder()
@@ -481,23 +537,40 @@ fn line() -> gtk::Box {
         .column_spacing(10)
         .valign(gtk::Align::Center)
         .build();
-    for (i, class) in (0..).zip(["dot", "sender", "title-line", "identity", "quiet"]) {
+    for (i, class) in [
+        (0, "dot"),
+        (1, "initials"),
+        (2, "sender"),
+        (3, "title-line"),
+        (5, "identity"),
+        (6, "quiet"),
+    ] {
         let text = label(class);
         text.set_single_line_mode(true);
         text.set_max_width_chars(1);
-        if i == 4 {
+        if i == 1 {
+            text.set_xalign(0.5);
+            text.set_valign(gtk::Align::Center);
+            text.set_max_width_chars(2);
+        } else if i == 3 {
+            // The initials span both rows. In the wide layout the subject gets all that height.
+            text.set_vexpand(true);
+        } else if i == 5 {
+            text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        } else if i == 6 {
             text.set_xalign(1.0);
         }
-        grid.attach(&text, if i >= 3 { i + 1 } else { i }, 0, 1, 1);
+        grid.attach(&text, i, 0, 1, if i <= 1 { 2 } else { 1 });
     }
     let below = label("title-line");
+    below.set_margin_top(3);
     below.set_single_line_mode(true);
-    grid.attach(&below, 1, 1, 5, 1);
+    grid.attach(&below, 2, 1, 5, 1);
     let clip = icon("mail-attachment-symbolic")
         .unwrap_or_else(|| gtk::Image::from_icon_name("document-symbolic"));
     clip.set_tooltip_text(Some("Attachments"));
     clip.add_css_class("quiet");
-    grid.attach(&clip, 3, 0, 1, 1);
+    grid.attach(&clip, 4, 0, 1, 1);
     line.append(&grid);
     line
 }
@@ -559,7 +632,7 @@ impl Window {
                 .build(),
             again: gtk::Button::builder()
                 .label("Try again")
-                .halign(gtk::Align::Center)
+                .css_classes(["main"])
                 .build(),
             problem: gtk::Label::builder()
                 .css_classes(["error"])
@@ -574,7 +647,8 @@ impl Window {
             view: RefCell::new(View::inboxes()),
             sorter: gtk::DropDown::from_strings(&SORTS.map(|(_, name)| name)),
             heading: label("heading"),
-            count: label("quiet"),
+            account: label("caption"),
+            count: label("count"),
             empty: gtk::Label::builder()
                 .css_classes(["quiet"])
                 .label("No mail here")
@@ -594,6 +668,8 @@ impl Window {
                 .editable(false)
                 .cursor_visible(false)
                 .wrap_mode(gtk::WrapMode::WordChar)
+                .pixels_inside_wrap(4)
+                .pixels_below_lines(2)
                 .build(),
             scrolled: gtk::ScrolledWindow::builder().vexpand(true).build(),
             message: gtk::Box::new(gtk::Orientation::Vertical, 0),
@@ -619,7 +695,7 @@ impl Window {
                 .halign(gtk::Align::End)
                 .build(),
             more: gtk::MenuButton::builder()
-                .label("•••")
+                .icon_name("view-more-symbolic")
                 .tooltip_text("More actions")
                 .build(),
             buttons: RefCell::default(),
@@ -659,16 +735,19 @@ impl Window {
     }
 
     fn arrange(&self) {
-        let start = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let start = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        start.add_css_class("unlock");
         start.set_valign(gtk::Align::Center);
         start.set_halign(gtk::Align::Center);
-        start.set_width_request(360);
+        start.set_width_request(392);
         let name = self
             .window
             .application()
             .and_then(|app| app.application_id());
-        if let Some(image) = icon(name.as_deref().unwrap_or_default()) {
-            image.set_pixel_size(96);
+        if let Some(image) =
+            icon(name.as_deref().unwrap_or_default()).or_else(|| icon("mail-unread-symbolic"))
+        {
+            image.set_pixel_size(76);
             start.append(&image);
         }
         start.append(&self.title);
@@ -701,6 +780,7 @@ impl Window {
         let [write, accounts, keys, lock] = &self.side_buttons;
         write.add_css_class("main");
         let below = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        below.add_css_class("footer");
         for button in [accounts, keys, lock] {
             button.set_hexpand(true);
             below.append(button);
@@ -710,7 +790,7 @@ impl Window {
         let brand = gtk::Box::new(gtk::Orientation::Horizontal, 9);
         brand.add_css_class("brand");
         if let Some(logo) = icon("io.github.lithxzl04.Aether mail-unread-symbolic") {
-            logo.set_pixel_size(26);
+            logo.set_pixel_size(32);
             brand.append(&logo);
         }
         brand.append(&gtk::Label::new(Some("Aether")));
@@ -721,11 +801,9 @@ impl Window {
         self.side.append(&below);
         let mail = gtk::Overlay::new();
         mail.set_child(Some(&scrolled().child(&self.list).build()));
-        self.empty.set_valign(gtk::Align::Center);
-        self.empty.set_can_target(false);
-        mail.add_overlay(&self.empty);
+        mail.add_overlay(&empty_state(View::inboxes().icon(), &self.empty));
 
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 16);
         header.add_css_class("header");
         let whom = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         self.sender.set_hexpand(true);
@@ -739,10 +817,14 @@ impl Window {
         self.details.append(&by);
         self.details.append(&self.date);
         whom.append(&self.details);
+        self.subject.set_wrap(true);
+        self.subject.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        self.subject.set_lines(3);
         header.append(&self.subject);
         header.append(&whom);
 
         header.append(&self.attached);
+        self.attached.add_css_class("attachments");
         self.attached.set_wrap(true);
         self.attached.set_lines(3);
         self.about.set_wrap(true);
@@ -768,15 +850,26 @@ impl Window {
         // Or the widest page would set how narrow the window can be.
         self.pages.set_hhomogeneous(false);
         self.bar.add_css_class("bar");
+        self.lead.set_valign(gtk::Align::Center);
+        self.acts.set_valign(gtk::Align::Center);
         self.count.set_hexpand(true);
+        self.count.set_halign(gtk::Align::Start);
+        self.count.set_valign(gtk::Align::Center);
         self.sorter.set_valign(gtk::Align::Center);
         self.sorter
             .update_property(&[gtk::accessible::Property::Label("Order of the list")]);
         let place = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         place.append(&self.lead);
         place.set_hexpand(true);
-        place.append(&self.heading);
-        place.append(&self.count);
+        let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        title.append(&self.heading);
+        title.append(&self.count);
+        let context = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        context.set_valign(gtk::Align::Center);
+        context.set_hexpand(true);
+        context.append(&title);
+        context.append(&self.account);
+        place.append(&context);
         place.append(&self.sorter);
         self.bar.append(&place);
         self.bar.append(&self.acts);
@@ -967,28 +1060,18 @@ impl Window {
             }
         });
         let [write, accounts, keys, lock] = &self.side_buttons;
-        let compose = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        if let Some(image) = icon("document-edit-symbolic mail-message-new-symbolic") {
-            compose.append(&image);
-        }
-        let title = label("compose");
-        title.set_text(WRITE);
-        title.set_hexpand(true);
-        compose.append(&title);
-        compose.append(&gtk::Label::new(Some("C")));
-        write.set_child(Some(&compose));
-        write.update_property(&[gtk::accessible::Property::Label(WRITE)]);
+        action(
+            write,
+            WRITE,
+            "document-edit-symbolic mail-message-new-symbolic",
+            "C",
+        );
         write.set_tooltip_text(Some("C"));
         face(&self.side_back, "Back", "go-previous-symbolic", "H");
         self.side_back.set_hexpand(true);
         self.side_back.set_halign(gtk::Align::End);
-        face(
-            accounts,
-            "Accounts",
-            "avatar-default-symbolic",
-            "A in the mailboxes",
-        );
-        accounts.set_label("Accounts");
+        action(accounts, "Accounts", "avatar-default-symbolic", "");
+        accounts.set_tooltip_text(Some("A in the mailboxes"));
         face(keys, "All keys", "input-keyboard-symbolic", "?");
         face(lock, "Lock", "system-lock-screen-symbolic", "Ctrl+L");
         self.press(&self.side_back, |w| w.leave_mailboxes());
@@ -1022,6 +1105,10 @@ impl Window {
         }
         self.window.add_controller(keys);
         let menu = gtk::Popover::new();
+        menu.add_css_class("actions");
+        if icon("view-more-symbolic").is_none() {
+            self.more.set_label("More");
+        }
         let options = gtk::Box::new(gtk::Orientation::Vertical, 2);
         menu.set_child(Some(&options));
         self.more.set_popover(Some(&menu));
@@ -1043,7 +1130,7 @@ impl Window {
                 _ => false,
             };
             if overflow {
-                button.set_label(&format!("{}    {key}", command.button));
+                action(&button, command.button, command.icon, &key);
                 let menu = menu.downgrade();
                 button.connect_clicked(move |_| {
                     if let Some(menu) = menu.upgrade() {
@@ -1149,12 +1236,12 @@ impl Window {
             self.show_side();
             self.show_bar();
         }
-        self.bar.set_orientation(match width < CRAMPED {
+        let room = if narrow { width } else { width - SIDE };
+        self.bar.set_orientation(match room < CRAMPED {
             true => gtk::Orientation::Vertical,
             false => gtk::Orientation::Horizontal,
         });
-        let room = if narrow { width } else { width - SIDE };
-        let compact = room < 650;
+        let compact = room < 760;
         if self.compact.replace(compact) != compact {
             self.details.set_orientation(if compact {
                 gtk::Orientation::Vertical
@@ -1255,12 +1342,18 @@ impl Window {
             let works = place.is_some_and(|place| command.works(place, view.role.as_deref()));
             button.set_visible(useful && works);
         }
-        self.heading.set_hexpand(self.narrow.get());
+        let account = if place == Some(Place::List) {
+            &*view.account
+        } else {
+            ""
+        };
+        self.account.set_text(account);
+        self.account.set_visible(!account.is_empty());
         self.heading.set_text(&match place {
-            Some(Place::List) => view.title(),
+            Some(Place::List) => view.name.clone(),
             Some(Place::Accounts) => "Accounts".into(),
             Some(Place::Write) => "Compose".into(),
-            Some(Place::Drafts) => "Drafts on this computer".into(),
+            Some(Place::Drafts) => "Local drafts".into(),
             Some(Place::Outbox) => "Outbox".into(),
             Some(Place::Files) if self.asking.borrow().is_some() => {
                 "Attachments (asking the server)".into()
@@ -1272,10 +1365,17 @@ impl Window {
         });
         let more = matches!(place, Some(Place::List | Place::Message | Place::Write));
         self.more.set_visible(more);
-        self.count
-            .set_visible(place == Some(Place::List) && !self.narrow.get());
+        self.show_count();
         self.sorter.set_visible(place == Some(Place::List));
         self.bar.set_visible(place.is_some());
+    }
+
+    fn show_count(&self) {
+        self.count.set_visible(
+            self.place() == Some(Place::List)
+                && !self.narrow.get()
+                && !self.count.text().is_empty(),
+        );
     }
 
     /// Shows how far something is that is being saved, or nothing.
@@ -1308,7 +1408,8 @@ impl Window {
             lines.attach(&title, 0, 0, 2, 1);
             let commands = COMMANDS.iter().filter(|command| command.place == place);
             for (at, command) in (1..).zip(commands) {
-                let (key, does) = (label("quiet"), label("title-line"));
+                let (key, does) = (label("keycap"), label("title-line"));
+                key.set_halign(gtk::Align::Start);
                 key.set_text(&self.key(command).unwrap_or_default());
                 does.set_text(command.label);
                 lines.attach(&key, 0, at, 1, 1);
@@ -1348,6 +1449,7 @@ impl Window {
     fn start(&self, title: &str, problem: &str, locked: bool) {
         self.title.set_text(title);
         self.problem.set_text(problem);
+        self.problem.set_visible(!problem.is_empty());
         self.pass.set_visible(locked);
         self.pass.set_sensitive(true);
         self.again
@@ -1396,6 +1498,7 @@ impl Window {
         self.pass.set_text("");
         self.pass.set_sensitive(false);
         self.problem.set_text("");
+        self.problem.set_visible(false);
         self.title.set_text("Unlocking");
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -1551,6 +1654,7 @@ impl Window {
     fn show_order(&self, ids: Vec<i64>, unread: Option<usize>) {
         self.count
             .set_text(&unread.map(|n| format!("{n} unread")).unwrap_or_default());
+        self.show_count();
         let (old, at) = (self.order.ids(), self.selection.selected());
         let selected = self.order.id(at);
         let position = follow(&old, at as usize, &ids);
@@ -1928,6 +2032,7 @@ impl Window {
             .map(|(r, now)| show::date(r.received, &now))
             .unwrap_or_default();
         let sender = row.map_or("", |r| name(&r.sender));
+        let initials = show::initials(sender);
         let subject = row.map_or("", |r| match r.subject.trim() {
             "" => "(no subject)",
             _ => &r.subject,
@@ -1936,18 +2041,19 @@ impl Window {
         let unified = self.view.borrow().id.is_none();
         for (x, y, value, visible, width, grow) in [
             (0, 0, dot, true, 9, false),
-            (1, 0, sender, true, if compact { 0 } else { 164 }, compact),
-            (2, 0, subject, !compact, 0, true),
+            (1, 0, initials.as_str(), true, 30, false),
+            (2, 0, sender, true, if compact { 0 } else { 172 }, compact),
+            (3, 0, subject, !compact, 0, true),
             (
-                4,
+                5,
                 0,
                 account.as_str(),
                 unified,
-                if compact { 96 } else { 120 },
+                if compact { 156 } else { 176 },
                 false,
             ),
-            (5, 0, date.as_str(), true, 82, false),
-            (1, 1, subject, compact, 0, false),
+            (6, 0, date.as_str(), true, 76, false),
+            (2, 1, subject, compact, 0, false),
         ] {
             let Some(text) = grid.child_at(x, y).and_downcast::<gtk::Label>() else {
                 continue;
@@ -1956,12 +2062,12 @@ impl Window {
             text.set_width_request(width);
             text.set_hexpand(grow);
             text.set_text(if visible { value } else { "" });
-            if unread && (x == 1 || x == 2) {
+            if unread && (1..=3).contains(&x) {
                 text.add_css_class("unread");
             } else {
                 text.remove_css_class("unread");
             }
-            if x == 4 {
+            if x == 5 {
                 text.set_tooltip_text(visible.then_some(value));
                 if second {
                     text.add_css_class("second");
@@ -1971,7 +2077,7 @@ impl Window {
             }
         }
         let attached = row.is_some_and(|r| r.attached);
-        if let Some(clip) = grid.child_at(3, 0) {
+        if let Some(clip) = grid.child_at(4, 0) {
             clip.set_opacity(if attached { 1.0 } else { 0.0 });
             clip.set_can_target(attached);
             clip.set_visible(!compact || attached);
@@ -2319,14 +2425,7 @@ impl Window {
 
     fn show_message(&self, found: &Found) {
         let row = &found.row;
-        let initials: String = name(&row.sender)
-            .split_whitespace()
-            .take(2)
-            .filter_map(|w| w.chars().next())
-            .flat_map(char::to_uppercase)
-            .take(2)
-            .collect();
-        self.initials.set_text(&initials);
+        self.initials.set_text(&show::initials(name(&row.sender)));
         self.sender.set_text(&row.sender);
         self.sender.set_tooltip_text(Some(&row.sender));
         let (account, _) = self.identity(row.account);
