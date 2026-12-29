@@ -860,3 +860,17 @@ Not checked: the new version with real mail. The user unlocks it and looks.
 - **Tests in the cloud:** the format, Clippy for the whole workspace with the window, and the tests, 11 of them new. The unpatched WebKitGTK 2.54.3 of the pinned nixpkgs came ready-made, so the window was compiled there too. 286 of 287 passed at once. `what_the_editor_saves_comes_back` in the window failed in some runs and passed in others. The window was not changed.
 - **`cargo audit`** passes with two warnings: the known one about `chrono`, and that `field-offset` 0.3.7 was withdrawn by its author. That package comes with GTK and was here before.
 
+### T86 • Calendars from a link
+
+2026-12-30 • Step 2 of the [calendar](../design/calendar.md), approved with [T85](#t85--events-and-their-dates) and built in the cloud too. [What was built and what differs](../design/calendar.md#step-2--calendars-from-a-link--2026-12-30). Only invented calendars and local servers were used.
+
+- **Tests:** 299 and one ignored as before, 12 of them new and 11 from T85. In the last run of all at once 298 passed. `a_file_takes_turns_with_changes_and_texts` failed, as it did on the untouched `master` in the same container, and passed by itself. The editor test of T85 failed in one of two runs. Clippy for the whole workspace, the format and `cargo audit` pass, with the two warnings of T85.
+- **The real window and daemon** on an invisible screen (Xvfb) in the cloud, with an HTTPS server on the same computer: adding a calendar in the terminal and in the window, a bad link, a wrong certificate, the list, an open event, a window of 540 points, removing, a lock and an unlock. The names that a screen reader gets were read over AT-SPI. For that a changed copy of the daemon was used, which may ask this computer and needs no logind. The window was the real one.
+- **Without time zones on the system,** as in a build with Nix, the new tests pass too.
+- **Measured** with a full calendar of 4 MiB in a release build ([numbers](../design/calendar.md#step-2--calendars-from-a-link--2026-12-30)).
+- **Found in the real window:** it said "Nothing in the next 30 days" about a calendar that was never here.
+- **Found by reading the change again:** new mail built the list of dates again, and a screen reader would have read out the line each time.
+- **Mistakes of the trial:** its first certificate was one that no program accepts, which showed that the window says so, and a wrong key was pressed in the form.
+
+**To do on the laptop:** `nix build` and `nix flake check` were never run for this, because they would have compiled WebKitGTK. The window was compiled with GTK 4.24.1 and the unpatched WebKitGTK 2.54.3 of the pinned nixpkgs. The profile of the user becomes v11 with the first unlock of the new version, so a rollout keeps `aether-t83` for going back together with `profile.v10.db`.
+

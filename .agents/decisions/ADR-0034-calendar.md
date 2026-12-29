@@ -14,10 +14,18 @@
 
 Steps 3 to 7 are not approved.
 
+## Settled while building
+
+- **Adding and removing a calendar needs the passphrase,** in the terminal and in the window, like an account ([ADR-0025](ADR-0025-accounts-in-the-window.md)). The control socket has two more commands for it. Reading needs none.
+- **`aetherd serve` contacts no calendar server,** and `aetherd serve --sync` does, as for mail ([ADR-0011](ADR-0011-connections.md#syncing-is-off-by-default)).
+- **The rules for pictures hold for links too** ([ADR-0033](ADR-0033-remote-pictures.md)): HTTPS on the public internet, the usual port, no cookies, and a check after each redirect. A calendar server at home cannot be used this way.
+- **A calendar has at most 4 MiB,** as much as one answer over JMAP, and is downloaded every 30 minutes. Both numbers are judgments.
+
 ## Consequences
 
 - One package more is compiled in, `jiff` with its part `jiff-core`. It reads the time zones of the system, and Aether has no copy of its own.
 - An older Aether refuses a v11 profile. The copy of v10 stays for 7 days ([ADR-0014](ADR-0014-migration-copy.md)).
+- The server of a calendar learns when Aether runs and the user's internet address, every 30 minutes.
 - An event that repeats every second, or that Aether cannot read completely, is shown as far as possible and marked.
 
 Rollback: revert the commits, and go back to the copy of v10.

@@ -28,6 +28,8 @@ Two commands on `control.sock`, 5 to add and 6 to remove. The body has one value
 |5|passphrase, the account's password or token, and then the arguments of [`aetherd account add`](ipc.md), each on its own line|
 |6|passphrase, address|
 
+[Calendars](calendar.md#step-2--calendars-from-a-link--2026-12-30) are changed in the same way: 7 with passphrase, secret link and name, and 8 with passphrase and name.
+
 The body has at most 20 KiB. No value can contain a line break, because the profile refuses control characters.
 
 |Reply|Meaning|

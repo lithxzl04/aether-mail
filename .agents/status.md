@@ -163,3 +163,7 @@ Aether locked before the suspend and was up to date 10 s after the unlock. A sta
 ## Pictures from the internet • 2026-12-29
 
 [ADR-0033](decisions/ADR-0033-remote-pictures.md) is built ([T83](logs/index.md#t83--pictures-from-the-internet), [design](design/remote-pictures.md#built)). The daemon loads the pictures of a mail that is opened, so its sender learns that. The text does not wait for them. Invisible pictures and those in the spam folder are not loaded, and no address at home can be reached. A white logo on a dark bar can be seen in darkened mail. The user's Aether has it since [T84](logs/index.md#t84--rollout-of-the-pictures).
+
+## The calendar, for reading • 2026-12-30
+
+Steps 1 and 2 of the [calendar](design/calendar.md#built) are built ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). Aether reads a calendar from its secret link every 30 minutes, keeps the events as the server sent them, and lists the next 30 days on the page **Calendar**. Nothing can be changed there. The dates of repeating events are calculated by own code, which was compared with `python-dateutil` in 35,000 cases. The profile is now v11. All of it was built in the cloud, with invented calendars. It is on the branch `calendar`, was never built as a package and never saw a real link.

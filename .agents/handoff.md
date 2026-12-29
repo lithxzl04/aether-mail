@@ -2,14 +2,15 @@
 
 ## Start here
 
-**No task is in progress.** The user was asked about the calendar and said "Not now". What waits is [below](#what-waits-for-the-user).
+**The calendar waits for its check on the laptop.** Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is not in `master` and not rolled out. [What to check](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
 
 |What|State|
 |---|---|
 |The user's Aether|launcher and Gmail daemon run `aether-t83` (`/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`) since [T84](logs/index.md#t84--rollout-of-the-pictures). `aether-t81` is for going back. The profile is still v10|
 |New in it|the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
-|`master`|everything up to T84, with pull request 5, and the notes up to this handoff. Ask before the next push|
-|Tests|276 passed, one ignored, on the commit of the package. `nix build` takes about half an hour with them|
+|`master`|everything up to T84, with pull request 5. Ask before the next push|
+|Branch `calendar`|on top of `master`: T85 and T86 with these notes|
+|Tests|on `calendar`: 299 passed, one ignored, [two of them not in every run](logs/index.md#t86--calendars-from-a-link). On the commit of the user's package: 276 passed, one ignored. `nix build` takes about half an hour with them|
 
 **What an agent should know first:**
 
@@ -18,11 +19,23 @@
 - **A weak spot to expect:** dark logos without a background are hard to see on darkened mail. The user was told and may send a picture of one.
 - **Not heard yet from the user:** how the editor and the [mouse](design/user-interface.md#the-mouse) feel. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
+### The calendar on the laptop
+
+The cloud session could not do these:
+
+1. **`nix build` and `nix flake check`.** Check first with `--dry-run` that no `webkitgtk` is in the list. `flake.nix` was not changed. The window was only compiled and tried with the unpatched WebKitGTK 2.54.3.
+2. **The real window** with the package, on the invisible screen: the page **Calendar** (last line at the side), an open event, the form behind `a`, the calendars on the page **Accounts**, and the older trials, because the side has one line more and the accounts one button more.
+3. **A copy of a v10 profile** opened with the new version. The tests cover the migration with invented rows only.
+4. **The user's calendar,** if they want it. The user enters the link in Aether and never in a chat. An agent looks at the state and the number of events only, never at a title, and never prints the link. Then [what was not known](design/calendar.md#not-known) can be answered: how large and how fresh Google's link is. If the window says that it has more than 4 MB, `LARGEST` in [calendar.rs](../crates/daemon/src/calendar.rs) of the daemon is the number to raise, with the user's yes.
+5. **The text of RFC 5545,** which the cloud session could not open. §3.3.5, §3.3.10 and §3.8.5.3 decide whether the [four readings of K6](research/calendar.md#k6--the-dates-of-a-series--2026-12-30) are right.
+
+**Before a rollout:** the profile becomes v11 at the first unlock, and `aether-t83` refuses it then. Going back needs `profile.v10.db` in the place of `profile.db` and loses what came after. **Next** in the recommended order is step 5, the week view and reminders. It is not approved.
+
 ### What waits for the user
 
 Do not start these unasked:
 
-- **The calendar.** The [plan](design/calendar.md) has [the user's answers](design/calendar.md#answers) and a changed order: it is at Google, `jiff` and `roxmltree` may be added, every program may read it, and reminders while locked say only the time. **The yes to build is missing.** The offer was steps 1 and 2, up to a list of the coming days from Google's secret link. The user enters that link in Aether and never in a chat.
+- **The next steps of the calendar.** Steps 3 to 7 of the [plan](design/calendar.md) are not approved. The user's [answers](design/calendar.md#answers) hold: it is at Google, `roxmltree` may be added when CalDAV needs it, and reminders while locked say only the time.
 - **`All Mail` at Gmail,** which brings every mail twice. Leaving it out hides mail that was archived on the website. The advice was to leave it for now.
 - **WebKitGTK 2.54.6** ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs.
 - **Who owns the OAuth registration.** The user took an app password, because Aether is still in alpha. The calendar needs an answer before it can write at Google. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review.
@@ -32,6 +45,7 @@ Do not start these unasked:
 ### What was never checked
 
 - **At Gmail:** new mail after several hours of `IDLE`, a full scan, and why one short mail landed in Spam ([T68](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)). A later one did not. The comparison with Gmail's website was blocked by a second account in the profile, which is gone since 2026-12-29.
+- **Calendars:** a real link, and everything [above](#the-calendar-on-the-laptop).
 - **Everywhere:** a screen reader (Orca), JMAP at a real server, very large or animated pictures, and terminals other than `foot` and `kitty` for the editor.
 
 ### The Gmail account
@@ -51,6 +65,7 @@ Do not start these unasked:
 
 |Task|What|
 |---|---|
+|[T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)|A calendar that can be read, built in the cloud|
 |[T84](logs/index.md#t84--rollout-of-the-pictures)|Rollout of T83|
 |[T83](logs/index.md#t83--pictures-from-the-internet)|Pictures from the internet and attached ones, and dark bars that stay dark|
 |[T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail)|Rollout of T80 and T81|
@@ -62,7 +77,7 @@ Do not start these unasked:
 |[T70](logs/index.md#t70--show-attached-images) to [T72](logs/index.md#t72--resume-queued-changes-after-a-full-scan)|Attached pictures, the file picker, changes that wait during a full scan|
 |[T58 to T67](logs/index.md)|The mouse, accounts in the window, writing mail, new mail without the wait, the first real account, and the present look|
 
-Three tests that depend on timing [can fail](logs/index.md) on a busy computer.
+Three tests that depend on timing [can fail](logs/index.md) on a busy computer. In the cloud `what_the_editor_saves_comes_back` in the window failed in about half of the runs with the other tests of the window, and never by itself, on code that was not changed. The likely reason: it writes twice within one tick of the clock, and the second time is not seen.
 
 ### Trials of the window
 
@@ -96,7 +111,7 @@ The next migration has to treat its copy like [this one](design/migration-copy.m
 
 A scratch copy of the tree that uses the same `.cargo/config.toml` builds to the same file names as the repository. Touch the sources afterwards, or cargo may run the program from the copy.
 
-**Without the window,** for example in a cloud session: `--workspace --exclude aether-window` for clippy and the tests, with cargo, SQLCipher, D-Bus and pkg-config from the pinned nixpkgs and a build folder outside the repository. Run the tests as an ordinary user. As root `lock_disconnect_retry_and_restart` fails.
+**Without the window,** for example in a cloud session: `--workspace --exclude aether-window` for clippy and the tests, with cargo, SQLCipher, D-Bus and pkg-config from the pinned nixpkgs and a build folder outside the repository. Run the tests as an ordinary user. As root `lock_disconnect_retry_and_restart` fails. In [T85](logs/index.md#t85--events-and-their-dates) the window could be compiled and tried there too: a `mkShell` with the packages of `flake.nix`, but with `pkgs.webkitgtk_6_0` as it is, comes ready-made from cache.nixos.org (3.4 GB). `--dry-run` shows whether that is still so.
 
 When checking with Nix, confirm that the log is new and that the built source equals the tree. In steps 2 and 4 an old log looked like a new one, because zsh does not overwrite files with `>`.
 
