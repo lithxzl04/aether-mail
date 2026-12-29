@@ -547,7 +547,13 @@ fn line() -> gtk::Box {
     ] {
         let text = label(class);
         text.set_single_line_mode(true);
-        text.set_max_width_chars(1);
+        if i == 6 {
+            // Older messages show the full YYYY-MM-DD date in the current font.
+            text.set_width_chars(10);
+            text.set_xalign(1.0);
+        } else {
+            text.set_max_width_chars(1);
+        }
         if i == 1 {
             text.set_xalign(0.5);
             text.set_valign(gtk::Align::Center);
@@ -557,8 +563,6 @@ fn line() -> gtk::Box {
             text.set_vexpand(true);
         } else if i == 5 {
             text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        } else if i == 6 {
-            text.set_xalign(1.0);
         }
         grid.attach(&text, i, 0, 1, if i <= 1 { 2 } else { 1 });
     }
@@ -2052,7 +2056,7 @@ impl Window {
                 if compact { 156 } else { 176 },
                 false,
             ),
-            (6, 0, date.as_str(), true, 76, false),
+            (6, 0, date.as_str(), true, 0, false),
             (2, 1, subject, compact, 0, false),
         ] {
             let Some(text) = grid.child_at(x, y).and_downcast::<gtk::Label>() else {

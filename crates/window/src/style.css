@@ -100,7 +100,9 @@ listview .star { color: alpha(@quiet,0.75); font-size: 1.15em; }
 listview .star:hover { color: @text; }
 listview .star.starred { color: @star; }
 .dot { color: @accent; font-size: 0.63em; }
-.identity, listview .quiet { color: @quiet; font-size: 0.91em; font-variant-numeric: tabular-nums; }
+/* Smaller metadata sizes clip the tops of digits with Adwaita Sans 11 at 1×. */
+.identity, listview .quiet, .received-by, .header .quiet { color: @quiet; font-size: 0.94em; }
+.identity, listview .quiet { font-variant-numeric: tabular-nums; }
 .initials {
   min-width: 42px; min-height: 42px; border-radius: 50%; font-weight: 650;
   color: mix(@accent,@text,0.4); background: alpha(@accent,0.18);
@@ -120,7 +122,6 @@ listview .initials:not(.unread) { background: alpha(@quiet,0.12); color: mix(@qu
 /* Reading and writing */
 .header { padding: 30px 24px 22px; border-bottom: 1px solid @line; }
 .header .sender { font-weight: 600; }
-.received-by, .header .quiet { font-size: 0.92em; color: @quiet; }
 .header .attachments { background: @raised; padding: 10px 12px; border-radius: 8px; color: @text; }
 textview { padding: 22px 24px; font-size: 1.08em; }
 .fields { padding-top: 20px; padding-bottom: 12px; }
