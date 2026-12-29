@@ -793,3 +793,57 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 - The first two rehearsals of the step `idle` said that a mail was missing which was there. The script stopped too early, and it took a mail for unsent that only had no folder for its copy.
 - Wi-Fi was off for 113 s altogether, as the user had agreed to.
 - `try.py clean` deleted the four mails of this trial for good, as the user asked.
+
+### T80 • An external editor
+
+2026-12-29 • The user approved the [proposal](../design/external-editor.md) as recommended ([ADR-0031](../decisions/ADR-0031-external-editor.md)). All three steps are built. Only the window changed. [What it does and what differs](../design/external-editor.md#built).
+
+- **Tests:** `cargo test --workspace --locked` passed with 267 tests, one more ignored as before, 4 of them new. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests in 36 minutes beside other work, and `nix flake check` passed. The package is `/nix/store/axyizlycfylkkmm3n0cflsiyraianrxl-aetherd`.
+- **The real window on an invisible dwl:** `.cargo/webkit-update/trials/editor/run.sh NAME EDITOR TERMINAL [parts]`, about a minute each. Neovim, Vim, Helix and nano in `foot`, Neovim in `kitty`, and Neovim with a copy of the user's settings (`OWN=1`). Vim and Helix were fetched for that, 29 MB, and nothing was installed.
+- **Found by reading the change again:** if a lock failed, the last look at the file could be forgotten, and an older text would have come back. The page itself is asked now.
+- **Found by a picture:** Aether's window was cut off on half a screen, before this change too. Corrected here.
+- **The first runs of the trial failed for reasons of its own:** it typed before the page was there, and with a key of the window manager that the user does not have.
+
+Not rolled out. `aether-t80` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77. `gmail.sh` sets `VISUAL=nvim`, which only the new one uses.
+
+### T81 • Dark mail
+
+2026-12-29 • The user showed a mail with missing text and asked for the cause. Since [T71](#t71--composer-file-picker-and-html-canvas) mail got light text to fit the dark window, and this one has a white background and names no colour for its text ([G8](../research/gui-frameworks.md#g8--designed-mail-on-a-dark-page--2026-12-29)). The mail itself was not opened. The user chose to have every mail darkened and approved the [proposal](../design/dark-mail.md) ([ADR-0032](../decisions/ADR-0032-dark-mail.md)). [What was built and what differs](../design/dark-mail.md#built).
+
+- **Tests:** `cargo test --workspace --locked` passed with 269 tests, one more ignored as before, 2 of them new. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests in 33 minutes, and `nix flake check` passed. The package is `/nix/store/6386jvhkv66qnqs3v5igmp51m07ax0db-aetherd`. It has the editor of [T80](#t80--an-external-editor) too.
+- **The real window:** ten invented mails, and the package once more with dark mail and the editor.
+- **Found by a trial:** a mail that was dark already was seen light for 50 ms. The first explanation, that WebKit needs a little longer, was wrong, and waiting did not help. The record of the colours over time showed the cause.
+- **Found by reading the change again:** text that a sender made light for dark windows would have become dark. The first correction looked for the word "background" and failed, because the invented mail has that word in its text. Now the picture decides.
+
+Not rolled out and not pushed. `aether-t81` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77.
+
+### T82 • Rollout of the editor and dark mail
+
+2026-12-29 • The user asked for the rollout of both, without a push. `aether` in `.cargo/gmail-trial` now links to the package of `aether-t81`, which is what commit 4c48493 builds. `aether-t77` stays for going back.
+
+- No window of Aether was open. The next one is the new one.
+- Only `crates/window` differs from T77, so the daemon was left running and unlocked. The new `aetherd status` works with it.
+- Neovim and `foot` are on the search path of the user's session, so `Ctrl+E` finds both.
+
+Not checked: the new window on the user's screen and with real mail. That is the user's part.
+
+### T83 • Pictures from the internet
+
+2026-12-29 • After the rollout the user missed the logo and an icon in a real mail, and showed how another program displays it. They chose to have pictures loaded always and approved the [proposal](../design/remote-pictures.md) with both exceptions and the changed words in PROJECT.md and AGENTS.md ([ADR-0033](../decisions/ADR-0033-remote-pictures.md)). [What was built and what differs](../design/remote-pictures.md#built). The user's mail was not opened.
+
+- **Tests:** `cargo test --workspace --locked` passed with 276 tests, one more ignored as before. 8 are new, and one went with the old key. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests, and `nix flake check` passed. The package is `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`.
+- **The real window and daemon,** both from the package, with a mail server and a picture server on the same computer and no network: all checks of `look` and `hard` passed.
+- **Found by a trial:** WebKit showed the logo of one mail in the next one.
+- **Found by reading the change again:** a mail with thousands of colours that never end could have kept the window busy.
+- **Found by the full suite:** a new test expected the wrong text. It had been changed after its last run.
+- **Mistakes of the trial:** its first run pressed a wrong key and never opened a mail, so its checks of what must not be loaded had passed for nothing.
+
+Not rolled out and not pushed. `aether-t83` in `.cargo/gmail-trial` is the new package, and `aether` still points at T81.
+
+### T84 • Rollout of the pictures
+
+2026-12-29 • The user asked for the rollout, without a push. The outbox was empty and no draft was open in an editor. The T77 daemon stopped through its control socket, and `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` started with the same profile, locked and registered with logind. `aether` links to it, and `aether-t81` stays for going back. The profile was not changed, so the older version can open it too.
+
+- **The window of the user was gone afterwards.** Nothing in the logs says why, and the user may have closed it. In a trial with invented mails, the windows of T81 and of T83 both stayed open when the daemon stopped, and asked for the passphrase after it was back.
+
+Not checked: the new version with real mail. The user unlocks it and looks.

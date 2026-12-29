@@ -367,6 +367,16 @@ impl Reader {
         );
         Ok(html.optional()?)
     }
+
+    /// Whether a message is in a folder for spam.
+    pub fn junk(&self, message: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM place p JOIN mailbox b ON b.id=p.mailbox
+                WHERE p.message=? AND b.role='junk')",
+            [message],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +432,33 @@ mod tests {
 
     fn times(spots: &[Spot]) -> Vec<i64> {
         spots.iter().map(|(time, _)| *time).collect()
+    }
+
+    #[test]
+    fn spam_is_known_by_its_folder() {
+        let (_tmp, mut store, mut reader) = open();
+        let folder = store.bind(1, "Spam").unwrap();
+        let account = store.bind(2, "account").unwrap();
+        fill(&mut store, folder, &[1], &[]);
+        fill(&mut store, account, &[2], &["in", "bad"]);
+        let place = |remote: &str, role: &str| Place {
+            remote: remote.into(),
+            name: remote.into(),
+            role: Some(role.into()),
+        };
+        store.describe(folder, &[place("", "junk")]).unwrap();
+        let junk = |reader: &mut Reader| {
+            let all: Vec<_> = reader.mailboxes().unwrap().iter().map(|b| b.id).collect();
+            let (spots, _) = reader.order(&all, None, 9).unwrap();
+            let junk = spots.iter().map(|(_, id)| reader.junk(*id).unwrap());
+            junk.collect::<Vec<_>>()
+        };
+        assert_eq!(junk(&mut reader), [false, true]);
+        // One folder for spam is enough.
+        let places = [place("in", "inbox"), place("bad", "junk")];
+        store.describe(account, &places).unwrap();
+        assert_eq!(junk(&mut reader), [true, true]);
+        assert!(!reader.junk(99).unwrap());
     }
 
     #[test]

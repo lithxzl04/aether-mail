@@ -19,6 +19,10 @@ pub const ARCHIVE: &str = "archive";
 pub const TRASH: &str = "trash";
 pub const INBOX: &str = "inbox";
 
+/// In the HTML of a message, this, a colon and a number stand in the place of the address of a
+/// picture, see [`Mail::picture`]. For an attached one it is its `cid:` address and no number.
+pub const PICTURE: &str = "aether-picture";
+
 /// A text of 1 MiB can grow sixfold, because JSON writes control characters as `\u0001`.
 const ANSWER: usize = 8 * 1024 * 1024;
 
@@ -31,6 +35,31 @@ pub const GONE: &str = "gone";
 pub const PROTOCOL: &str = "protocol";
 /// Error in an answer about a draft: more than a message can hold.
 pub const TOO_LARGE: &str = "too-large";
+
+/// The kind of a picture by its first bytes, or `None` if it is none that Aether shows.
+pub fn picture_kind(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
 
 pub fn send(socket: &UnixStream, message: &Value) -> io::Result<()> {
     send_bytes(socket, message.to_string().as_bytes())
@@ -533,14 +562,22 @@ impl Mail {
         }))
     }
 
-    /// The HTML of a message, exactly as its sender wrote it, so nothing in it can be trusted.
-    /// `None` if it has to be [fetched](Self::fetch) first.
+    /// The HTML of a message as its sender wrote it, so nothing in it can be trusted. Only the
+    /// addresses of pictures that may be loaded became numbers, see [`PICTURE`]. `None` if it has
+    /// to be [fetched](Self::fetch) first.
     pub fn html(&mut self, message: i64) -> io::Result<Option<String>> {
-        let answer = self.get(&json!({"ask":"html","message":message}))?;
+        let answer = self.get(&json!({"ask":"html","message":message,"pictures":true}))?;
         match &answer["html"] {
             Value::Null if answer.get("html").is_some() => Ok(None),
             html => text(html).map(Some),
         }
+    }
+
+    /// The picture with this number in the [HTML](Self::html) of a message. The daemon loads it
+    /// from the internet, so its sender learns that somebody reads the message.
+    pub fn picture(&mut self, message: i64, number: usize) -> io::Result<Vec<u8>> {
+        self.get(&json!({"ask":"picture","message":message,"number":number}))?;
+        receive(&mut self.0, ANSWER, Some(Duration::from_secs(15)))
     }
 
     /// Asks for more of a message that the user opened while its text is [`State::Waiting`] or

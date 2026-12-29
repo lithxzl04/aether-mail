@@ -71,7 +71,7 @@ The program `aether` ([source](../../crates/window/src/window.rs)). The mailboxe
 - **`a` in an open message shows its attachments** ([ADR-0023](../decisions/ADR-0023-saving-attachments.md), [design](saving-attachments.md#built)). `Enter` saves one into the download folder, `Shift+A` all of them. A line at the bottom shows how far it is, on every page, and `x` or its button stops it. Nothing is overwritten and nothing is opened.
 - **`m` or `h` gives the keys to the mailboxes** at the side, those with a use first, and `Escape` gives them back. The list has the name of what it shows above it. A mailbox is read when it is opened, so nothing is counted before.
 - **`a` in the mailboxes shows the accounts** and their state in words, such as a refused login ([ADR-0025](../decisions/ADR-0025-accounts-in-the-window.md), [design](accounts-in-the-window.md#in-the-window)). There `a` adds one and `d` removes one. Both ask for the passphrase.
-- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file and `Escape` goes back. Below all mailboxes are **Local drafts** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
+- **`c` writes a mail, `r` replies, `Shift+R` replies to all and `f` forwards,** in the list and in an open message ([ADR-0026](../decisions/ADR-0026-writing-mail.md), [design](writing-mail.md#built)). While writing, `Ctrl+Enter` sends, `Ctrl+O` attaches a file, `Ctrl+E` opens the text in the user's editor ([design](external-editor.md#built)) and `Escape` goes back. Below all mailboxes are **Local drafts** and **Outbox**. On the page with the accounts `e` changes the sender's name and who files the copy.
 - **In the trash and the archive** `i` moves a message back to the inbox. In the trash `d` deletes it for good ([ADR-0021](../decisions/ADR-0021-deleting-for-good.md)). Both can be taken back with `z` for 10 seconds.
 - **Changes that the server did not accept** are counted in a line at the bottom, until `x` or its button hides it. While a file is being saved, `x` stops that first. The same line counts the mail in the outbox that needs the user, for as long as it does.
 - **A lock empties the window.** Its connections end, and it drops all mail and shows the start page.
@@ -116,19 +116,19 @@ Not built: a menu with the right button, choosing several messages, dragging a m
 [T55](../logs/index.md), measured in [G4](../research/gui-frameworks.md#g4--html-mail-in-the-real-window--2026-12-24). The code is in [html.rs](../../crates/window/src/html.rs).
 
 - **The text comes first,** and the HTML takes its place as soon as it is drawn, unless the user has scrolled already. `v` changes between the two, also for the messages after it. Whoever stays with the text never starts WebKit.
-- **The HTML canvas follows the reader theme.** The WebKit view uses the surrounding surface and defaults to a dark color scheme. Explicit colors in an email can still make its content light.
-- **What stops a mail from loading anything,** from the inside out: scripts are off, a policy allows only its own styles and embedded pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
+- **The HTML canvas follows the reader theme.** The WebKit view uses the surrounding surface and defaults to a dark color scheme. Designed mail is darkened by a filter of WebKit, unless it is dark already, and `b` shows its original colours ([ADR-0032](../decisions/ADR-0032-dark-mail.md), [design](dark-mail.md#built)).
+- **What stops a mail from loading anything by itself,** from the inside out: scripts are off, a policy allows only its own styles and pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
+- **Pictures come from the daemon,** which loads those from the internet or takes them out of the message ([ADR-0033](../decisions/ADR-0033-remote-pictures.md), [design](remote-pictures.md#built)). The text does not wait for them.
 - **Name lookups were a hole.** A process without a network could still ask the system's name service, because that listens on a file. A sender who gives every mail its own host name would learn when it is opened. The folders of nscd, systemd-resolved and Avahi are now empty for the window and for WebKit. The rule alone also stopped it.
 - **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
 - **Links are not opened.** A line at the bottom shows the address. Those to another place in the same mail work.
-- **A mail that needs too much ends.** After 5 seconds without a finished picture, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
+- **A mail that needs too much ends.** If it cannot be read within 5 seconds, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
 - **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end, within about half a second ([T56](../logs/index.md)).
 
 Limits:
 
 - **Up to about 2 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
-- **Pictures attached to the mail** (`cid:`) stay hidden until the user chooses **Show attached images** or presses `Shift+V`. The reader previews small PNG and JPEG parts from that message and says when it cannot show them. The preview ends when leaving the reader or locking. [Design](inline-images.md)
-- **Remote pictures** still stay blocked. The reader leaves the message's fallback text or empty image frame in their place.
+- **A mail that was cut inside a tag** and waits for a slow picture shows its text for 5 seconds and then its HTML.
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 

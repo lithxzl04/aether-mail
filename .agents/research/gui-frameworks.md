@@ -186,3 +186,58 @@ Neovim's plugins stay usable, because `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are 
 **A terminal inside the window** would be [VTE](https://gnome.pages.gitlab.gnome.org/vte/gtk4/class.Terminal.html): 0.84.1 in the pinned nixpkgs, LGPL-3.0-or-later, 0.6 MB to download, with the crate [vte4](https://crates.io/crates/vte4) 0.10 (MIT) for our GTK version. The NVD lists four security notices since 2003, the last from 2024. Not tried.
 
 High confidence for what was run. Not tried: Helix, Vim, other terminals, and the user's own Neovim settings. From their sources: Helix can [save by itself](https://docs.helix-editor.com/editor.html) if its settings say so, and does not handle a hangup.
+
+# G8 • Designed mail on a dark page • 2026-12-29
+
+Invented mails in a small program with the reader's settings (no JavaScript, the same policy), WebKitGTK 2.54.5, on an invisible dwl. The scripts and `before-after.png` are in `.cargo/webkit-update/trials/dark`. Another build ran beside it, so times are only comparable with each other.
+
+**The fault.** A user of T77 saw a mail with missing text. Since [T71](../logs/index.md#t71--composer-file-picker-and-html-canvas) the reader sets `color-scheme: dark`, so text without a colour is white. Many mails set a white background and rely on black text. Reproduced with the installed build. The other way round, `color:#000000` without a background is almost unreadable.
+
+**WebKit has what Apple's mail program uses.** Two features are off and marked [`embedder`](https://github.com/WebKit/WebKit/blob/main/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml): `ColorFilter` and `PunchOutWhiteBackgroundsInDarkMode`. WebKitGTK's public call for features turns them on. The first allows [`-apple-color-filter: apple-invert-lightness()`](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/css/CSSProperties.json), which changes the colours of text, backgrounds and borders one by one and leaves pictures alone.
+
+|Mail|As now|Light page|Filter of WebKit|`filter: invert(1) hue-rotate(180deg)`|
+|---|---|---|---|---|
+|White card, some text without a colour|**text invisible**|right|right, dark grey card|right, black card|
+|Yellow button, gradient|as sent|as sent|kept, a little calmer|yellow becomes brown, gradient garish|
+|Black or dark blue text, no background|**hardly readable**|right|light text, light blue|the same|
+|Black logo on nothing|as sent|as sent|hardly visible|not visible|
+|Dark bar at the top|as sent|as sent|becomes light|becomes light|
+|Already dark|right|right|**becomes light**|**becomes light**|
+|With a dark version of its own|right|light version|**becomes light**|**becomes light**|
+
+- **Text without a colour is not filtered,** unless a style sheet of ours names one. With `color: #000` on `:root` it works.
+- **Links** in the usual `#0000ee` get a contrast of only 2.5 on the dark card, `#003a9e` gets 6.4.
+- **White becomes `#333333`,** not the `#101113` of the window.
+- **Cost** for a mail with 4,000 coloured rows: 1.7 s of processor time instead of 1.3 to 1.6 s, and up to 15 MB more memory.
+- **How to recognise a dark mail:** WebKit can draw the page and hand over the picture. Its mean brightness was 0.08 and 0.07 for the two dark mails and 0.89 for the light one. Mails without a background cover nothing of the picture. It took 0.3 to 0.8 s under load, and only works once the view is shown.
+
+**Others.** [Thunderbird 140](https://heise.de/-10478570) darkens messages by itself and has a button that brings the light colours back. Senders can offer a dark version with a [media query](https://www.caniemail.com/features/css-at-media-prefers-color-scheme/), which Apple Mail follows and Gmail does not.
+
+High confidence for these mails and this version. Not tried: real newsletters, `PunchOutWhiteBackgroundsInDarkMode`, printing, and a screen reader.
+
+# G9 • A white logo on a dark bar • 2026-12-29
+
+The user showed a mail in another mail app, with a white logo on a dark bar that stays dark. The prototype of G8 drew an invented mail like it, WebKitGTK as in G8.
+
+- **The filter hides such a logo.** It turns the bar from `#333333` to `#d6d6d6` and leaves the picture white, a contrast of about 1.5.
+- **One more rule keeps the bar:** `[style*="background-color:#333333"] { -apple-color-filter: none }`. Bar, logo and white text then stay as sent, and the rest is dark as before. The colour was written into the mail by hand here. Aether would have to find dark backgrounds in the HTML first.
+- **A coloured picture** without a background looks right either way.
+
+The pictures were part of the mail. Whether the ones in the user's mail come from the internet was not looked at, because the mail is not the agent's. Not tried: other ways to write the colour, light boxes inside a dark bar, and dark backgrounds from a style sheet.
+
+# G10 • Pictures that the window hands to WebKit • 2026-12-29
+
+A small program apart from Aether, WebKitGTK as in G8, on an invisible dwl in a network with nothing in it. Invented mails like the one of the user. The scripts are in the untracked `.cargo/webkit-update/trials/pictures`.
+
+**The way works.** Addresses of pictures in the HTML were replaced by `aether-picture:0`, `:1` and so on. WebKit asked the program for each one ([register_uri_scheme](https://webkitgtk.org/reference/webkit2gtk/stable/method.WebContext.register_uri_scheme.html)), with JavaScript off, after the scheme was allowed in the blocking rules and in `img-src`.
+
+- **Kinds:** `img`, a background in a style, and an `img` inside `picture` whose `srcset` was made ineffective. A missing picture shows its text and a small sign.
+- **The text does not wait.** The mail was drawn completely at the first look, 0.3 s after the start of the load, and the pictures appeared after 1.2 s, when the program gave them out.
+- **`Finished` waits for all pictures.** With one that never came, the view was still loading at the end of the trial, 5.5 s later. Aether shows a mail at `Finished` and ends WebKit after 5 s, so both have to change.
+- **Dark bars:** one rule for each background colour in the HTML, `none` for dark ones and the filter for light ones. The bar and a dark box stayed, and a light box inside the dark one was darkened. This goes further than G9.
+
+**The web library** ([reqwest 0.13.5](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html#method.dns_resolver), in use for JMAP) can be given its own lookup of names, where private addresses can be refused. A number in place of a name does not go through it (`try_parse` in hyper-util 0.1.22), so that has to be checked apart, also after each redirect.
+
+**Others.** [Gmail](https://support.google.com/mail/answer/145919) shows pictures by default, asks first if a sender or a message looks suspicious, and says that senders may sometimes know that a mail was opened. It loads them through [servers of Google](https://support.google.com/a/answer/3299041). Thunderbird [blocks them](https://support.mozilla.org/kb/remote-content-in-messages) by default and can allow all. Its page was read only as a search result, and so was a [study of 44,449 mails](https://www.eecis.udel.edu/~hnw/paper/infocom18b.pdf) that found trackers in up to 24.7 %.
+
+High confidence for these mails and this version. Not tried: real mails, a real server, large or animated pictures, and many at a time.

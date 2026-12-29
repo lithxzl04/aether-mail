@@ -50,7 +50,7 @@ fn other(why: &str) -> io::Error {
 }
 
 /// Opens a file that is one. A pipe would never end, and opening it could wait forever.
-fn open(path: &Path) -> io::Result<(fs::File, u64)> {
+pub fn open(path: &Path) -> io::Result<(fs::File, u64)> {
     let mut options = fs::OpenOptions::new();
     let nonblock = rustix::fs::OFlags::NONBLOCK.bits() as i32;
     let file = options.read(true).custom_flags(nonblock).open(path)?;

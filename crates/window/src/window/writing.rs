@@ -3,6 +3,7 @@ use super::{Shared, Undo, Window, ask, connect, elsewhere, label, picker};
 use crate::{
     attaching::{self, Far, MOST, Source},
     command::Place,
+    editing::Editing,
     saving::{self, patiently},
 };
 use aether_ipc::{
@@ -22,6 +23,8 @@ use std::{
 const SOON: Duration = Duration::from_secs(1);
 /// How long a reply waits for what the server knows about the message that it answers.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// How often the window looks at what an editor saved. It adds to what a lock costs.
+const LOOK: Duration = Duration::from_millis(250);
 
 pub struct Writing {
     pub page: gtk::Box,
@@ -34,6 +37,9 @@ pub struct Writing {
     subject: gtk::Entry,
     /// What the user has to know about this reply.
     about: gtk::Label,
+    /// Where the text is while an editor has it.
+    away: gtk::Label,
+    editing: RefCell<Option<Editing>>,
     text: gtk::TextView,
     /// Whether everything is stored.
     state: gtk::Label,
@@ -155,6 +161,13 @@ impl Writing {
                 .xalign(0.0)
                 .visible(false)
                 .build(),
+            away: gtk::Label::builder()
+                .css_classes(["about"])
+                .wrap(true)
+                .xalign(0.0)
+                .visible(false)
+                .build(),
+            editing: RefCell::default(),
             text: gtk::TextView::builder()
                 // It leads to the next field, as everywhere else.
                 .accepts_tab(false)
@@ -208,6 +221,7 @@ impl Writing {
         let scrolled = gtk::ScrolledWindow::builder().vexpand(true);
         new.page.append(&fields);
         new.page.append(&new.about);
+        new.page.append(&new.away);
         new.page.append(&scrolled.child(&new.text).build());
         new
     }
@@ -329,6 +343,8 @@ impl Writing {
     fn fill(&self, kept: Option<Kept>, typed: &Typed) {
         self.filling.set(true);
         self.opened.set(self.opened.get().wrapping_add(1));
+        // It would go on with the text of another mail, or after a lock.
+        self.give_back();
         self.kept.set(kept);
         self.changed.set(false);
         self.closing.set(false);
@@ -357,6 +373,68 @@ impl Writing {
     fn explain(&self, about: &str) {
         self.about.set_text(about);
         self.about.set_visible(!about.is_empty());
+    }
+
+    /// The editor that has the text now.
+    fn editor(&self) -> Option<String> {
+        self.editing.borrow().as_ref().map(|one| one.name.clone())
+    }
+
+    /// Leaves the text to an editor.
+    fn hand_over(&self, editing: Editing) -> String {
+        let name = &editing.name;
+        let kept = match editing.saves {
+            true => "Aether keeps every change.".into(),
+            false => format!("Aether keeps what you save in {name}."),
+        };
+        let text = format!("The text is open in {name}. {kept} Close it there to go on here.");
+        self.away.set_text(&text);
+        self.away.set_visible(true);
+        self.text.set_editable(false);
+        self.editing.replace(Some(editing));
+        text
+    }
+
+    /// Ends the editor, if there is one.
+    fn give_back(&self) {
+        self.editing.take();
+        self.away.set_visible(false);
+        self.text.set_editable(true);
+    }
+
+    /// Shows another text, which is not stored yet.
+    fn put(&self, text: &str) {
+        self.filling.set(true);
+        self.text.buffer().set_text(text);
+        self.filling.set(false);
+        self.changed.set(true);
+        self.closing.set(false);
+    }
+
+    /// The same, but so that the user can go back to the text before with one step.
+    fn put_after(&self, before: &str, text: &str) {
+        self.put(before);
+        self.filling.set(true);
+        let buffer = self.text.buffer();
+        buffer.begin_user_action();
+        let (mut start, mut end) = buffer.bounds();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, text);
+        buffer.end_user_action();
+        buffer.place_cursor(&buffer.start_iter());
+        self.filling.set(false);
+    }
+
+    /// Takes what the editor saved last, before it is ended.
+    pub fn catch_up(&self) {
+        let saved = self
+            .editing
+            .borrow_mut()
+            .as_mut()
+            .map(|one| one.saved(true));
+        if let Some(Some(Ok(text))) = saved {
+            self.put(&text);
+        }
     }
 
     /// Whether there is something to lose.
@@ -474,6 +552,90 @@ impl Window {
             true => page.to.grab_focus(),
             false => page.text.grab_focus(),
         };
+    }
+
+    /// Opens the text in the user's editor, and follows what is saved there.
+    pub fn edit(self: &Rc<Self>) {
+        let page = &self.writing;
+        if !page.page.is_sensitive() || self.is_away("Not opened again") {
+            return;
+        }
+        let (this, opened) = (self.clone(), page.opened.get());
+        glib::spawn_future_local(async move {
+            let page = &this.writing;
+            // If it is not stored, the page says why.
+            let stored = this.store_draft().await;
+            let same = page.opened.get() == opened && page.page.is_sensitive();
+            if !stored || !same || page.editor().is_some() {
+                return;
+            }
+            let before = page.typed().body;
+            let name = match Editing::begin(&before) {
+                Ok(editing) => {
+                    let name = editing.name.clone();
+                    this.announce(&page.hand_over(editing));
+                    name
+                }
+                Err(error) => return this.say(&format!("No editor can be opened: {error}")),
+            };
+            let (began, mut trouble) = (Instant::now(), None);
+            let over = loop {
+                glib::timeout_future(LOOK).await;
+                // A lock or another mail ended it.
+                if page.opened.get() != opened {
+                    return;
+                }
+                let look = page.editing.borrow_mut().as_mut().map(Editing::look);
+                let Some((saved, over)) = look else { return };
+                match saved {
+                    Some(Ok(text)) => {
+                        trouble = None;
+                        page.put(&text);
+                        this.store_draft().await;
+                    }
+                    Some(Err(error)) => {
+                        let text = format!("What {name} saved is not taken: {error}");
+                        this.say(&text);
+                        trouble = Some(text);
+                    }
+                    None => {}
+                }
+                if let Some(over) = over {
+                    break over;
+                }
+            };
+            if page.opened.get() != opened {
+                return;
+            }
+            page.give_back();
+            // The page has what was saved last, also if that was not taken here.
+            let last = page.typed().body;
+            if last != before {
+                page.put_after(&before, &last);
+                this.store_draft().await;
+            }
+            page.text.grab_focus();
+            if let Some(trouble) = trouble {
+                this.say(&trouble);
+            } else if last == before && began.elapsed() < Duration::from_secs(2) {
+                this.say(&format!("{name} ended at once, and nothing was changed"));
+            } else if !over.success() {
+                this.say(&format!(
+                    "{name} ended with an error. This is what it saved last."
+                ));
+            } else {
+                this.announce("The text is here again");
+            }
+        });
+    }
+
+    /// Whether an editor has the text. Then it says so, and what is not done because of it.
+    fn is_away(self: &Rc<Self>, not: &str) -> bool {
+        let name = self.writing.editor();
+        if let Some(name) = &name {
+            self.say(&format!("{not}, because the text is open in {name}"));
+        }
+        name.is_some()
     }
 
     /// Begins a new mail, from the account whose mail is on the screen.
@@ -623,6 +785,9 @@ impl Window {
             self.writing.text.grab_focus();
             return;
         }
+        if self.is_away("Not left") {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             if !this.store_draft().await || this.place() != Some(Place::Write) {
@@ -659,6 +824,18 @@ impl Window {
     /// Stores the draft before the window closes. True if the window has to wait for that.
     pub fn stores_first(self: &Rc<Self>) -> bool {
         let page = &self.writing;
+        if let Some(name) = page.editor() {
+            // The second time it is meant, and what was saved there is kept.
+            if !page.closing.replace(true) {
+                self.say(&format!(
+                    "The text is open in {name}. Close the window again to end it."
+                ));
+                return true;
+            }
+            page.catch_up();
+            page.give_back();
+            page.closing.set(false);
+        }
         if !page.unsaved() || page.closing.get() {
             return false;
         }
@@ -692,6 +869,9 @@ impl Window {
 
     /// Throws away what is being written.
     pub fn throw_writing(self: &Rc<Self>) {
+        if self.is_away("Not thrown away") {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             // So that it can be brought back.
@@ -723,6 +903,9 @@ impl Window {
         }
         if page.attaching.get() || page.checking_path.borrow().is_some() {
             return self.say("Not sent, because a file is still being attached");
+        }
+        if self.is_away("Not sent") {
+            return;
         }
         // A reply can be sent without a change to it.
         page.changed

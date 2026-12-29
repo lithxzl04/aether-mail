@@ -1,5 +1,7 @@
 # ADR-0029 • Attached images in HTML mail
 
+**Replaced in part by [ADR-0033](ADR-0033-remote-pictures.md):** the pictures appear without an action, and PNG and JPEG are joined by GIF and WebP.
+
 Accepted 2026-12-27. The user explicitly approved [Show attached images](../design/inline-images.md).
 
 - Show PNG and JPEG parts from the open message after an explicit action. Keep normal reading and remote-content blocking under ADR-0017 and ADR-0022.

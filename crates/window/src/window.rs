@@ -1,16 +1,16 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 mod accounts;
-mod inline;
 mod letters;
 mod picker;
+mod pictures;
 mod writing;
 
 use crate::{
     command::{
-        ATTACHMENTS, COMMANDS, Command, FORMAT, INLINE, MAILBOXES as OPEN_SIDE, Place, WRITE,
+        ATTACHMENTS, COLOURS, COMMANDS, Command, FORMAT, MAILBOXES as OPEN_SIDE, Place, WRITE,
     },
-    html,
+    html::{self, Colours},
     list::{Entry, Order, follow, settle},
     places::{Line, View, inbox, lines, views},
     saving::{self, Download, patiently, short, why},
@@ -23,6 +23,7 @@ use aether_ipc::{
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use letters::{Letters, stuck};
+use pictures::Pictures;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -48,6 +49,10 @@ const TWICE: Duration = Duration::from_millis(400);
 const SAID: Duration = Duration::from_secs(10);
 /// How long WebKit may take to draw a mail. Some need all the memory there is, or never end.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// Nobody sees it, but GTK draws it. Without that an old picture would come first afterwards.
+const UNSEEN: f64 = 0.004;
+/// New colours are on the screen a little later than WebKit says.
+const LATER: Duration = Duration::from_millis(100);
 
 /// Below this width the mailboxes and the page do not fit beside each other.
 const NARROW: i32 = 800;
@@ -163,7 +168,19 @@ pub struct Window {
     /// Takes the place of the text. From the first message with HTML until Aether is locked,
     /// because WebKit needs a while to start.
     canvas: RefCell<Option<webkit::WebView>>,
-    preview: RefCell<Option<Rc<inline::Preview>>>,
+    /// The colours of the HTML, with the style sheet that makes them.
+    painted: RefCell<Option<(Colours, String, webkit::UserStyleSheet)>>,
+    /// See [`html::bars`].
+    bars: RefCell<String>,
+    /// The user wants the colours of the sender, for the open message only.
+    original: Cell<bool>,
+    /// Other colours may fit better, which shows once the HTML is drawn.
+    unsure: Cell<bool>,
+    /// Counts what was loaded, so that a late answer does not change the next message.
+    loads: Cell<u32>,
+    /// The last of these that WebKit has read to its end. Its pictures may come later.
+    whole: Cell<u32>,
+    pictures: Pictures,
     /// The message and HTML currently bound to the ordinary reader.
     drawn: RefCell<Option<(Row, String)>>,
     /// Whether the user wants HTML where there is some.
@@ -567,8 +584,14 @@ impl Window {
             scrolled: gtk::ScrolledWindow::builder().vexpand(true).build(),
             message: gtk::Box::new(gtk::Orientation::Vertical, 0),
             canvas: RefCell::default(),
+            painted: RefCell::default(),
+            original: Cell::new(false),
+            unsure: Cell::new(false),
+            loads: Cell::new(0),
+            whole: Cell::new(0),
+            bars: RefCell::default(),
             drawn: RefCell::default(),
-            preview: RefCell::default(),
+            pictures: Pictures::default(),
             formatted: Cell::new(true),
             status: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             hints: label("hints"),
@@ -760,7 +783,14 @@ impl Window {
         let all = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         all.append(&self.side);
         all.append(&self.main);
-        self.window.set_child(Some(&all));
+        // Or the wide layout would set how narrow the window can be, and on half a screen `fit`
+        // would never see the width that there is.
+        let any_width = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&all)
+            .build();
+        self.window.set_child(Some(&any_width));
 
         let name = |widget: &gtk::Widget, name| {
             widget.update_property(&[gtk::accessible::Property::Label(name)]);
@@ -989,8 +1019,9 @@ impl Window {
                 ),
                 Place::Message => matches!(
                     command.button,
-                    "Reply to all" | "Forward" | "Read/unread" | "To the inbox" | INLINE
+                    "Reply to all" | "Forward" | "Read/unread" | "To the inbox" | COLOURS
                 ),
+                Place::Write => command.button == "Throw away",
                 _ => false,
             };
             if overflow {
@@ -1028,7 +1059,7 @@ impl Window {
             }
             if let Some(this) = this.take() {
                 this.halt();
-                this.end_inline(false);
+                this.pictures.end();
             }
             glib::Propagation::Proceed
         });
@@ -1160,9 +1191,6 @@ impl Window {
     }
 
     fn turn_to(&self, page: &str) {
-        if page != "message" {
-            self.end_inline(true);
-        }
         self.more.popdown();
         let mut turned = self.pages.visible_child_name().as_deref() != Some(page);
         if self.choosing.replace(false) {
@@ -1200,7 +1228,7 @@ impl Window {
                 // More may be found on the server.
                 ATTACHMENTS => self.partial.get() || !self.known.borrow().is_empty(),
                 FORMAT => self.has_html.get(),
-                INLINE => self.offers_inline(),
+                COLOURS => self.has_html.get() && self.formatted.get(),
                 _ => true,
             };
             let works = place.is_some_and(|place| command.works(place, view.role.as_deref()));
@@ -1220,8 +1248,8 @@ impl Window {
             Some(Place::Keys) => "All keys".into(),
             _ => String::new(),
         });
-        self.more
-            .set_visible(matches!(place, Some(Place::List | Place::Message)));
+        let more = matches!(place, Some(Place::List | Place::Message | Place::Write));
+        self.more.set_visible(more);
         self.count
             .set_visible(place == Some(Place::List) && !self.narrow.get());
         self.sorter.set_visible(place == Some(Place::List));
@@ -1369,6 +1397,7 @@ impl Window {
     pub fn lock(self: &Rc<Self>) {
         let this = self.clone();
         glib::spawn_future_local(async move {
+            this.writing.catch_up();
             // A lock must not wait for long, also if the draft cannot be stored.
             let writer = this.clone();
             let stored = glib::spawn_future_local(async move { writer.store_draft().await });
@@ -1681,7 +1710,12 @@ impl Window {
         // WebKit's processes end with it.
         if let Some(canvas) = self.canvas.take() {
             self.message.remove(&canvas);
+            // Something may wait for a picture of the mail and hold it until then.
+            canvas.terminate_web_process();
         }
+        self.painted.take();
+        self.bars.take();
+        self.pictures.forget();
         self.views.take();
         self.kept.take();
         self.lines.take();
@@ -1699,8 +1733,9 @@ impl Window {
     }
 
     fn close(&self) {
-        self.end_inline(false);
+        self.pictures.end();
         self.open.set(None);
+        self.original.set(false);
         self.initials.set_text("");
         self.sender.set_tooltip_text(None);
         self.received_by.set_tooltip_text(None);
@@ -1723,10 +1758,10 @@ impl Window {
         if self.drawn.take().is_some()
             && let Some(canvas) = &*self.canvas.borrow()
         {
-            match canvas.is_loading() {
+            match self.whole.get() == self.loads.get() {
+                true => canvas.load_html("", None),
                 // It may be too busy to listen.
-                true => canvas.terminate_web_process(),
-                false => canvas.load_html("", None),
+                false => canvas.terminate_web_process(),
             }
         }
         self.show_plain();
@@ -1932,14 +1967,6 @@ impl Window {
             self.fill(item, Some(&row));
         }
         if self.open.get() == Some(row.id) {
-            let changed = self
-                .drawn
-                .borrow()
-                .as_ref()
-                .is_some_and(|(old, _)| !row.is(old));
-            if changed {
-                self.end_inline(true);
-            }
             self.show_state(&row);
         }
         self.shown.borrow_mut().insert(row.id, row);
@@ -2182,7 +2209,6 @@ impl Window {
         let (Some(id), Some(mail)) = (id, mail) else {
             return;
         };
-        self.end_inline(true);
         self.open.set(Some(id));
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -2287,9 +2313,6 @@ impl Window {
 
     /// Draws the HTML of the open message. The text stays until that is done.
     fn draw(self: &Rc<Self>, mail: &Shared, row: &Row, html: String) {
-        if self.preview.borrow().is_some() {
-            return;
-        }
         if self.canvas.borrow().is_some()
             && self
                 .drawn
@@ -2313,10 +2336,7 @@ impl Window {
                 },
             };
             // Meanwhile it may have been locked, or another message opened.
-            if !this.is_current(&mail)
-                || this.open.get() != Some(id)
-                || this.preview.borrow().is_some()
-            {
+            if !this.is_current(&mail) || this.open.get() != Some(id) {
                 return;
             }
             if this.canvas.borrow().is_none() {
@@ -2328,42 +2348,142 @@ impl Window {
             };
             // shortcut: more of a long message starts at its top again, keep the place once WebKit
             // can tell it without scripts.
-            this.load_html(&canvas, id, &html);
+            let before = this.drawn.take();
+            let more = before.is_some_and(|(old, _)| old.is(&row));
+            this.load_html(&canvas, id, &html, more);
             this.drawn.replace(Some((row, html)));
             this.show_bar();
         });
     }
 
-    fn load_html(self: &Rc<Self>, canvas: &webkit::WebView, id: i64, html: &str) {
-        canvas.load_html(html, None);
+    fn load_html(self: &Rc<Self>, canvas: &webkit::WebView, id: i64, html: &str, more: bool) {
+        self.bars.replace(html::bars(html));
+        let now = self.painted.borrow().as_ref().map(|(now, ..)| *now);
+        let (colours, unsure) = match now.filter(|_| more) {
+            // More of the same message keeps what was found out or chosen.
+            Some(now) => (now, self.unsure.get()),
+            None => html::colours(html, html::darkens()),
+        };
+        self.paint(canvas, colours);
+        self.unsure.set(unsure);
+        self.pictures.begin();
+        self.loads.set(self.loads.get().wrapping_add(1));
+        canvas.set_opacity(1.0);
+        canvas.load_html(&pictures::named(html, self.loads.get()), None);
+        self.watch(canvas, id);
+    }
+
+    /// Ends WebKit if it takes too long to read a mail.
+    fn watch(self: &Rc<Self>, canvas: &webkit::WebView, id: i64) {
         // Held weakly, or WebKit would outlive a lock until the time is up.
         let (waiting, this) = (canvas.downgrade(), Rc::downgrade(self));
+        let load = self.loads.get();
         glib::timeout_add_local_once(PATIENCE, move || {
             if let (Some(canvas), Some(this)) = (waiting.upgrade(), this.upgrade())
                 && this.open.get() == Some(id)
-                && canvas.is_loading()
+                && this.loads.get() == load
+                && this.whole.get() != load
             {
-                canvas.terminate_web_process();
+                // In a mail that was cut, its end can be missed. Then it waits for its pictures.
+                match this.pictures.end() {
+                    true => this.watch(&canvas, id),
+                    false => canvas.terminate_web_process(),
+                }
             }
         });
+    }
+
+    /// WebKit has read all of the mail, though not its pictures.
+    fn has_read(self: &Rc<Self>) {
+        self.whole.set(self.loads.get());
+        self.reveal();
+    }
+
+    fn paint(&self, canvas: &webkit::WebView, colours: Colours) {
+        let css = colours.style(&self.bars.borrow());
+        let style = match self.painted.take() {
+            Some((_, now, style)) if now == css => style,
+            before => {
+                let before = before.as_ref().map(|(.., style)| style);
+                html::paint(canvas, before, colours, &css)
+            }
+        };
+        self.painted.replace(Some((colours, css, style)));
+    }
+
+    /// Changes the colours if others fit better. The mail is not seen before that.
+    fn measure(self: &Rc<Self>, canvas: webkit::WebView) {
+        canvas.set_opacity(UNSEEN);
+        let (this, load) = (self.clone(), self.loads.get());
+        glib::spawn_future_local(async move {
+            let seen = html::look(&canvas).await;
+            if this.loads.get() != load {
+                return;
+            }
+            this.unsure.set(false);
+            let now = this.painted.borrow().as_ref().map(|(now, ..)| *now);
+            if let (Some(now), Some(seen)) = (now, seen)
+                && let Some(better) = now.better(seen)
+            {
+                this.paint(&canvas, better);
+                // Or the others would be seen for a moment. This ends when it is drawn again.
+                html::look(&canvas).await;
+                glib::timeout_future(LATER).await;
+            }
+            if this.loads.get() == load {
+                canvas.set_opacity(1.0);
+            }
+        });
+    }
+
+    /// Changes between the colours of the sender and the darkened ones, for this message.
+    pub fn turn_colours(self: &Rc<Self>) {
+        let Some(canvas) = self.in_front() else {
+            return self.say("Only HTML has colours, and this is the text");
+        };
+        let html = self.drawn.borrow().as_ref().map(|(_, html)| html.clone());
+        let Some(html) = html else { return };
+        let (first, unsure) = html::colours(&html, html::darkens());
+        if first == Colours::Original {
+            return self.say("This message has its own colours already");
+        }
+        let original = !self.original.get();
+        self.original.set(original);
+        self.paint(&canvas, if original { Colours::Original } else { first });
+        if original {
+            return self.announce("original colours");
+        }
+        self.announce("darkened");
+        if unsure {
+            self.measure(canvas);
+        }
     }
 
     async fn start_webkit(self: &Rc<Self>) -> Result<webkit::WebView, glib::Error> {
         let this = Rc::downgrade(self);
         let weak = this.clone();
-        let canvas = html::view(move |address| {
+        let clicked = move |address: &str| {
             if let Some(this) = weak.upgrade() {
                 this.say(&format!("Links are not opened: {address}"));
             }
-        });
-        let canvas = canvas.await?;
+        };
+        let weak = this.clone();
+        let wanted = move |request: &webkit::URISchemeRequest| {
+            if let Some(this) = weak.upgrade() {
+                this.provide(request);
+            }
+        };
+        let canvas = html::view(clicked, wanted).await?;
         let weak = this.clone();
         canvas.connect_load_changed(move |canvas, event| {
             if let Some(this) = weak.upgrade()
                 && event == webkit::LoadEvent::Finished
                 && this.canvas.borrow().as_ref() == Some(canvas)
+                && this.whole.get() != this.loads.get()
+                // The end of an earlier mail can still come.
+                && !canvas.is_loading()
             {
-                this.reveal();
+                this.has_read();
             }
         });
         canvas.connect_web_process_terminated(move |canvas, _| {
@@ -2371,7 +2491,7 @@ impl Window {
                 && this.canvas.borrow().as_ref() == Some(canvas)
                 && this.drawn.take().is_some()
             {
-                this.end_inline(false);
+                this.pictures.end();
                 this.show_plain();
                 this.say("WebKit failed at this message, so this is its text");
             }
@@ -2380,18 +2500,21 @@ impl Window {
     }
 
     /// Shows the HTML in place of the text, once it is drawn.
-    fn reveal(&self) {
+    fn reveal(self: &Rc<Self>) {
         let drawn = self.drawn.borrow().is_some() && self.formatted.get();
         // Whoever scrolled is reading the text already.
         let reading = self.scrolled.vadjustment().value() > 0.0;
         if let Some(canvas) = &*self.canvas.borrow()
             && drawn
             && !reading
-            && !canvas.is_loading()
+            && self.whole.get() == self.loads.get()
         {
             let focused = self.text.has_focus();
             canvas.set_visible(true);
             self.scrolled.set_visible(false);
+            if self.unsure.get() {
+                self.measure(canvas.clone());
+            }
             if focused {
                 canvas.grab_focus();
             }
@@ -2409,7 +2532,6 @@ impl Window {
         let formatted = self.in_front().is_none();
         self.formatted.set(formatted);
         if !formatted {
-            self.end_inline(true);
             self.show_plain();
             return self.announce("text");
         }

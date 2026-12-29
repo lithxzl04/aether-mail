@@ -151,3 +151,15 @@ Aether locked before the suspend and was up to date 10 s after the unlock. A sta
 ## Folders that take turns • 2026-12-29
 
 [ADR-0030](decisions/ADR-0030-folder-turns.md) is built and passed at a local Dovecot ([T77](logs/index.md#t77--folders-that-take-turns), [D57](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)). A long scan or an ordinary look no longer holds up changes, opened messages, files and mail to send, and the inbox is looked at every 30 seconds during a scan. The user's Aether has it since [T78](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail). At Gmail a star in the middle of a look leaves within a second, and an opened file and a move are not held up either ([T79](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail)).
+
+## An external editor • 2026-12-29
+
+[ADR-0031](decisions/ADR-0031-external-editor.md) is built ([T80](logs/index.md#t80--an-external-editor), [design](design/external-editor.md#built)). `Ctrl+E` opens the text of a draft in Neovim, Vim, Helix, nano or another terminal editor, in a terminal of its own. The file stays in memory that is never swapped out, and a lock ends the editor. The window also fits on half a screen now. The user's launcher has it since [T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail).
+
+## Dark mail • 2026-12-29
+
+[ADR-0032](decisions/ADR-0032-dark-mail.md) is built ([T81](logs/index.md#t81--dark-mail), [design](design/dark-mail.md#built)). Mail with a white background and no colour for its text could not be read since T71. Now WebKit's own filter darkens designed mail, mail that is dark already stays as it is, and `b` shows the original colours. The user's launcher has it since [T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail).
+
+## Pictures from the internet • 2026-12-29
+
+[ADR-0033](decisions/ADR-0033-remote-pictures.md) is built ([T83](logs/index.md#t83--pictures-from-the-internet), [design](design/remote-pictures.md#built)). The daemon loads the pictures of a mail that is opened, so its sender learns that. The text does not wait for them. Invisible pictures and those in the spam folder are not loaded, and no address at home can be reached. A white logo on a dark bar can be seen in darkened mail. The user's Aether has it since [T84](logs/index.md#t84--rollout-of-the-pictures).
