@@ -108,7 +108,6 @@ pub const MAILBOXES: &str = "Mailboxes";
 pub const WRITE: &str = "Compose";
 pub const ATTACHMENTS: &str = "Attachments";
 pub const FORMAT: &str = "HTML/text";
-pub const INLINE: &str = "Show attached images";
 pub const COLOURS: &str = "Original colours";
 
 /// The arrow keys, Home, End, Page Up, Page Down and Enter work too. GTK brings them.
@@ -369,13 +368,6 @@ pub const COMMANDS: &[Command] = &[
     on(Place::Message, "v", "HTML or text", Window::turn_over)
         .button(FORMAT)
         .icon("text-x-generic-symbolic"),
-    on(
-        Place::Message,
-        "<Shift>v",
-        "show attached images",
-        Window::show_inline,
-    )
-    .button(INLINE),
     on(
         Place::Message,
         "b",

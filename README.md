@@ -2,7 +2,7 @@
 
 Aether is an early-development Linux mail client written in Rust. A local daemon handles sync and sending, and keeps mail and drafts in an encrypted profile. The GTK window supports multiple accounts, plain-text and HTML reading, replies, forwards, and attachments. Calendar support is planned.
 
-The window runs without network access and blocks scripts and remote content in HTML mail. The daemon supports IMAP with SMTP and JMAP for opt-in testing. Gmail has been exercised in a limited trial. Use `aetherd serve --sync` to connect test accounts and send mail. The synthetic demo below needs no mail account or credentials. [Connection design](.agents/design/connections.md) · [Offline UI preview](.agents/design/mail-preview.html)
+The window runs without network access and blocks scripts in HTML mail, and all remote content except pictures. The daemon loads the pictures of a mail that you open, so **its sender can learn that and when you read it, and your internet address**. Pictures in the spam folder and invisible ones are not loaded. The daemon supports IMAP with SMTP and JMAP for opt-in testing. Gmail has been exercised in a limited trial. Use `aetherd serve --sync` to connect test accounts and send mail. The synthetic demo below needs no mail account or credentials. [Connection design](.agents/design/connections.md) · [Offline UI preview](.agents/design/mail-preview.html)
 
 ## Development on x86_64 Linux
 
@@ -83,7 +83,7 @@ The window requires Linux user namespaces for network isolation. Buttons show th
 
 - **Switch inboxes.** Click an account in the sidebar or use `Ctrl+1` and `Ctrl+2` for the first two inboxes. `Ctrl+0` opens **All inboxes**, where each message shows its account. Use `Shift+S` or the sort menu to change the order.
 - **Organize mail.** Marking as read, starring, archiving and deleting all work on the invented mail. In the trash and archive, `i` returns a message to the inbox. In the trash, `d` deletes it for good. **Synthetic beta** refuses changes so you can see how failures are reported.
-- **Read and save attachments.** **The Weekly Letter** has HTML and invented attachments. Use `v` to switch between HTML and plain text, `b` between darkened and original colours, or `a` to list attachments. `Enter` saves the selected attachment to your Downloads folder. For HTML messages with supported attached PNG or JPEG images, **More actions → Show attached images** or `Shift+V` previews them. Use a matching window and daemon for image previews.
+- **Read and save attachments.** **The Weekly Letter** has HTML and invented attachments. Use `v` to switch between HTML and plain text, `b` between darkened and original colours, or `a` to list attachments. `Enter` saves the selected attachment to your Downloads folder. Pictures appear by themselves while a mail is shown as HTML. Use a matching window and daemon for them.
 - **Compose with files.** **Attach** or `Ctrl+O` opens the local file picker. Select one or more files and choose **Attach selected**. You can also choose **Type a path** or drag files into the composer.
 - **Write in your own editor.** **Editor** or `Ctrl+E` opens the text in `$VISUAL` or `$EDITOR`, in a terminal of its own. `$TERMINAL` chooses the terminal, or else it is `foot`, `kitty` or `alacritty`. Neovim and Vim save every change by themselves. With other editors Aether keeps what you save. The file stays in memory that is never swapped out, and the editor has no network. What you copy or delete can still reach your clipboard history.
 

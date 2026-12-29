@@ -35,7 +35,7 @@ It is not documented, and an update could remove or change it. Aether asks at th
 
 ## What it cannot do
 
-- **Brand colours change.** Green stays green but gets lighter, and a dark bar at the top becomes a light one.
+- **Brand colours change.** Green stays green but gets lighter. A dark bar at the top became a light one, until dark backgrounds were left alone ([ADR-0033](../decisions/ADR-0033-remote-pictures.md)).
 - **The page is dark grey,** `#333333`, and not as dark as the window.
 - **A black logo without a background** is hard to see. Most logos come from the internet, and those are blocked anyway.
 - **Bad designs stay bad.** If a mail has too little contrast in light, it has too little in dark.

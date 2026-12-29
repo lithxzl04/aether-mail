@@ -117,18 +117,18 @@ Not built: a menu with the right button, choosing several messages, dragging a m
 
 - **The text comes first,** and the HTML takes its place as soon as it is drawn, unless the user has scrolled already. `v` changes between the two, also for the messages after it. Whoever stays with the text never starts WebKit.
 - **The HTML canvas follows the reader theme.** The WebKit view uses the surrounding surface and defaults to a dark color scheme. Designed mail is darkened by a filter of WebKit, unless it is dark already, and `b` shows its original colours ([ADR-0032](../decisions/ADR-0032-dark-mail.md), [design](dark-mail.md#built)).
-- **What stops a mail from loading anything,** from the inside out: scripts are off, a policy allows only its own styles and embedded pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
+- **What stops a mail from loading anything by itself,** from the inside out: scripts are off, a policy allows only its own styles and pictures, a rule blocks every address, and the window has no network. If the rule cannot be loaded, there is only the text.
+- **Pictures come from the daemon,** which loads those from the internet or takes them out of the message ([ADR-0033](../decisions/ADR-0033-remote-pictures.md), [design](remote-pictures.md#built)). The text does not wait for them.
 - **Name lookups were a hole.** A process without a network could still ask the system's name service, because that listens on a file. A sender who gives every mail its own host name would learn when it is opened. The folders of nscd, systemd-resolved and Avahi are now empty for the window and for WebKit. The rule alone also stopped it.
 - **Keys go to the window before the mail.** A mail can hold a field that takes the focus by itself, and in the first version that took all keys away.
 - **Links are not opened.** A line at the bottom shows the address. Those to another place in the same mail work.
-- **A mail that needs too much ends.** After 5 seconds without a finished picture, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
+- **A mail that needs too much ends.** If it cannot be read within 5 seconds, or beyond 1 GiB, WebKit's process is ended and the text shows. Leaving such a mail ends it at once. The rest of the window is never affected.
 - **WebKit starts with the first HTML mail,** which takes most of a second, and stays until Aether is locked. Then its processes end, within about half a second ([T56](../logs/index.md)).
 
 Limits:
 
 - **Up to about 2 GB for some seconds** is possible, because WebKit looks at its limit only between two tasks. A limit by the kernel does not work, because WebKit reserves 70 GB of addresses at its start.
-- **Pictures attached to the mail** (`cid:`) stay hidden until the user chooses **Show attached images** or presses `Shift+V`. The reader previews small PNG and JPEG parts from that message and says when it cannot show them. The preview ends when leaving the reader or locking. [Design](inline-images.md)
-- **Remote pictures** still stay blocked. The reader leaves the message's fallback text or empty image frame in their place.
+- **A mail that was cut inside a tag** and waits for a slow picture shows its text for 5 seconds and then its HTML.
 - **If the rest of a long mail arrives,** its HTML starts at the top again.
 - **WebKit's own faults.** `cargo audit` does not see them. [Its version has to be watched by hand](connections.md#still-open-before-a-real-account).
 

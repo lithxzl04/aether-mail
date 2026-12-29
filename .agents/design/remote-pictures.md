@@ -1,6 +1,6 @@
-# Pictures from the internet • proposed • 2026-12-29
+# Pictures from the internet • approved • 2026-12-29
 
-**Not approved, and nothing is built.** The user showed a mail whose logo and icon are missing, and chose "Always: every mail loads them", with a proposal first. It needs **no new package and no new profile version**. It does change a promise of [PROJECT.md](../../PROJECT.md), see [6](#6-what-has-to-change-in-the-rules). Evidence: [G9](../research/gui-frameworks.md#g9--a-white-logo-on-a-dark-bar--2026-12-29) and [G10](../research/gui-frameworks.md#g10--pictures-that-the-window-hands-to-webkit--2026-12-29).
+Approved in [ADR-0033](../decisions/ADR-0033-remote-pictures.md) with both exceptions, and [built](#built). The user showed a mail whose logo and icon are missing, and chose "Always: every mail loads them", with a proposal first. It needs **no new package and no new profile version**. It does change a promise of [PROJECT.md](../../PROJECT.md), see [6](#6-what-has-to-change-in-the-rules). Evidence: [G9](../research/gui-frameworks.md#g9--a-white-logo-on-a-dark-bar--2026-12-29) and [G10](../research/gui-frameworks.md#g10--pictures-that-the-window-hands-to-webkit--2026-12-29).
 
 ## In short
 
@@ -96,3 +96,37 @@ The [threat model](security.md) and [the window's design](user-interface.md#html
 5. **A check on the invisible screen** with invented mails and a local server, then the full tests.
 
 The mail service changes, so a rollout restarts it, and the user unlocks once.
+
+## Built
+
+All five steps are done ([T83](../logs/index.md#t83--pictures-from-the-internet)). The daemon finds and loads the pictures in [pictures.rs](../../crates/daemon/src/pictures.rs), and the window hands them to WebKit in [its own](../../crates/window/src/window/pictures.rs).
+
+**Tried with the real window and daemon** on an invisible dwl, with a mail server and a picture server on the same computer. The picture server had an invented public address and one of a home network, and wrote down every request:
+
+- The text was there after 0.1 s, though every picture took 0.8 s and one never came.
+- Nobody asked for the invisible pictures, the one in spam, those in style sheets, a font, the picture on the server at home, or the number in place of a name. A redirect that led home ended there.
+- A request says nothing but the address, `Accept: */*` and `Mozilla/5.0`.
+- A lock while pictures load took 0.01 s, and WebKit was gone 0.01 s later. After it, the pictures were asked for again.
+- The checks of [dark mail](dark-mail.md#built) still pass.
+
+**Different from the proposal, or found while building:**
+
+- **Pictures in a `<style>` block stay blocked,** and only those in the `style` of an element are loaded. A style sheet can ask for a picture when the pointer rests on a link, or depending on the width of the window. A sender would learn more than that the mail was opened.
+- **Lazy pictures** are loaded at once, or a sender would learn how far somebody reads.
+- **Any address with a number in place of a name is refused,** also a public one, and so is any port but the usual one.
+- **WebKit showed the logo of one mail in another,** because both had the number 0. Each opened mail now has names of its own.
+- **WebKit tells when it has read a mail** by asking for a last, invisible picture that Aether puts at the end. Its own signal waits for all pictures.
+- **What could not be loaded is asked for again** when the mail is opened again. All others are not.
+- **Attached pictures** can be GIF and WebP now, and up to 5 MB instead of 1000 KiB. In spam they stay hidden too.
+
+**Known limits,** besides [those above](#what-it-cannot-do):
+
+- **A dark logo without a background** is hard to see on a darkened mail. That matters more now, because logos are there. `b` shows the original colours.
+- **A device at home with a public IPv6 address** counts as the internet. A mail would have to know that address.
+- **A mail that was cut inside a tag** and has a picture that never comes shows its text for 5 seconds first.
+- **Many pictures from one server** each get a connection of their own.
+- **Coloured links with a padding** are drawn without their upper half in the invented mails. WebKit does that without Aether's colours too, so it is not new. Whether real mails have it was not looked at.
+
+**The trial** is `.cargo/webkit-update/trials/pictures/window.sh NAME APP DAEMON look|hard`. Repeat it with every new WebKit.
+
+Not tried: real mails and real servers, animated and very large pictures, and a screen reader.

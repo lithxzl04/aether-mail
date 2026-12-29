@@ -1,5 +1,7 @@
 # Attached images in HTML mail
 
+**Replaced on 2026-12-29.** Attached pictures appear by themselves, without this action and its key ([ADR-0033](../decisions/ADR-0033-remote-pictures.md), [design](remote-pictures.md#built)). The Content-IDs in `mail.sock` stayed.
+
 Approved 2026-12-27 in [ADR-0029](../decisions/ADR-0029-attached-images.md). [T68](../logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images) reproduced an empty image frame even though the reader listed the image as an attachment. [ADR-0022](../decisions/ADR-0022-message-text.md) requires a user action to download attachments.
 
 ## Behavior
