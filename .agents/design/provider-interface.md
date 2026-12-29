@@ -1,6 +1,6 @@
 # Adapter contract (backlog C) • approved • 2026-12-22
 
-Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md) , [ADR-0012](../decisions/ADR-0012-comparison.md) and [ADR-0013](../decisions/ADR-0013-rejected-answers.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
+Approved in [ADR-0009](../decisions/ADR-0009-adapter-contract.md) and amended in [ADR-0010](../decisions/ADR-0010-refused-changes.md) , [ADR-0012](../decisions/ADR-0012-comparison.md) [ADR-0013](../decisions/ADR-0013-rejected-answers.md) and [ADR-0030](../decisions/ADR-0030-folder-turns.md). Storage and the daemon sync task are implemented ([T26 and T27](../logs/index.md)). The daemon uses synthetic mailboxes, and with `--sync` also the [IMAP and JMAP servers of stored accounts](connections.md#accounts-in-a-session). Evidence includes [protocol trials](../research/protocol-trials.md), [provider study](../research/providers.md) and [storage behaviour](sync-engine.md#storage-behavior--2026-12-22). The contract covers mail over JMAP and IMAP. Gmail and Graph are untested. Calendars get their own contract in backlog K.
 
 ## Who owns what
 
@@ -58,6 +58,7 @@ Rules, each with the reason it exists:
 10. **Full UID comparison** is needed for IMAP servers without QRESYNC, because they do not report deletions. An `EXPUNGE` that cannot be mapped to a UID voids the scan (D11).
 11. **A comparison always ends.** The ID after which it continues has to grow, or the daemon stops with a protocol error. It deletes nothing before the server's list is complete, and starts over if it is interrupted.
 12. **No message is left out.** One that the server names but the adapter cannot read is stored with a placeholder as its text ([why](rejected-answers.md)).
+13. **A scan can be left between two pages.** The daemon may ask for anything else in between, also in another folder, and later goes on from the stored position ([why](folder-turns.md)). An adapter must not need a new login for that. Nothing else is interrupted, because a report of changes has no position inside.
 
 ## Writes
 
@@ -101,7 +102,7 @@ The [loopback transport](../../crates/daemon/src/mailbox/jmap/submission.rs) use
 - `content` sends EmailSubmission/set once after the writer acknowledges `sending`. The primary creation receipt determines delivery even if the implicit Email/set fails.
 - A lost receipt permits a bounded [evidence check](submission.md#step-4--loopback-jmap-submission) inside the held attempt. Only a positive match can turn uncertainty into acceptance. SMTP has no equivalent.
 
-For a shared login, [the account task](../../crates/daemon/src/mailbox.rs) honors the saved server pause before claiming a submission. It can attempt one message before each sync round. A pause from submission also stops sync. An independent SMTP login keeps its own task.
+For a shared login, [the account task](../../crates/daemon/src/mailbox.rs) honors the saved server pause before claiming a submission. It can attempt one message before each sync round, and one between two pages of a scan. A pause from submission also stops sync. An independent SMTP login keeps its own task.
 
 ## Accounts
 
@@ -133,7 +134,7 @@ Each JSON response is capped at 4 MiB before decoding. A page that repeats the a
 
 [D30](../research/protocol-trials.md#d30--imap-in-the-daemon-tests) implemented the [Mailbox adapter](../../crates/daemon/src/mailbox/imap.rs), at first in daemon tests. Since step 3 of the [connection design](connections.md#imap-login) it connects with TLS and logs in with a password, also in the tests. [D32](../research/protocol-trials.md#d32--the-imap-adapter-against-dovecot) tried it against Dovecot. Each folder that can be opened is a scope, named as the server writes it.
 
-Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count compared`. Every UID below `next` was returned. Text is fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory and sparse UIDs cost no extra commands. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
+Scan tokens and cursors are the same string: `UIDVALIDITY modseq next count compared`. Every UID below `next` was returned. New messages are fetched as one `UID FETCH next:end` that is read page by page, so a page holds at most its own messages in memory. A scan does the same for one part of 1,000 messages after the other. When it opens the folder, it asks for the UID of every 1,000th message (`FETCH 1000,2000,… UID`), so gaps between UIDs do not matter. Without an answer to that, the rest is one part. Before any other command the adapter reads what is left of the running part and drops it. A scan keeps the modseq from its start (rule 3). A new message moves `next`, so a lost connection repeats at most one page of text.
 
 - **With QRESYNC,** SELECT reports flags and deletions. A report over one page keeps the old cursor until its last page (rule 2). It is held in memory and ends after at most 10,000 changes. A longer one expires the cursor. After the report only `next` moves, up to the UIDNEXT of that SELECT, so a round always ends.
 - **Without QRESYNC,** `count` is how many messages are below `next`, and `compared` dates the last [comparison](uid-comparison.md) or the initial CONDSTORE scan. New messages are a delta. A difference in the count triggers a comparison in the same poll, even when flags changed too.
@@ -153,7 +154,6 @@ Known limits, to settle before live accounts:
 - Without either extension, a flag changed elsewhere can take 10 minutes to show. A server that silently omits a flag from a CONDSTORE report may leave it stale until the daily comparison.
 - The text comes after the list, one folder after the other ([how](message-text.md#fetching-in-detail)).
 - Sender and subject share 8 KiB. A message with many hundreds of senders is listed without its subject if that comes later.
-- A long scan can still delay work in other folders of the same account, which the task visits serially.
 - A placeholder stays until the folder is scanned again.
 - A rejected answer still stops its folder if it is not a FETCH or if its UID is not certain.
 - Text must arrive in UID order, which servers do but the RFC does not promise. Any other order is a protocol error.
@@ -174,7 +174,7 @@ Before live accounts: the rest of the [connection design](connections.md#order-o
 
 Known limits of the sync task:
 
-- Folders take turns, so a long first scan holds back the others and their queued changes. Interleave them before real mailboxes.
+- Between two folders and between two pages of a scan, the task does [what the user waits for](folder-turns.md) first. A report of changes and a comparison still run to their end.
 - A server that says nothing while it owes an answer, or a network that went away during a call, holds the account for up to 60 seconds (`ANSWER_LIMIT`, since [T74](../logs/index.md#t74--a-limit-on-silence-in-a-call)). The account shows `synced` until then. A whole call still has 5 minutes. A server that needs more than 60 seconds before the first byte of an answer would be asked the same again and again.
 - Uploads keep the 5 minutes: the copy in Sent over IMAP, and the message and its submission over JMAP. SMTP has [limits of its own](submission.md).
-- Serializing JMAP sends and sync honors login-wide pauses but a long scan can delay the next send.
+- Serializing JMAP sends and sync honors login-wide pauses. During a scan one message is sent between two pages.

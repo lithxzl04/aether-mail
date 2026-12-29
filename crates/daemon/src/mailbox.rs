@@ -520,6 +520,11 @@ impl Wishes {
         hold(&self.opened).pop()
     }
 
+    /// How many opened messages and questions about files there are.
+    fn waiting(&self) -> usize {
+        hold(&self.opened).len() + hold(&self.wanted).len()
+    }
+
     pub fn want(&self, want: Want) {
         let mut wanted = hold(&self.wanted);
         wanted.retain(|other| !other.answer.is_closed());
@@ -537,13 +542,45 @@ impl Wishes {
     }
 }
 
+/// What goes before the rest of a round, so that the user never waits for the end of a long one.
+struct Urgent<T> {
+    wishes: Arc<Wishes>,
+    /// For an account that sends with the login that also syncs.
+    submission: Option<(T, Outbox)>,
+    texts: Texts,
+    /// When the next move may be sent, and when the next message of the outbox.
+    held: Option<Instant>,
+    leaves: Option<Instant>,
+    /// The inbox, and when it was last looked at.
+    inbox: Option<(String, Scope, Instant)>,
+    /// The inbox has to be scanned again, once the folder that has its turn is done.
+    void: bool,
+    /// Another folder should soon show what was moved, sent or filed.
+    soon: bool,
+}
+
+impl<T> Urgent<T> {
+    fn new(wishes: Arc<Wishes>, submission: Option<(T, Outbox)>) -> Self {
+        Self {
+            wishes,
+            submission,
+            texts: Texts::default(),
+            held: None,
+            leaves: None,
+            inbox: None,
+            void: false,
+            soon: false,
+        }
+    }
+}
+
 /// Runs until the session locks or the server refuses the login.
 pub async fn sync<M: Mailbox, T: Transport>(
     account: u64,
     mut mailbox: M,
     events: mpsc::Sender<Event>,
     wishes: Arc<Wishes>,
-    mut submission: Option<(T, Outbox)>,
+    submission: Option<(T, Outbox)>,
 ) {
     let db = Db { account, events };
     match db
@@ -559,47 +596,34 @@ pub async fn sync<M: Mailbox, T: Transport>(
     let mut failures = 0u32;
     // When to look at every folder. Until then, only at those where a change waits.
     let mut due = Instant::now();
-    let mut texts = Texts::default();
+    let mut urgent = Urgent::new(wishes, submission);
     // The folder that the server gave a hint about, and how many hints there were since the last
     // look at every folder.
     let mut news: Option<String> = None;
     let mut hints = 0;
     loop {
         // Share the login serially. A pause on either path precedes the next claim.
-        let step = match &mut submission {
-            Some((transport, outbox)) => outbox::send_one(account, transport, outbox).await,
-            None => Step::Idle(None),
-        };
-        let result = match step {
-            Step::Locked => return,
-            Step::Failed(error) => {
-                mailbox.disconnect();
-                Err(Stop::Server(error))
+        let result = match send(&db, &mut mailbox, &mut urgent).await {
+            Ok(sent) => {
+                let all = sent || Instant::now() >= due;
+                let round = round(&db, &mut mailbox, &mut urgent, all, news.as_deref()).await;
+                round.map(|round| (round, sent))
             }
-            Step::Attempted(_) => {
-                due = Instant::now();
-                round(&db, &mut mailbox, true, None).await
-            }
-            Step::Idle(_) => {
-                let all = Instant::now() >= due;
-                round(&db, &mut mailbox, all, news.as_deref()).await
-            }
+            Err(stop) => Err(stop),
         };
         news = None;
         // The round has shown that the server answers, so this try is not wasted.
         let result = match result {
-            Ok(round) => copy(&db, &mut mailbox).await.map(|copied| (round, copied)),
+            Ok(done) => copy(&db, &mut mailbox).await.map(|copied| {
+                urgent.soon |= copied;
+                done
+            }),
             Err(stop) => Err(stop),
         };
         let stop = match result {
-            Ok((round, copied)) => {
-                let Round {
-                    state,
-                    held,
-                    moved,
-                    folders,
-                } = round;
+            Ok((Round { state, folders }, sent)) => {
                 failures = 0;
+                let texts = &mut urgent.texts;
                 if let Some(state) = state {
                     texts.folders = folders;
                     due = Instant::now() + POLL;
@@ -613,16 +637,16 @@ pub async fn sync<M: Mailbox, T: Transport>(
                     }
                 }
                 // The message is in another folder now, which should show it soon.
-                if moved || copied {
+                if std::mem::take(&mut urgent.soon) {
                     due = Instant::now();
                 }
-                let Step::Idle(leaves) = step else {
+                if sent {
                     continue;
-                };
-                let waits = held.into_iter().chain(leaves).min();
-                let next = waits.map_or(due, |left| due.min(Instant::now() + left));
+                }
+                let waits = urgent.held.into_iter().chain(urgent.leaves);
+                let next = waits.fold(due, Instant::min);
                 let listens = hints < HINTS;
-                match rest(&db, &mut mailbox, &mut texts, &wishes, next, listens).await {
+                match rest(&db, &mut mailbox, &mut urgent, next, listens).await {
                     Ok(hint) => {
                         hints += u32::from(hint.is_some());
                         news = hint;
@@ -673,18 +697,16 @@ struct Texts {
 
 /// Fetches texts until the next round, which a change of the user starts early. So does a hint of
 /// the server, if the task `listens`. Then this is the folder it is about.
-async fn rest<M: Mailbox>(
+async fn rest<M: Mailbox, T>(
     db: &Db,
     mailbox: &mut M,
-    texts: &mut Texts,
-    wishes: &Wishes,
+    urgent: &mut Urgent<T>,
     next: Instant,
     mut listens: bool,
 ) -> Result<Option<String>, Stop> {
+    let Urgent { wishes, texts, .. } = urgent;
     loop {
-        let idle = texts.folders.is_empty()
-            && hold(&wishes.opened).is_empty()
-            && hold(&wishes.wanted).is_empty();
+        let idle = texts.folders.is_empty() && wishes.waiting() == 0;
         let until = if idle { next } else { Instant::now() };
         let mut woken = false;
         let hint = {
@@ -716,23 +738,123 @@ async fn rest<M: Mailbox>(
         if Instant::now() >= next {
             return Ok(None);
         }
-        // One piece of a file at a time, so a long one holds nothing up.
-        let done = if let Some((scope, id)) = wishes.take_opened() {
-            open(db, mailbox, texts, wishes, scope, id).await
-        } else if let Some(want) = wishes.take_wanted() {
-            give(db, mailbox, want).await
-        } else if woken {
-            Ok(())
-        } else {
-            fetch(db, mailbox, texts).await
-        };
-        match done {
-            // Those that failed together are tried alone. The next round finds out what became of
-            // a folder.
-            Err(Stop::Server(Failure::Protocol | Failure::Expired | Failure::AccessLost)) => {}
-            done => done?,
+        // Those that failed together are tried alone.
+        bearable(match serve(db, mailbox, texts, wishes).await {
+            Some(served) => served,
+            None if woken => Ok(()),
+            None => fetch(db, mailbox, texts).await,
+        })?;
+    }
+}
+
+/// Fetches what a user waits for, if there is something: the message that was opened last, or a
+/// piece of a file. One piece at a time, so a long one holds nothing up.
+async fn serve<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    texts: &mut Texts,
+    wishes: &Wishes,
+) -> Option<Result<(), Stop>> {
+    if let Some((scope, id)) = wishes.take_opened() {
+        return Some(open(db, mailbox, texts, wishes, scope, id).await);
+    }
+    let want = wishes.take_wanted()?;
+    Some(give(db, mailbox, want).await)
+}
+
+/// Leaves out a failure that concerns only one folder or message. The next round finds out what
+/// became of it.
+fn bearable(done: Result<(), Stop>) -> Result<(), Stop> {
+    match done {
+        Err(Stop::Server(Failure::Protocol | Failure::Expired | Failure::AccessLost)) => Ok(()),
+        done => done,
+    }
+}
+
+/// Does what cannot wait until the round is over. It is called between two folders, and between
+/// two pages of a scan. That one always goes on by a page before the next call, so nobody can stop
+/// it by asking for more.
+async fn between<M: Mailbox, T: Transport>(
+    db: &Db,
+    mailbox: &mut M,
+    urgent: &mut Urgent<T>,
+    scanned: Option<Scope>,
+) -> Result<(), Stop> {
+    // Those that wait now. Others can come as fast as they are answered.
+    for _ in 0..urgent.wishes.waiting() {
+        if let Some(served) = serve(db, mailbox, &mut urgent.texts, &urgent.wishes).await {
+            bearable(served)?;
         }
     }
+    let mut due = urgent.held.into_iter().chain(urgent.leaves);
+    if due.any(|at| at <= Instant::now()) | urgent.wishes.take_change() {
+        urgent.soon |= send(db, mailbox, urgent).await?;
+        for (scope, folder) in waiting(db).await?.0 {
+            let pushed = push(db, mailbox, &folder, scope, false).await;
+            if pushed.is_err() {
+                mailbox.disconnect();
+            }
+            bearable(pushed.map(|moved| urgent.soon |= moved))?;
+        }
+        urgent.soon |= copy(db, mailbox).await?;
+        urgent.held = waiting(db).await?.1;
+    }
+    // During a scan nobody listens for new mail.
+    if let Some((folder, scope, looked)) = &mut urgent.inbox
+        && looked.elapsed() >= POLL
+        && scanned != Some(*scope)
+    {
+        *looked = Instant::now();
+        let look = look(db, mailbox, folder, *scope).await;
+        if look.is_err() {
+            mailbox.disconnect();
+        }
+        bearable(look.map(|void| urgent.void |= void))?;
+    }
+    Ok(())
+}
+
+/// Sends a message, if the account has no task of its own for that. True if it tried, because
+/// there may be more.
+async fn send<M: Mailbox, T: Transport>(
+    db: &Db,
+    mailbox: &mut M,
+    urgent: &mut Urgent<T>,
+) -> Result<bool, Stop> {
+    let Some((transport, outbox)) = &mut urgent.submission else {
+        return Ok(false);
+    };
+    let (left, sent) = match outbox::send_one(db.account, transport, outbox).await {
+        Step::Locked => return Err(Stop::Locked),
+        Step::Failed(error) => {
+            mailbox.disconnect();
+            return Err(error.into());
+        }
+        Step::Attempted(_) => (Some(Duration::ZERO), true),
+        Step::Idle(left) => (left, false),
+    };
+    urgent.leaves = left.map(|left| Instant::now() + left);
+    Ok(sent)
+}
+
+/// The folders with a change that can be sent, and when the next one can be.
+async fn waiting(db: &Db) -> Result<(Vec<(Scope, String)>, Option<Instant>), Stop> {
+    let account = db.account;
+    let find = move |store: &mut Store| {
+        let (mut ready, mut next) = (Vec::new(), None);
+        for (scope, folder) in store.bound(account)? {
+            match store.outstanding(scope)? {
+                None | Some((_, OperationState::Blocked)) => {}
+                Some((_, state)) => match held(&state) {
+                    None => ready.push((scope, folder)),
+                    left => next = next.into_iter().chain(left).min(),
+                },
+            }
+        }
+        Ok((ready, next))
+    };
+    let (ready, next) = db.ask(find).await?;
+    Ok((ready, next.map(|left| Instant::now() + left)))
 }
 
 /// Fetches more of a message that the user opened, and tells the window. The user can ask again
@@ -898,34 +1020,30 @@ async fn wait_out(db: &Db, pause: Duration) {
 struct Round {
     /// The account's state for the user, if all folders were looked at.
     state: Option<String>,
-    /// How long until the next move may be sent.
-    held: Option<Duration>,
-    /// A message was moved.
-    moved: bool,
     /// The folders that are up to date.
     folders: VecDeque<(String, Scope)>,
 }
 
 /// Brings every folder up to date once, or only those where a change waits and the one with
 /// `news`. After any error the next round connects again.
-async fn round<M: Mailbox>(
+async fn round<M: Mailbox, T: Transport>(
     db: &Db,
     mailbox: &mut M,
+    urgent: &mut Urgent<T>,
     all: bool,
     news: Option<&str>,
 ) -> Result<Round, Stop> {
-    let result = visit(db, mailbox, all, news).await;
+    let result = visit(db, mailbox, urgent, all, news).await;
     if result.is_err() {
         mailbox.disconnect();
     }
     result
 }
 
-// shortcut: folders take turns, so a long first scan holds back the others and their queued
-// changes. Interleave them before real mailboxes.
-async fn visit<M: Mailbox>(
+async fn visit<M: Mailbox, T: Transport>(
     db: &Db,
     mailbox: &mut M,
+    urgent: &mut Urgent<T>,
     all: bool,
     news: Option<&str>,
 ) -> Result<Round, Stop> {
@@ -933,10 +1051,11 @@ async fn visit<M: Mailbox>(
     let mut lost = 0;
     let mut broken = false;
     let mut round = Round::default();
-    let folders = call(mailbox.folders()).await?;
+    let mut folders = VecDeque::from(call(mailbox.folders()).await?);
     // The login worked. The first round of a large mailbox can take long after this.
     db.show(FETCHING).await;
-    for folder in folders {
+    urgent.held = waiting(db).await?.1;
+    while let Some(folder) = folders.pop_front() {
         let name = folder.clone();
         let scope = db.ask(move |store| store.bind(account, &name)).await?;
         let wanted = all || news == Some(&folder);
@@ -944,21 +1063,25 @@ async fn visit<M: Mailbox>(
             continue;
         }
         let places = call(mailbox.mailboxes(&folder)).await?;
+        let inbox = places.iter().any(|p| p.role.as_deref() == Some("inbox"));
         db.ask(move |store| store.describe(scope, &places)).await?;
         let done = match push(db, mailbox, &folder, scope, false).await {
-            Ok((held, moved)) => match pull(db, mailbox, &folder, scope).await {
-                // Publishing the scan unblocked the queue. Recheck it before the next poll.
-                Ok(true) => push(db, mailbox, &folder, scope, true)
-                    .await
-                    .map(|(held, later)| (held, moved || later)),
-                Ok(false) => Ok((held, moved)),
-                Err(stop) => Err(stop),
-            },
+            Ok(moved) => {
+                urgent.soon |= moved;
+                match pull(db, mailbox, urgent, &folder, scope).await {
+                    // Publishing the scan unblocked the queue. Recheck it before the next poll.
+                    Ok(true) => push(db, mailbox, &folder, scope, true)
+                        .await
+                        .map(|moved| urgent.soon |= moved),
+                    pulled => pulled.map(drop),
+                }
+            }
             // A change that cannot be sent must not stop new mail from arriving.
             Err(stop @ Stop::Server(Failure::Protocol)) => {
-                pull(db, mailbox, &folder, scope).await.and(Err(stop))
+                let pulled = pull(db, mailbox, urgent, &folder, scope).await;
+                pulled.and(Err(stop))
             }
-            stopped => stopped,
+            Err(stop) => Err(stop),
         };
         match done {
             // Its messages and queued changes stay. The other folders go on.
@@ -971,13 +1094,23 @@ async fn visit<M: Mailbox>(
                 broken = true;
             }
             done => {
-                let (held, moved) = done?;
-                round.held = round.held.into_iter().chain(held).min();
-                round.moved |= moved;
+                done?;
+                if inbox {
+                    urgent.inbox = Some((folder.clone(), scope, Instant::now()));
+                }
                 round.folders.push_back((folder, scope));
             }
         }
+        if !folders.is_empty() {
+            between(db, mailbox, urgent, None).await?;
+        }
+        if std::mem::take(&mut urgent.void)
+            && let Some((inbox, ..)) = &urgent.inbox
+        {
+            folders.push_front(inbox.clone());
+        }
     }
+    urgent.held = waiting(db).await?.1;
     if broken {
         return Err(Failure::Protocol.into());
     }
@@ -1003,67 +1136,121 @@ async fn visit<M: Mailbox>(
 }
 
 /// Fetches and commits pages until the folder is current. Returns whether a scan was published.
-async fn pull<M: Mailbox>(
+async fn pull<M: Mailbox, T: Transport>(
     db: &Db,
     mailbox: &mut M,
+    urgent: &mut Urgent<T>,
     folder: &str,
     scope: Scope,
 ) -> Result<bool, Stop> {
     let mut scanned = false;
     let mut published = false;
-    // Where a comparison continues, and how far it has come.
-    let mut after: Option<String> = None;
-    let mut reached: Option<String> = None;
+    let mut walk = Walk::default();
     loop {
-        // Always from the committed position, never from the last answer.
-        let read =
-            move |store: &mut Store| Ok((store.checkpoint(scope)?, store.continuation(scope)?));
-        let (base, resume) = db.ask(read).await?;
-        let stored = match after.take() {
-            Some(after) => {
-                let window = move |store: &mut Store| store.stored(scope, &after, WINDOW);
-                Some(db.ask(window).await?)
-            }
-            None => None,
-        };
-        let from = match (base.cursor(), &resume) {
-            (Some(cursor), _) => match &stored {
-                Some(stored) => Position::Compare { cursor, stored },
-                None => Position::Since(cursor),
-            },
-            (None, Some(token)) => Position::Resume(token),
-            (None, None) => Position::Start,
-        };
-        let started = !matches!(from, Position::Start);
-        let next = match call(mailbox.page(folder, from, PAGE)).await {
-            Err(Failure::Expired) if started => Next::Rescan,
-            batch => commit(db, base.clone(), batch?).await?,
-        };
-        match next {
+        match advance(db, mailbox, folder, scope, &mut walk).await? {
             Next::Current => return Ok(published),
             Next::Published => published = true,
-            Next::More => {}
-            Next::Compare(from) if reached.as_ref() < Some(&from) => {
-                reached = Some(from.clone());
-                after = Some(from);
-            }
-            Next::Compare(_) => return Err(Failure::Protocol.into()),
+            // Only here, because a report of changes has no position inside.
+            Next::Part => between(db, mailbox, urgent, Some(scope)).await?,
+            Next::More | Next::Compare(_) => {}
             // One new scan per round, so a server that expires every position cannot loop.
             Next::Rescan if scanned => return Err(Failure::Expired.into()),
             Next::Rescan => {
                 scanned = true;
-                reached = None;
-                mailbox.disconnect();
-                db.ask(move |store| store.apply(&base, Page::Reset, &[]))
-                    .await?;
+                walk = Walk::default();
+                reset(db, mailbox, scope).await?;
             }
         }
     }
 }
 
+/// Fetches what changed in a folder, but starts no scan. True if it needs one.
+async fn look<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    folder: &str,
+    scope: Scope,
+) -> Result<bool, Stop> {
+    let known = move |store: &mut Store| Ok(store.checkpoint(scope)?.cursor().is_some());
+    if !db.ask(known).await? {
+        return Ok(true);
+    }
+    let mut walk = Walk::default();
+    loop {
+        match advance(db, mailbox, folder, scope, &mut walk).await? {
+            Next::Current => return Ok(false),
+            Next::Rescan => {
+                reset(db, mailbox, scope).await?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gives up the position of a folder, so that the next page is the first one of a new scan.
+async fn reset<M: Mailbox>(db: &Db, mailbox: &mut M, scope: Scope) -> Result<(), Stop> {
+    mailbox.disconnect();
+    let reset = move |store: &mut Store| {
+        let base = store.checkpoint(scope)?;
+        store.apply(&base, Page::Reset, &[])
+    };
+    db.ask(reset).await.map(drop)
+}
+
+/// Where a comparison continues, and how far it has come.
+#[derive(Default)]
+struct Walk {
+    after: Option<String>,
+    reached: Option<String>,
+}
+
+/// Fetches and commits one page.
+async fn advance<M: Mailbox>(
+    db: &Db,
+    mailbox: &mut M,
+    folder: &str,
+    scope: Scope,
+    walk: &mut Walk,
+) -> Result<Next, Stop> {
+    // Always from the committed position, never from the last answer.
+    let read = move |store: &mut Store| Ok((store.checkpoint(scope)?, store.continuation(scope)?));
+    let (base, resume) = db.ask(read).await?;
+    let stored = match walk.after.take() {
+        Some(after) => {
+            let window = move |store: &mut Store| store.stored(scope, &after, WINDOW);
+            Some(db.ask(window).await?)
+        }
+        None => None,
+    };
+    let from = match (base.cursor(), &resume) {
+        (Some(cursor), _) => match &stored {
+            Some(stored) => Position::Compare { cursor, stored },
+            None => Position::Since(cursor),
+        },
+        (None, Some(token)) => Position::Resume(token),
+        (None, None) => Position::Start,
+    };
+    let started = !matches!(from, Position::Start);
+    let next = match call(mailbox.page(folder, from, PAGE)).await {
+        Err(Failure::Expired) if started => Next::Rescan,
+        batch => commit(db, base.clone(), batch?).await?,
+    };
+    if let Next::Compare(from) = &next {
+        if walk.reached.as_ref() >= Some(from) {
+            return Err(Failure::Protocol.into());
+        }
+        walk.reached = Some(from.clone());
+        walk.after = Some(from.clone());
+    }
+    Ok(next)
+}
+
 enum Next {
     Current,
     More,
+    /// A part of a scan is stored, and there is more.
+    Part,
     Published,
     Compare(String),
     Rescan,
@@ -1100,7 +1287,7 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
         return Err(Failure::Protocol.into());
     }
     let (page, next) = match coverage {
-        Coverage::Part(token) => (Page::More(token), Next::More),
+        Coverage::Part(token) => (Page::More(token), Next::Part),
         Coverage::Full(cursor) => (Page::Complete(cursor), Next::Published),
         Coverage::Delta { cursor, more } => {
             let next = if more { Next::More } else { Next::Current };
@@ -1145,14 +1332,14 @@ async fn commit(db: &Db, base: aether_core::Checkpoint, batch: Batch) -> Result<
 
 /// Sends the folder's queued changes in order, and finds out what became of an uncertain one.
 /// Such a change is never sent again. If no check confirms it, it is given up, so that it cannot
-/// hold up the others for good (ADR-0019).
+/// hold up the others for good (ADR-0019). Returns whether a message was moved.
 async fn push<M: Mailbox>(
     db: &Db,
     mailbox: &mut M,
     folder: &str,
     scope: Scope,
     after_scan: bool,
-) -> Result<(Option<Duration>, bool), Stop> {
+) -> Result<bool, Stop> {
     let mut moved = false;
     while let Some((operation, state)) = db.ask(move |store| store.outstanding(scope)).await? {
         let id = operation.id;
@@ -1160,12 +1347,8 @@ async fn push<M: Mailbox>(
         match state {
             // A new scan has to end first.
             OperationState::Blocked => break,
-            // The user can still take it back. A longer wait means that the clock was set back.
-            OperationState::Held(until)
-                if (1..=HOLD.as_millis()).contains(&left(until).as_millis()) =>
-            {
-                return Ok((Some(left(until)), moved));
-            }
+            // The user can still take it back.
+            _ if held(&state).is_some() => break,
             OperationState::Pending | OperationState::Held(_) => {
                 // Uncertain before the first byte leaves, so a lock or crash cannot repeat it.
                 db.ask(move |store| store.claim(scope)).await?;
@@ -1246,11 +1429,19 @@ async fn push<M: Mailbox>(
             }
         }
     }
-    Ok((None, moved))
+    Ok(moved)
 }
 
-fn left(until: Duration) -> Duration {
-    until.saturating_sub(since_1970())
+/// How long the user can still take a change back. A longer wait than that means that the clock was
+/// set back.
+fn held(state: &OperationState) -> Option<Duration> {
+    let OperationState::Held(until) = state else {
+        return None;
+    };
+    let left = until.saturating_sub(since_1970());
+    (1..=HOLD.as_millis())
+        .contains(&left.as_millis())
+        .then_some(left)
 }
 
 /// One folder with invented messages and three mailboxes, as with JMAP. Nothing but the user
