@@ -2,7 +2,9 @@
 
 ## Start here
 
-**T78 • Rollout of T77 • 2026-12-29** — No task is in progress. The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. Everything up to here is in `master` with pull request 4, merged as the user asked, after all 263 enabled tests had passed once more on its last commit. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
+**T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. **Open, each only with the user's yes:** the [calendar](design/calendar.md) and the [external editor](design/external-editor.md), both proposed and not approved, with questions at their ends. Deleting the four mails of the trial (`try.py clean`). Pushing `master`. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
+
+**T78 • Rollout of T77 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. Everything up to here is in `master` with pull request 4, merged as the user asked, after all 263 enabled tests had passed once more on its last commit. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
 
 **T77 • Folders that take turns • 2026-12-29** — Built, tested and passed at a local Dovecot: a star during the scan of 20,000 mails was at the server after 0.1 s instead of 10.6 s. The scripts are in `.cargo/webkit-update/trials/turns`. [Log](logs/index.md#t77--folders-that-take-turns) · [Numbers](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)
 
@@ -42,10 +44,10 @@
 
 **The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
 
-**Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. A suspend passed too (T76). Still to be checked: Wi-Fi that goes off while Aether is idle, and incoming mail after several hours of `IDLE`. The T68 report above covers the observed Spam placement.
+**Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. A suspend passed too (T76). Wi-Fi that goes off while Aether is idle passed (T79). Still to be checked: incoming mail after several hours of `IDLE`, and a full scan. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
-- writing in an external editor. ADR-0026 leaves it to a proposal of its own
+- writing in an external editor ([proposed](design/external-editor.md)) and the calendar ([proposed](design/calendar.md))
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
 - who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review

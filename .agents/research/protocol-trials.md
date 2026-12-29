@@ -1095,3 +1095,36 @@ High confidence for Dovecot in this setup. Not covered: Gmail, JMAP with a real 
 - The rehearsal at a local Dovecot, with every answer 0.45 s late, took 35.4 s with T74 and 4.1 s with T77. Dovecot counts changes per folder, so nothing more was asked there.
 
 High confidence for this account. Not covered: a full scan at Gmail, an opened mail and a move during a look there, and a slow or broken network.
+
+## D59 • Opening, moving and a lost network at Gmail
+
+2026-12-29 • The user asked for the checks that D58 and D55 had left open. The same approved account, laptop and package (T77). Two new steps of `.cargo/gmail-trial/try.py`, `visit` and `idle`, acted only on four mails that they sent themselves. Both were tried at a local Dovecot first.
+
+**An opened file and a move during an ordinary look**
+
+|What|When|Until|
+|---|---|---|
+|File of 300 kB opened|while Aether only waits|6.4 s|
+|The same|1.6 s into a look|6.8 s|
+|The same|1.3 s into a look|4.3 s|
+|Move from the inbox to the trash|its 10 s ended 2.4 s into a look|read back 4.4 s later|
+|Move from the trash to the inbox|its 10 s ended at the edge of a look|read back 5.8 s later|
+
+The file was unchanged each time. So a look does not hold up either of them any more. The second move does not show this, because it missed the look.
+
+**Wi-Fi goes off while Aether only waits**
+
+|What|Off for 13 s|Off for 101 s|
+|---|---|---|
+|Aether notices|not at all, nothing broke|after 31 s, and says so|
+|Wi-Fi itself is back after it was turned on|3.6 s|32.6 s|
+|A new mail, sent after that|in the list 5 s after Gmail had taken it|in the list 39 s after Wi-Fi was back|
+|The first round after the reconnect is over|—|56 to 65 s after Wi-Fi was back|
+|Changes that Aether gave up|none|none|
+
+- **31 s fits the design,** which expected about 40 s at most for an idle connection.
+- **The wait for the next try** is 30 to 60 s after so many failures, and does not grow further. It is probably most of the 39 s, which was not measured apart. Aether does not know that the network is back.
+- **The first round was longer than in D55,** where login and round took 8 s. Here it went on for at least 17 s after the inbox was done. It is not known why. A mail had just arrived, and then Gmail counts every folder as changed (D58). At the local Dovecot T74 and T77 took the same, 14.6 and 14.5 s with 17 requests each, so T77 is not the likely cause.
+- **`fetching` shows after every reconnect,** not only before the first sync, as [T78](../logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) says.
+
+High confidence for what was seen, one run each. Not covered: a full scan at Gmail, several hours of `IDLE`, a mail from somebody else during the outage, and a Wi-Fi that stays connected but passes nothing on.

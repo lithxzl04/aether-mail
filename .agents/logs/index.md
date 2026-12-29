@@ -782,3 +782,14 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 - The step `look` was tried first at a local Dovecot, with both builds. The first try found that `aetherd status` says `fetching` only before the first sync, so the step goes by the times of the requests.
 - The first try to switch stopped at a check of the script, before it had changed anything: the daemon had been started through the link and not by its full path.
 - `try.py clean` deleted the mail of this trial for good, as the user asked.
+
+### T79 • Two proposals and the last checks at Gmail
+
+2026-12-29 • The user asked for research and a plan for the calendar, then the proposal for an external editor, then the open checks at Gmail. No code of Aether was changed.
+
+- **Calendar:** [proposal](../design/calendar.md), evidence [K3 to K5](../research/calendar.md). Three research agents read public pages, and the claims that the plan depends on were read again. Not approved.
+- **External editor:** [proposal](../design/external-editor.md), evidence [G7](../research/gui-frameworks.md#g7--an-editor-that-leaves-nothing-on-the-disk--2026-12-29). It corrects G6: a file can be kept out of swap without root. Not approved.
+- **Gmail: passed** ([D59](../research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)). A look does not hold up an opened file or a move. After Wi-Fi was off for 13 and 101 s, new mail came by itself again.
+- The first two rehearsals of the step `idle` said that a mail was missing which was there. The script stopped too early, and it took a mail for unsent that only had no folder for its copy.
+- Wi-Fi was off for 113 s altogether, as the user had agreed to.
+- Four mails of this trial are still at Gmail. `try.py clean` removes them for good and needs the user's yes.
