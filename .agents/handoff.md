@@ -2,7 +2,7 @@
 
 ## Start here
 
-**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. The user looked at real mails and found them good. `dark-mail` is pushed with a pull request into `master`, as the user asked. **Open:** the merge, only with the user's yes. [Log](logs/index.md#t84--rollout-of-the-pictures)
+**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. The user looked at real mails and found them good. Everything up to here is in `master` with pull request 5, which the user merged. No task is in progress. [Log](logs/index.md#t84--rollout-of-the-pictures)
 
 **T83 • Pictures from the internet • 2026-12-29** — Built and tested on the branch `dark-mail`, package `aether-t83`. Opening a mail loads its pictures through the daemon, except invisible ones and those in spam. Dark bars stay dark, and attached pictures need no key any more. Rolled out with T84. [Log](logs/index.md#t83--pictures-from-the-internet) · [Design](design/remote-pictures.md#built)
 
@@ -10,7 +10,7 @@
 
 **T81 • Dark mail • 2026-12-29** — Built and tested on the branch `dark-mail`, which contains `external-editor` (T80). Designed mail is darkened, `b` shows its original colours, and nothing is white on white any more. The package `aether-t81` has both, rolled out with T82. [Log](logs/index.md#t81--dark-mail) · [Design](design/dark-mail.md#built)
 
-**T80 • An external editor • 2026-12-29** — `Ctrl+E` opens the text of a draft in Neovim or another editor. On the branch `external-editor`, not pushed, rolled out with T82. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
+**T80 • An external editor • 2026-12-29** — `Ctrl+E` opens the text of a draft in Neovim or another editor. Rolled out with T82. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
 
 **T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. The mails of the trial are deleted. The user then approved the [external editor](design/external-editor.md), which is built (T80). **Open:** the [calendar](design/calendar.md) is proposed and not approved, with questions at its end. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
 
@@ -42,7 +42,7 @@
 
 **The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
 
-**In `master`:** everything up to T78, with pull requests 1 to 3 from `nicer-window` and 4 from `folder-turns`. The notes of T76 were pushed straight to it, as the user asked. Ask before the next push. Both branches are deleted, here and on GitHub, as the user asked. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
+**In `master`:** everything up to T84, with pull requests 1 to 3 from `nicer-window`, 4 from `folder-turns` and 5 from `dark-mail`. The notes of T76 were pushed straight to it, as the user asked. Ask before the next push. These branches are deleted, here and on GitHub, as the user asked. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
 
 **Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
 
