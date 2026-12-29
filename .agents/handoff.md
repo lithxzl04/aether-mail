@@ -2,7 +2,7 @@
 
 ## Start here
 
-**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. **Open:** the user looks at real mails. The push and a pull request of `dark-mail` only with the user's yes. [Log](logs/index.md#t84--rollout-of-the-pictures)
+**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. The user looked at real mails and found them good. `dark-mail` is pushed with a pull request into `master`, as the user asked. **Open:** the merge, only with the user's yes. [Log](logs/index.md#t84--rollout-of-the-pictures)
 
 **T83 • Pictures from the internet • 2026-12-29** — Built and tested on the branch `dark-mail`, package `aether-t83`. Opening a mail loads its pictures through the daemon, except invisible ones and those in spam. Dark bars stay dark, and attached pictures need no key any more. Rolled out with T84. [Log](logs/index.md#t83--pictures-from-the-internet) · [Design](design/remote-pictures.md#built)
 
