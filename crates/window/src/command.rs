@@ -19,6 +19,10 @@ pub enum Place {
     Message,
     /// The attachments of a message.
     Files,
+    /// The coming days of the calendars.
+    Days,
+    /// One of their events.
+    Event,
     /// The list of all keys.
     Keys,
 }
@@ -145,6 +149,10 @@ pub const COMMANDS: &[Command] = &[
         .button("Back")
         .icon("go-previous-symbolic"),
     on(Place::Accounts, "a", "add", |w| w.add_account()).button("Add"),
+    on(Place::Accounts, "<Shift>a", "add a calendar", |w| {
+        w.add_calendar()
+    })
+    .button("Add a calendar"),
     on(Place::Accounts, "e", "name and copies", Window::edit_sender).button("Name and copies"),
     on(Place::Accounts, "d", "remove", Window::remove_account).button("Remove"),
     on(Place::Accounts, "j", "next", |w| w.go_account(1)),
@@ -411,6 +419,64 @@ pub const COMMANDS: &[Command] = &[
         Window::show_keys,
     ),
     on(Place::Files, "x", "stop saving", Window::stop),
+    // Like those of the mail list, as far as there is something for them to do.
+    on(Place::Days, "<Control>0", "all inboxes", |w| {
+        w.switch_inbox(0)
+    }),
+    on(Place::Days, "<Control>1", "first account", |w| {
+        w.switch_inbox(1)
+    }),
+    on(Place::Days, "<Control>2", "second account", |w| {
+        w.switch_inbox(2)
+    }),
+    on(Place::Days, "j", "next", |w| w.go_date(1)),
+    on(Place::Days, "k", "previous", |w| w.go_date(-1)),
+    on(Place::Days, "l|o", "open", Window::open_date),
+    on(Place::Days, "m|h", "mailboxes", |w| w.enter_mailboxes())
+        .button(MAILBOXES)
+        .icon("sidebar-show-symbolic"),
+    on(Place::Days, "a", "add a calendar", |w| w.add_calendar()).button("Add a calendar"),
+    on(Place::Days, "c", "write", Window::write)
+        .button(WRITE)
+        .icon("mail-message-new-symbolic")
+        .apart(),
+    on(Place::Days, "<Control>d", "down", |w| w.go_date(10)),
+    on(Place::Days, "<Control>u", "up", |w| w.go_date(-10)),
+    on(Place::Days, "g", "first", |w| w.go_date(i32::MIN)),
+    on(Place::Days, "<Shift>g", "last", |w| w.go_date(i32::MAX)),
+    on(Place::Days, "<Control>l", "lock", Window::lock),
+    on(
+        Place::Days,
+        "question|<Shift>question",
+        "all keys",
+        Window::show_keys,
+    ),
+    on(Place::Days, "x", "stop saving", Window::stop),
+    on(Place::Event, "h|q|Escape", "back", Window::leave_date)
+        .button("Back")
+        .icon("go-previous-symbolic"),
+    on(Place::Event, "p|<Shift>k", "previous", |w| w.turn_date(-1))
+        .button("Previous")
+        .icon("go-up-symbolic"),
+    on(Place::Event, "n|<Shift>j", "next", |w| w.turn_date(1))
+        .button("Next")
+        .icon("go-down-symbolic"),
+    on(Place::Event, "j", "down", |w| w.scroll_date(0.1)),
+    on(Place::Event, "k", "up", |w| w.scroll_date(-0.1)),
+    on(Place::Event, "<Control>d", "half a page down", |w| {
+        w.scroll_date(0.5);
+    }),
+    on(Place::Event, "<Control>u", "half a page up", |w| {
+        w.scroll_date(-0.5);
+    }),
+    on(Place::Event, "<Control>l", "lock", Window::lock),
+    on(
+        Place::Event,
+        "question|<Shift>question",
+        "all keys",
+        Window::show_keys,
+    ),
+    on(Place::Event, "x", "stop saving", Window::stop),
     on(
         Place::Keys,
         "h|q|Escape|question|<Shift>question",

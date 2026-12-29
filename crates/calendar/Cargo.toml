@@ -1,0 +1,9 @@
+[package]
+name = "aether-calendar"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Time zones (ADR-0034), as this system has them. No copy of them is built in.
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

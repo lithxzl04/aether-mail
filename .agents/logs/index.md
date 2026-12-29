@@ -847,3 +847,55 @@ Not rolled out and not pushed. `aether-t83` in `.cargo/gmail-trial` is the new p
 - **The window of the user was gone afterwards.** Nothing in the logs says why, and the user may have closed it. In a trial with invented mails, the windows of T81 and of T83 both stayed open when the daemon stopped, and asked for the passphrase after it was back.
 
 Not checked: the new version with real mail. The user unlocks it and looks.
+
+### T85 • Events and their dates
+
+2026-12-30 • The user approved steps 1 and 2 of the [calendar](../design/calendar.md) and wanted them built in the cloud, because a build on the laptop takes half an hour ([ADR-0034](../decisions/ADR-0034-calendar.md)). This is step 1. [What was built](../design/calendar.md#step-1--events-and-their-dates--2026-12-30).
+
+- **The trial:** [K6](../research/calendar.md#k6--the-dates-of-a-series--2026-12-30), 35,000 random rules and series against `python-dateutil`. It takes about a minute, and the same number gives the same cases.
+- **A crate of its own,** `aether-calendar`, because the trial has to use the same code as Aether.
+- **Found by the trial in the own code:** an event with an absurd length was not shown at all, and nothing said so.
+- **Found by reading the change again:** a series with more than 1 MiB of changed dates would have been left out as one event that is too large. Each changed date is an event of its own now.
+- **Mistakes of the trial itself:** its first expected dates were cut off after 400, `dateutil` knows no summer time after 2037, and one hard case was worked out wrong. The text of RFC 5545 could not be opened there.
+- **Tests in the cloud:** the format, Clippy for the whole workspace with the window, and the tests, 11 of them new. The unpatched WebKitGTK 2.54.3 of the pinned nixpkgs came ready-made, so the window was compiled there too. 286 of 287 passed at once. `what_the_editor_saves_comes_back` in the window failed in some runs and passed in others. The window was not changed.
+- **`cargo audit`** passes with two warnings: the known one about `chrono`, and that `field-offset` 0.3.7 was withdrawn by its author. That package comes with GTK and was here before.
+
+### T86 • Calendars from a link
+
+2026-12-30 • Step 2 of the [calendar](../design/calendar.md), approved with [T85](#t85--events-and-their-dates) and built in the cloud too. [What was built and what differs](../design/calendar.md#step-2--calendars-from-a-link--2026-12-30). Only invented calendars and local servers were used.
+
+- **Tests:** 299 and one ignored as before, 12 of them new and 11 from T85. In the last run of all at once 298 passed. `a_file_takes_turns_with_changes_and_texts` failed, as it did on the untouched `master` in the same container, and passed by itself. The editor test of T85 failed in one of two runs. Clippy for the whole workspace, the format and `cargo audit` pass, with the two warnings of T85.
+- **The real window and daemon** on an invisible screen (Xvfb) in the cloud, with an HTTPS server on the same computer: adding a calendar in the terminal and in the window, a bad link, a wrong certificate, the list, an open event, a window of 540 points, removing, a lock and an unlock. The names that a screen reader gets were read over AT-SPI. For that a changed copy of the daemon was used, which may ask this computer and needs no logind. The window was the real one.
+- **Without time zones on the system,** as in a build with Nix, the new tests pass too.
+- **Measured** with a full calendar of 4 MiB in a release build ([numbers](../design/calendar.md#step-2--calendars-from-a-link--2026-12-30)).
+- **Found in the real window:** it said "Nothing in the next 30 days" about a calendar that was never here.
+- **Found by reading the change again:** new mail built the list of dates again, and a screen reader would have read out the line each time.
+- **Mistakes of the trial:** its first certificate was one that no program accepts, which showed that the window says so, and a wrong key was pressed in the form.
+
+**To do on the laptop:** `nix build` and `nix flake check` were never run for this, because they would have compiled WebKitGTK. The window was compiled with GTK 4.24.1 and the unpatched WebKitGTK 2.54.3 of the pinned nixpkgs. The profile of the user becomes v11 with the first unlock of the new version, so a rollout keeps `aether-t83` for going back together with `profile.v10.db`.
+
+### T87 • The calendar on the laptop
+
+2026-12-30 • The branch `calendar` from the cloud session was checked on the user's laptop, as the user asked. Its first push had been refused, until the user gave the GitHub app access. No code was changed.
+
+- **Read:** the storage with its migration, the requests, the questions on the socket, the date code and the page. Nothing had to be corrected. The [standard](../research/calendar.md#k7--the-four-readings-in-the-standard--2026-12-30) agrees with two of the four open readings and leaves two open.
+- **Tests:** 299 passed and one ignored as before, in a single run, twice. Clippy and the format are clean. `cargo audit` names `chrono` as before, and `field-offset`, which came with GTK and was withdrawn. `nix build` and `nix flake check` passed without a build of WebKit. The package is `/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd`, linked as `aether-t86`.
+- **The real window and daemon** from the package, on the invisible screen, with a profile that `aether-t83` had made and an invented calendar server: `.cargo/webkit-update/trials/calendar/window.sh NAME APP DAEMON OLD-DAEMON look|hard`.
+  - The v10 profile was taken over, with a copy. `aether-t83` refuses it then, and opens the copy.
+  - A calendar was added through the form. Left out, moved and cancelled dates, whole days and a night were right, and what is not understood was marked.
+  - Half a file, a page for signing in, more than 4 MiB, a server that hangs, a redirect that leads home and a link that is gone each had their own state. Mail came meanwhile after 1.5 s, and a lock took 0.01 s.
+  - With 8,100 events of 3.6 MB the list took 2 ms.
+  - The link was in no output and in no file.
+- **The trials of pictures and dark mail** passed too, because they share the requests and the window.
+
+Not checked: a real calendar, how fresh Google's link is, and Orca. Nothing is merged or rolled out.
+
+### T88 • Rollout of the calendar
+
+2026-12-30 • The user asked for the rollout, before any merge. The outbox was empty and no window was open. The daemon of T83 stopped through its control socket, and `/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd` started with the same profile, locked and registered with logind. `aether` links to it.
+
+**The first unlock turns the profile into v11** and leaves `profile.v10.db` beside it for 7 days. `aether-t83` cannot open the profile after that. To go back: stop the daemon, move `profile.db` with its `-wal` and `-shm` away, copy `profile.v10.db` to `profile.db`, and point `aether` at the package of `aether-t83`. Local changes since then are lost, such as drafts. This was tried with an invented profile ([T87](#t87--the-calendar-on-the-laptop)).
+
+**The real profile** is unlocked and v11, with its copy beside it and all of its mail. The log has three lines of SQLCipher about page 1. A wrong passphrase leaves the same ones in an invented profile, and the right one leaves none.
+
+Not checked: a real calendar. When the user asked for the pull request, there was no calendar in the profile yet.

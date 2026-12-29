@@ -4,10 +4,10 @@
 mod mail;
 
 pub use mail::{
-    ARCHIVE, Account, Attached, Attachment, Decision, Departing, File, GONE, Heading, INBOX,
-    INTERRUPTED, Kept, Mail, Mailbox, Mailboxes, Moved, Order, PICTURE, PROTOCOL, Piece, Recipient,
-    Refused, Reply, Row, SEEN, STARRED, Saved, Sent, Sort, State, Stopper, TOO_LARGE, TRASH, Text,
-    Typed, UNREACHABLE, name, picture_kind, receive, send, send_bytes,
+    ARCHIVE, Account, Attached, Attachment, Calendar, Date, Days, Decision, Departing, File, GONE,
+    Heading, INBOX, INTERRUPTED, Kept, Mail, Mailbox, Mailboxes, Moved, Order, PICTURE, PROTOCOL,
+    Piece, Recipient, Refused, Reply, Row, SEEN, STARRED, Saved, Sent, Sort, State, Stopper,
+    TOO_LARGE, TRASH, Text, Typed, UNREACHABLE, name, picture_kind, receive, send, send_bytes,
 };
 
 use rustix::{net::sockopt::socket_peercred, process::geteuid};
@@ -32,7 +32,10 @@ pub const STOP: u8 = 4;
 /// These two change the accounts of an unlocked Aether (ADR-0025). The body is made with [`lines`].
 pub const ADD: u8 = 5;
 pub const REMOVE: u8 = 6;
-/// For the body of these two.
+/// The same for its calendars (ADR-0034).
+pub const ADD_CALENDAR: u8 = 7;
+pub const REMOVE_CALENDAR: u8 = 8;
+/// For the body of these four.
 pub const MAX_CHANGE: usize = 5 * MAX_PASS;
 /// Both are beside the control socket.
 pub const LOCK_SOCKET: &str = "lock.sock";
@@ -101,8 +104,8 @@ pub fn lines(values: &[&str]) -> io::Result<Zeroizing<String>> {
 }
 
 /// Sends one command to the daemon at `endpoint` and returns its reply. Only [`UNLOCK`], with the
-/// passphrase, [`ADD`] and [`REMOVE`] take a body. What the daemon refuses is an error with its
-/// reason as text.
+/// passphrase, and those that change accounts or calendars take a body. What the daemon refuses is
+/// an error with its reason as text.
 pub fn control(endpoint: &Path, command: u8, body: Zeroizing<String>) -> io::Result<String> {
     let mut path = endpoint.to_owned();
     if command == LOCK {
@@ -120,7 +123,7 @@ pub fn control(endpoint: &Path, command: u8, body: Zeroizing<String>) -> io::Res
     drop(body);
     let patience = match command {
         // Deleting a large mailbox takes minutes. A lock ends it.
-        ADD | REMOVE => 15 * 60,
+        ADD | REMOVE | ADD_CALENDAR | REMOVE_CALENDAR => 15 * 60,
         _ => 15,
     };
     socket.set_read_timeout(Some(Duration::from_secs(patience)))?;

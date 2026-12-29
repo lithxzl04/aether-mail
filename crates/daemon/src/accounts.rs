@@ -1,8 +1,9 @@
 //! Changes to the mail accounts of a profile. `aetherd account` makes them itself while the profile
-//! is locked (ADR-0008), and the daemon for the window (ADR-0025).
-use crate::{secrets, unlock_error};
-use aether_ipc::{ADD, invalid};
-use aether_storage::{Account, Error, Server, Servers, Store};
+//! is locked (ADR-0008), and the daemon for the window (ADR-0025). The daemon changes the calendars
+//! in the same way (ADR-0034).
+use crate::{calendar, secrets, unlock_error};
+use aether_ipc::{ADD, ADD_CALENDAR, REMOVE, REMOVE_CALENDAR, invalid};
+use aether_storage::{Account, Calendar, Error, Server, Servers, Store};
 use std::{io, path::Path};
 use zeroize::Zeroizing;
 
@@ -80,6 +81,8 @@ fn servers(address: &str, args: &[&str]) -> io::Result<(Servers, bool)> {
 pub enum Change {
     Add(Account),
     Remove(String),
+    AddCalendar(Calendar),
+    RemoveCalendar(String),
 }
 
 impl Change {
@@ -115,13 +118,17 @@ impl Change {
                     })?,
                 )
             }
-            [pass, address] if command != ADD => (pass, Self::Remove(address.into())),
+            [pass, address] if command == REMOVE => (pass, Self::Remove(address.into())),
+            [pass, link, name] if command == ADD_CALENDAR => {
+                (pass, Self::AddCalendar(calendar::new(name, link)?))
+            }
+            [pass, name] if command == REMOVE_CALENDAR => (pass, Self::RemoveCalendar(name.into())),
             _ => return Err(invalid()),
         };
         Ok((Zeroizing::new(pass.to_owned()), change))
     }
 
-    /// Returns the ID of a new account. After an error nothing is changed.
+    /// Returns the ID of what is new. After an error nothing is changed.
     pub fn make(&self, store: &mut Store) -> io::Result<Option<u64>> {
         match self {
             Self::Add(account) => {
@@ -140,6 +147,8 @@ impl Change {
                 })?;
                 found(removed).map(|()| None)
             }
+            Self::AddCalendar(new) => calendar::add(store, new).map(Some),
+            Self::RemoveCalendar(name) => calendar::remove(store, name).map(|()| None),
         }
     }
 }

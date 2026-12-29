@@ -48,11 +48,11 @@ Opening a v7 profile turns it into v8 in one transaction ([SQL](../../crates/sto
 
 ## Migration
 
-Opening a v6, v7 or v8 profile, with the passphrase or the recovery code, first turns it into v9 ([profile.rs](../../crates/storage/src/profile.rs), [SQL](../../crates/storage/src/migrate-v9.sql), [ADR-0022](../decisions/ADR-0022-message-text.md)). N is the old version:
+Opening a v6 to v10 profile, with the passphrase or the recovery code, first turns it into v11 ([profile.rs](../../crates/storage/src/profile.rs)). v6, v7 and v8 become v9 ([SQL](../../crates/storage/src/migrate-v9.sql), [ADR-0022](../decisions/ADR-0022-message-text.md)), v9 becomes v10 ([SQL](../../crates/storage/src/writing.sql), [ADR-0026](../decisions/ADR-0026-writing-mail.md)) and v10 becomes v11 ([SQL](../../crates/storage/src/calendar.sql), [ADR-0034](../decisions/ADR-0034-calendar.md)). The last two only add. N is the old version:
 
 1. Move the write-ahead log into `profile.db` and close it.
-2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, give up the moves and deletions that wait in it, and run SQLite's integrity check on every page. Then name it `profile.vN.db`.
-3. Change `profile.db` in one transaction. From v6 it takes two, with v7 in between ([SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)).
+2. Copy it, open the copy with the key, mark the mail in it that waits to be sent as `unknown`, give up the moves and deletions that wait in it and the copies for the folder of sent mail, and run SQLite's integrity check on every page. Then name it `profile.vN.db`.
+3. Change `profile.db`, in one transaction for each version in between. From v6 the first is v7 ([SQL](../../crates/storage/src/migrate-v7.sql), [ADR-0011](../decisions/ADR-0011-connections.md)).
 
 A failure or crash at any point leaves a usable older profile, and the next unlock tries again. It needs free space for a second copy.
 

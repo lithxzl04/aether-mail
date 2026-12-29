@@ -24,6 +24,8 @@ The next migration uses the same rules for its copy.
 
 **Addition for v9** ([ADR-0022](../decisions/ADR-0022-message-text.md)): v8 can hold moves and deletions that wait. In the copy they are marked as given up, for the same reason as mail. Flags still go on, because a wrong one is easy to change back.
 
+**Addition for v11** ([ADR-0034](../decisions/ADR-0034-calendar.md)): v10 can hold sent mail whose copy still has to go into the folder for sent mail. In the copy of the profile that is marked as failed, or after going back it could be filed a second time. **For the next version:** from v11 on a copy holds the secret links of calendars. Removing a calendar then has to delete the copies too, as removing an account does. Now it does not, because no copy of today has one.
+
 ## Limits
 
 - An unlocked daemon does not check the age. The copy can stay longer than 7 days until the next unlock.

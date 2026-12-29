@@ -1,9 +1,9 @@
 use aether_core::Scope;
 use aether_ipc::{
-    ADD, ARCHIVE, Decision, INBOX, Mail, Mailbox, Moved, REMOVE, Reply, Row, SEEN, STARRED, Sent,
-    Sort, State, TRASH, Typed, control, lines,
+    ADD, ADD_CALENDAR, ARCHIVE, Decision, INBOX, Mail, Mailbox, Moved, REMOVE, REMOVE_CALENDAR,
+    Reply, Row, SEEN, STARRED, Sent, Sort, State, TRASH, Typed, control, lines,
 };
-use aether_storage::{Error, Outgoing, RecipientState, Store};
+use aether_storage::{Error, Event, Outgoing, RecipientState, Store};
 use dbus::{Message, channel::Channel};
 use std::{
     fs,
@@ -752,6 +752,114 @@ fn the_window_adds_and_removes_accounts() {
     assert!(accounts().is_empty());
     let status = command(root, "status").output().unwrap().stdout;
     assert_eq!(status, b"unlocked\n");
+}
+
+#[test]
+fn calendars_are_added_read_and_removed_and_their_link_is_never_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    create(root);
+    // It leads home, so nobody is ever asked.
+    let link = "https://localhost/synthetic-secret-link.ics";
+    let calendar = |args: &[&str], secrets: &[&str]| {
+        let mut command = command(root, "calendar");
+        command.args(args);
+        // This also checks that no secret is printed.
+        let output = run(command, secrets);
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        match output.status.success() {
+            true => Ok(text(&output.stdout)),
+            false => Err(text(&output.stderr)),
+        }
+    };
+    let added = calendar(&["add", "Work"], &[PASS, link]).unwrap();
+    assert!(added.starts_with("added calendar 1"), "{added}");
+    for (args, secrets, expected) in [
+        (
+            &["add", "work"][..],
+            &[PASS, link][..],
+            "already is a calendar",
+        ),
+        (
+            &["add", "Home"],
+            &[PASS, "http://localhost/other-secret-link"],
+            "begin with https://",
+        ),
+        (&["add", "Home"], &[PASS], "invalid"),
+        (&["add", "Home", link], &[PASS], "usage"),
+        (
+            &["add", "Home"],
+            &["not the right one", link],
+            "wrong passphrase",
+        ),
+        (&["remove", "Home"], &[PASS], "no calendar with this name"),
+    ] {
+        let error = calendar(args, secrets).unwrap_err();
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+    assert_eq!(calendar(&["list"], &[PASS]).unwrap(), "1 Work\n");
+
+    // As if it had been downloaded.
+    let raw = "BEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Invented\r\nDESCRIPTION:Bring cake\r\n\
+        DTSTART:20270101T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n";
+    let event = Event {
+        uid: "1".into(),
+        mark: 1,
+        ends: None,
+        raw: raw.into(),
+    };
+    let mut store = Store::unlock(&root.join("aether/profile"), PASS).unwrap();
+    let none = Default::default();
+    store.replace_events(1, b"", &[event], &none, 5).unwrap();
+    drop(store);
+
+    let (_bus, _daemon, _logind) = serve(root, &["--sync"]);
+    unlock_again(root);
+    wait_status(root, "unlocked calendar-1=private-address");
+    let socket = root.join("aether/mail.sock");
+    let mut mail = Mail::open(&socket).unwrap();
+    let (new_year, week) = (1_798_761_600, 7 * 86_400);
+    let days = mail.days(new_year, new_year + 2 * week).unwrap();
+    let one = &days.calendars[0];
+    let shown = (&*one.name, &*one.state, one.checked);
+    assert_eq!(shown, ("Work", "private-address", Some(5)));
+    let starts: Vec<_> = days.dates.iter().map(|date| date.start).collect();
+    assert_eq!(starts, [new_year + 9 * 3600, new_year + week + 9 * 3600]);
+    let (date, text) = mail.event(&days.dates[1]).unwrap().unwrap();
+    assert_eq!((&date, &*text), (&days.dates[1], "Bring cake"));
+    assert_eq!((date.end - date.start, &*date.title), (3600, "Invented"));
+    assert!(mail.days(0, 400 * 86_400).is_err());
+
+    // The window does the same without a terminal.
+    let control_path = root.join("aether/control.sock");
+    let change = |code, values: &[&str]| {
+        let changed = control(&control_path, code, lines(values).unwrap());
+        changed.map_err(|error| error.to_string())
+    };
+    let other = "webcal://localhost/another-secret-link";
+    assert_eq!(
+        change(ADD_CALENDAR, &[PASS, other, "Home"]),
+        Ok("unlocked".into())
+    );
+    let error = change(ADD_CALENDAR, &[PASS, "ftp://localhost/secret", "Third"]).unwrap_err();
+    assert!(
+        error.contains("https://") && !error.contains("secret"),
+        "{error}"
+    );
+    let error = change(REMOVE_CALENDAR, &["wrong", "Work"]).unwrap_err();
+    assert_eq!(error, "that is not your Aether passphrase");
+    assert_eq!(
+        change(REMOVE_CALENDAR, &[PASS, "Work"]),
+        Ok("unlocked".into())
+    );
+    let mut mail = Mail::open(&socket).unwrap();
+    let days = mail.days(new_year, new_year + week).unwrap();
+    let names: Vec<_> = days.calendars.iter().map(|one| &*one.name).collect();
+    assert_eq!((names, days.dates.len()), (vec!["Home"], 0));
+    let locked = command(root, "lock").output().unwrap();
+    assert!(locked.status.success());
+    assert!(mail.days(0, 0).is_err());
 }
 
 #[test]

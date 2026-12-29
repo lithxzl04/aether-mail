@@ -1,6 +1,6 @@
 use aether_core::{CheckpointError, Scope};
 use aether_storage::{
-    Account, Change, Envelope, Error, Marks, Operation, OperationState, Outgoing, Page,
+    Account, Calendar, Change, Envelope, Error, Marks, Operation, OperationState, Outgoing, Page,
     RecipientState, Refusal, Reply, Server, Servers, Store,
 };
 use std::{
@@ -422,9 +422,9 @@ fn refuse_other_versions_and_symlinked_profiles() {
     ));
 
     // v1 to v5 profiles are refused, not migrated (ADR-0006 to ADR-0010). Future versions too.
-    // ADR-0011 migrates v6, ADR-0022 v7 and v8, and ADR-0026 v9.
+    // ADR-0011 migrates v6, ADR-0022 v7 and v8, ADR-0026 v9, and ADR-0034 v10.
     let file = path.join("profile.db");
-    for version in [1, 2, 3, 4, 5, 11] {
+    for version in [1, 2, 3, 4, 5, 12] {
         let db = rusqlite::Connection::open(&file).unwrap();
         db.key(Some("main"), key.expose(), false).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
@@ -936,4 +936,91 @@ fn a_v9_profile_keeps_all_its_mail() {
     let state = "SELECT state FROM submission_recipient";
     let state: String = copy.query_row(state, [], |r| r.get(0)).unwrap();
     assert_eq!(state, "unknown");
+}
+
+#[test]
+fn a_v10_profile_keeps_everything_and_can_go_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    let key = Store::create(&dir, PASS).unwrap();
+    let file = dir.join("profile.db");
+    let open = |path: &std::path::Path| {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.key(Some("main"), key.expose(), false).unwrap();
+        db
+    };
+    let (fresh, _) = dump(&open(&file));
+    fs::remove_file(&file).unwrap();
+    let old = open(&file);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // Unchanged since v10.
+    for part in [
+        include_str!("../src/schema.sql"),
+        include_str!("../src/mail.sql"),
+        include_str!("../src/writing.sql"),
+    ] {
+        old.execute_batch(part).unwrap();
+    }
+    old.execute_batch(
+        "INSERT INTO account VALUES(3,'a@example.test','synthetic a',0,'Ann',1);
+        INSERT INTO server VALUES(3,'imap','localhost',993,0,'a'),(3,'smtp','localhost',465,0,'a');
+        INSERT INTO scope VALUES(x'0000000000000003',x'0000000000000001',x'0000000000000009',
+            'cursor',NULL,4,4,'INBOX');
+        INSERT INTO message VALUES(1,x'0000000000000003',x'0000000000000001','m1','','',1,5,
+            10,'Zoe','aethermigrated',1);
+        INSERT INTO intent VALUES(1,x'0000000000000003',x'0000000000000001',
+            x'01010101010101010101010101010101',x'3E02','pending',4,0,0,NULL);
+        INSERT INTO submission VALUES(1,x'0000000000000003',
+            x'02020202020202020202020202020202','a@example.test','idle',1,'wanted',0);
+        INSERT INTO submission_chunk VALUES(1,0,x'0304');
+        INSERT INTO submission_recipient VALUES(1,'to@example.test','accepted',1,99,0,250,NULL),
+            (1,'you@example.test','queued',0,99,0,NULL,NULL);
+        INSERT INTO draft VALUES(1,x'0000000000000003',2,5,NULL,NULL,'to','','','hi','words','','');
+        INSERT INTO draft_file VALUES(1,1,'a.txt','text/plain',2);
+        INSERT INTO draft_chunk VALUES(1,0,x'0506');
+        CREATE TABLE event(a);",
+    )
+    .unwrap();
+    let before = dump(&old);
+    drop(old);
+
+    // One that fails changes nothing.
+    assert!(Store::unlock(&dir, PASS).is_err());
+    let old = open(&file);
+    assert!(dump(&old) == before);
+    old.execute_batch("DROP TABLE event").unwrap();
+    let before = dump(&old);
+    drop(old);
+
+    drop(Store::unlock(&dir, PASS).unwrap());
+    let (schema, rows) = dump(&open(&file));
+    assert_eq!(schema, fresh);
+    assert_eq!(rows, before.1);
+    let mut db = Store::unlock(&dir, PASS).unwrap();
+    let calendar = Calendar {
+        name: "Work".into(),
+        link: Zeroizing::new("https://calendar.example.test/a.ics".into()),
+        checked: None,
+    };
+    assert_eq!(db.add_calendar(&calendar), Ok(1));
+    drop(db);
+
+    // Going back sends nothing, moves nothing and files no second copy.
+    let copy = dir.join("profile.v10.db");
+    let (schema, rows) = dump(&open(&copy));
+    assert_eq!(schema, before.0);
+    let mut marked = before.1.clone();
+    for row in &mut marked {
+        for (table, was, is) in [
+            ("submission ", "wanted", "failed"),
+            ("submission_recipient ", "queued", "unknown"),
+            ("intent ", "\"pending\"", "\"refused\""),
+            ("intent ", "Null]", "Text(\"conflict\")]"),
+        ] {
+            if row.starts_with(table) {
+                *row = row.replace(was, is);
+            }
+        }
+    }
+    assert_eq!(rows, marked);
 }

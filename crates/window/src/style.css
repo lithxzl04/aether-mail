@@ -83,6 +83,9 @@ popover > contents { background: @raised; color: @text; border: 1px solid @line;
 check, radio { background: @raised; border: 1px solid @quiet; }
 check:checked, radio:checked { background: @accent; color: @on-accent; }
 
+/* The name of the day stands inside the first line of it, over its whole width. */
+.days row { padding: 0; min-height: 0; }
+.days .event-row { min-height: 34px; padding: 0 16px; border-bottom: 1px solid alpha(@line,0.65); }
 .day { background: @raised; color: @quiet; padding: 8px 20px; font-weight: bold; font-size: 0.86em; border-bottom: 1px solid @line; }
 .initials { min-width: 38px; min-height: 38px; background: alpha(@accent,0.2); color: @accent; border-radius: 50%; font-weight: bold; }
 .side button.main image { color: @on-accent; }

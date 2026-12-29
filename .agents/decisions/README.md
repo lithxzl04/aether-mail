@@ -65,3 +65,5 @@
 [ADR-0032](ADR-0032-dark-mail.md) darkens designed mail with a filter of WebKit, leaves mail alone that is dark already, and shows the original colours with `b`.
 
 [ADR-0033](ADR-0033-remote-pictures.md) loads the pictures of an open mail through the daemon, except invisible ones and those in spam, keeps dark bars dark, and shows attached pictures without a key.
+
+[ADR-0034](ADR-0034-calendar.md) approves the first two steps of the calendar: own code for events and dates after a trial, `jiff` for time zones, and a calendar from a secret link that can only be read, in the profile v11.

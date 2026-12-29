@@ -2,14 +2,15 @@
 //! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020), and
 //! from there back to the inbox or away for good (ADR-0021). Files inside a message are handed over
 //! from the server in pieces and kept nowhere (ADR-0023). Pictures from the internet are loaded for
-//! whoever shows the message (ADR-0033). Drafts are kept here until they are sent (ADR-0026).
+//! whoever shows the message (ADR-0033). Drafts are kept here until they are sent (ADR-0026). The
+//! dates of the calendars are calculated here (ADR-0034).
 //! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
 //! has one question and one answer at a time. Only the content of a file is not JSON. It follows
 //! the answer in the same way, or the question if it is for a draft.
 use crate::{
-    hold,
+    calendar, hold,
     mailbox::{Bell, Failure, File, Found, HOLD, Job, Piece, Want, Wishes},
     outbox::since_1970,
     pictures,
@@ -17,6 +18,7 @@ use crate::{
     tls,
     writing::{self, Answer as To, Unfit},
 };
+use aether_calendar::jiff::tz::TimeZone;
 use aether_core::Scope;
 use aether_ipc::{
     GONE, INTERRUPTED, PROTOCOL, SEEN, STARRED, TOO_LARGE, UNREACHABLE, invalid, name, receive,
@@ -76,6 +78,8 @@ pub struct Desk {
     events: mpsc::Sender<Event>,
     /// Wakes the task of an account.
     wishes: Mutex<BTreeMap<u64, Arc<Wishes>>>,
+    /// How the last download of each calendar went.
+    feeds: Mutex<BTreeMap<u64, String>>,
     /// For the servers of pictures, from the first one on.
     trusted: OnceLock<Option<Arc<ClientConfig>>>,
 }
@@ -321,6 +325,7 @@ impl Desk {
             revision: AtomicU64::new(0),
             events,
             wishes: Mutex::default(),
+            feeds: Mutex::default(),
             trusted: OnceLock::new(),
         }
     }
@@ -328,6 +333,19 @@ impl Desk {
     /// Tells the account's task what the user wants.
     pub fn wishes(&self, account: u64) -> Arc<Wishes> {
         hold(&self.wishes).entry(account).or_default().clone()
+    }
+
+    /// Says how a calendar is doing.
+    pub fn tell(&self, calendar: u64, state: &str) {
+        let before = hold(&self.feeds).insert(calendar, state.into());
+        if before.as_deref() != Some(state) {
+            self.notify();
+        }
+    }
+
+    /// What was told about the calendars.
+    pub fn told(&self) -> BTreeMap<u64, String> {
+        hold(&self.feeds).clone()
     }
 
     /// Serves a client whose user was checked, on a thread of its own.
@@ -437,6 +455,8 @@ impl Desk {
                     }
                     Err(fault) => Err(fault),
                 },
+                Some("days") => self.days(&question),
+                Some("event") => self.event(&question),
                 Some("fetch") => self.fetch(&question),
                 Some("flag") => self.flag(&question),
                 Some("move") => self.relocate(&question),
@@ -801,6 +821,48 @@ impl Desk {
         let (name, copies) = (name.as_str().map(str::to_owned), copies.as_bool());
         let change = move |store: &mut Store| store.set_sender(account, name.as_deref(), copies);
         Ok(json!({"stored":self.store(change)?}))
+    }
+
+    /// The dates of the calendars within a time. The reader is free again before they are
+    /// calculated, so that nobody waits for that.
+    fn days(&self, question: &Value) -> Answer {
+        let time = calendar::window(question["from"].as_i64(), question["until"].as_i64());
+        let time = time.ok_or(Fault::Invalid)?;
+        let revision = self.revision.load(Ordering::SeqCst);
+        let (calendars, events) = {
+            let reader = hold(&self.reader);
+            let reader = reader.as_ref().ok_or(Fault::Storage)?;
+            let events = match time.0 < time.1 {
+                true => reader.events(time.0.as_second())?,
+                false => Vec::new(),
+            };
+            (reader.calendars()?, events)
+        };
+        let locked = || hold(&self.clients).is_none();
+        let days = calendar::days(&calendars, &events, time, &TimeZone::system(), locked);
+        let calendar::Days { dates, more, lost } = days.ok_or(Fault::Storage)?;
+        let told = self.told();
+        let state = |id| told.get(&id).cloned().unwrap_or_default();
+        Ok(
+            json!({"revision":revision,"calendars":calendar::list(&calendars, state),
+            "dates":dates,"more":more,"lost":lost}),
+        )
+    }
+
+    /// One date with all that is written there.
+    fn event(&self, question: &Value) -> Answer {
+        let event = question["event"].as_i64().ok_or(Fault::Invalid)?;
+        let start = question["start"].as_i64().ok_or(Fault::Invalid)?;
+        let (calendars, event) = {
+            let reader = hold(&self.reader);
+            let reader = reader.as_ref().ok_or(Fault::Storage)?;
+            (reader.calendars()?, reader.event(event)?)
+        };
+        let found = event.and_then(|event| {
+            let of = calendars.iter().find(|one| one.id == event.calendar)?;
+            calendar::event(of, &event, start, &TimeZone::system())
+        });
+        Ok(found.unwrap_or(json!({"date":null})))
     }
 
     fn answer(&self, question: &Value) -> Answer {

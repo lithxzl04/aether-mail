@@ -1,22 +1,13 @@
 //! Pictures from the internet in the HTML of a mail (ADR-0033). The window gets numbers in the
 //! place of their addresses and asks for them by number, so only what stands in the mail is ever
 //! asked for. Any stranger can write these addresses. Pictures attached to the mail keep their name.
-use crate::mailbox::unless;
+use crate::{
+    mailbox::unless,
+    reach::{INTERNET, Reach},
+};
 use aether_ipc::{PICTURE, invalid, picture_kind};
-use reqwest::{
-    Client, Url,
-    dns::{Addrs, Name, Resolve, Resolving},
-    header, redirect, retry,
-};
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    ops::Range,
-    os::unix::net::UnixStream,
-    pin::pin,
-    time::Duration,
-};
-use tokio::{net::lookup_host, time::timeout};
+use std::{io, ops::Range, os::unix::net::UnixStream, pin::pin, time::Duration};
+use tokio::time::timeout;
 use tokio_rustls::rustls::ClientConfig;
 
 /// Different pictures of one mail. The others keep their address, which leads nowhere.
@@ -25,9 +16,6 @@ const LONGEST: usize = 4096;
 const LARGEST: usize = 5 << 20;
 /// For one picture, with the lookup of its name and all redirects.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-const REDIRECTS: usize = 5;
-/// Says as little as possible. Some servers refuse a request without it.
-const PROGRAM: &str = "Mozilla/5.0";
 /// Elements whose content is no HTML.
 const RAW: [&str; 8] = [
     "style", "script", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
@@ -273,136 +261,35 @@ fn decode(raw: &str) -> String {
     text + rest
 }
 
-/// Whether an address belongs to the public internet. All others are at home, on this computer or
-/// in a private network, and a mail must not reach those.
-fn public(address: IpAddr) -> bool {
-    let v4 = |address: Ipv4Addr| {
-        let [a, b, c, _] = address.octets();
-        !(address.is_private()
-            || address.is_loopback()
-            || address.is_link_local()
-            || address.is_documentation()
-            || a == 0
-            // Shared by providers, and used by Tailscale.
-            || (a == 100 && b & 0xc0 == 64)
-            || (a, b, c) == (192, 0, 0)
-            || (a == 198 && b & 0xfe == 18)
-            || a >= 224)
-    };
-    match address.to_canonical() {
-        IpAddr::V4(address) => v4(address),
-        // shortcut: a network that has only IPv6 and translates to IPv4 gets no pictures from
-        // servers with only IPv4. Allow 64:ff9b::/96 once somebody has such a network.
-        IpAddr::V6(address) => {
-            let [a, b, ..] = address.segments();
-            let tunnel = a == 0x2002 || (a == 0x2001 && b == 0);
-            a & 0xe000 == 0x2000 && !tunnel && (a, b) != (0x2001, 0xdb8)
-        }
-    }
+/// Loads a picture. `None` if there is none at this address, or none that may be loaded.
+async fn load(reach: Reach, tls: &ClientConfig, address: &str) -> Option<Vec<u8>> {
+    let answer = reach.get(tls, address, LARGEST, None).await.ok()??;
+    picture_kind(&answer.body).map(|_| answer.body)
 }
 
-/// Which addresses may be asked. The tests have a server of their own.
-#[derive(Clone, Copy)]
-struct Reach {
-    allowed: fn(IpAddr) -> bool,
-    /// `None` is the usual one.
-    port: Option<u16>,
-}
-
-const INTERNET: Reach = Reach {
-    allowed: public,
-    port: None,
-};
-
-impl Resolve for Reach {
-    fn resolve(&self, name: Name) -> Resolving {
-        let allowed = self.allowed;
-        Box::pin(async move {
-            // The port of the address itself takes the place of 0.
-            let all = lookup_host((name.as_str(), 0)).await?;
-            let all: Vec<SocketAddr> = all.filter(|one| allowed(one.ip())).collect();
-            match all.is_empty() {
-                true => Err("no public address".into()),
-                false => Ok(Box::new(all.into_iter()) as Addrs),
-            }
-        })
-    }
-}
-
-impl Reach {
-    /// The address that is really asked, or `None` if none may be.
-    fn check(self, mut url: Url) -> Option<Url> {
-        // A number in the place of a name would not go through the lookup.
-        url.domain()?;
-        if url.scheme() == "http" {
-            url.set_scheme("https").ok()?;
-        }
-        url.set_username("").ok()?;
-        url.set_password(None).ok()?;
-        (url.scheme() == "https" && url.port() == self.port).then_some(url)
-    }
-
-    async fn load(self, tls: &ClientConfig, address: &str) -> Option<Vec<u8>> {
-        // shortcut: a connection for each picture. Share them once mails with many pictures are
-        // found to be slow.
-        let http = Client::builder()
-            .tls_backend_preconfigured(tls.clone())
-            .https_only(true)
-            .dns_resolver(self)
-            .redirect(redirect::Policy::none())
-            .no_proxy()
-            .retry(retry::never())
-            .user_agent(PROGRAM)
-            .build()
-            .ok()?;
-        let mut url = Url::parse(address).ok()?;
-        for _ in 0..=REDIRECTS {
-            url = self.check(url)?;
-            let mut response = http.get(url.clone()).send().await.ok()?;
-            if response.status().is_redirection() {
-                let next = response.headers().get(header::LOCATION)?;
-                url = url.join(next.to_str().ok()?).ok()?;
-                continue;
-            }
-            let announced = response.content_length().unwrap_or(0);
-            if response.status() != 200 || announced > LARGEST as u64 {
-                return None;
-            }
-            let mut picture = Vec::new();
-            while let Some(part) = response.chunk().await.ok()? {
-                if picture.len() + part.len() > LARGEST {
-                    return None;
-                }
-                picture.extend_from_slice(&part);
-            }
-            return picture_kind(&picture).map(|_| picture);
-        }
-        None
-    }
-
-    fn fetch(
-        self,
-        tls: &ClientConfig,
-        address: &str,
-        client: &UnixStream,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().build()?;
-        // It is the same socket for both, and the next question is waited for as before.
-        client.set_nonblocking(true)?;
-        let loaded = runtime.block_on(async {
-            // Nothing may be sent before the answer, so the client is gone, as after a lock.
-            let socket = tokio::net::UnixStream::from_std(client.try_clone()?)?;
-            let gone = pin!(async { drop(socket.readable().await) });
-            unless(gone, timeout(PATIENCE, self.load(tls, address)))
-                .await
-                .ok_or_else(invalid)
-        });
-        // Never wait here for a lookup.
-        runtime.shutdown_background();
-        client.set_nonblocking(false)?;
-        Ok(loaded?.ok().flatten())
-    }
+/// See [`fetch`].
+fn fetch_from(
+    reach: Reach,
+    tls: &ClientConfig,
+    address: &str,
+    client: &UnixStream,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build()?;
+    // It is the same socket for both, and the next question is waited for as before.
+    client.set_nonblocking(true)?;
+    let loaded = runtime.block_on(async {
+        // Nothing may be sent before the answer, so the client is gone, as after a lock.
+        let socket = tokio::net::UnixStream::from_std(client.try_clone()?)?;
+        let gone = pin!(async { drop(socket.readable().await) });
+        unless(gone, timeout(PATIENCE, load(reach, tls, address)))
+            .await
+            .ok_or_else(invalid)
+    });
+    // Never wait here for a lookup.
+    runtime.shutdown_background();
+    client.set_nonblocking(false)?;
+    Ok(loaded?.ok().flatten())
 }
 
 /// Loads a picture on the thread of its client, apart from all mail. `None` if there is no picture
@@ -412,7 +299,7 @@ pub fn fetch(
     address: &str,
     client: &UnixStream,
 ) -> io::Result<Option<Vec<u8>>> {
-    INTERNET.fetch(tls, address, client)
+    fetch_from(INTERNET, tls, address, client)
 }
 
 #[cfg(test)]
@@ -525,51 +412,6 @@ mod tests {
         assert_eq!(addresses("<td width=1 background=//a.test/1>").len(), 1);
     }
 
-    #[test]
-    fn only_the_public_internet_is_reached() {
-        for (address, expected) in [
-            ("93.184.215.14", true),
-            ("100.63.0.1", true),
-            ("2606:2800:21f::1", true),
-            ("127.0.0.1", false),
-            ("0.0.0.0", false),
-            ("10.1.2.3", false),
-            ("172.16.0.1", false),
-            ("192.168.1.1", false),
-            ("169.254.169.254", false),
-            ("100.100.100.100", false),
-            ("198.18.0.1", false),
-            ("224.0.0.1", false),
-            ("255.255.255.255", false),
-            ("::1", false),
-            ("::", false),
-            ("::ffff:192.168.1.1", false),
-            ("fe80::1", false),
-            ("fd7a:115c:a1e0::1", false),
-            ("ff02::1", false),
-            ("2002:c0a8:101::1", false),
-        ] {
-            assert_eq!(public(address.parse().unwrap()), expected, "{address}");
-        }
-        let check = |address: &str| INTERNET.check(Url::parse(address).unwrap());
-        let real = |address: &str| check(address).map(String::from);
-        assert_eq!(
-            real("http://me:secret@a.test/1").as_deref(),
-            Some("https://a.test/1")
-        );
-        for address in [
-            "https://93.184.215.14/",
-            "https://2130706433/",
-            "https://0x7f.1/",
-            "https://[::1]/",
-            "https://a.test:8443/",
-            "ftp://a.test/",
-            "file:///etc/passwd",
-        ] {
-            assert_eq!(real(address), None, "{address}");
-        }
-    }
-
     /// Answers each path in its own way, and tells what it was asked.
     fn server() -> (Reach, mpsc::Receiver<String>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -637,7 +479,7 @@ mod tests {
         let port = reach.port.unwrap();
         let get = |path: &str| {
             let address = format!("https://localhost:{port}{path}");
-            reach.fetch(&trusting(), &address, &client).unwrap()
+            fetch_from(reach, &trusting(), &address, &client).unwrap()
         };
         assert_eq!(get("/picture").as_deref(), Some(PNG));
         let request = told.recv().unwrap().to_ascii_lowercase();
@@ -663,19 +505,22 @@ mod tests {
         assert!(start.elapsed() < PATIENCE * 2);
         // An address without encryption gets it too.
         let plain = format!("http://localhost:{port}/picture");
-        let loaded = reach.fetch(&trusting(), &plain, &client).unwrap();
+        let loaded = fetch_from(reach, &trusting(), &plain, &client).unwrap();
         assert_eq!(loaded.as_deref(), Some(PNG));
 
         // Nobody is asked if the name leads home, or if the certificate is wrong.
         while told.try_recv().is_ok() {}
         let home = Reach {
-            allowed: public,
+            allowed: INTERNET.allowed,
             ..reach
         };
         let address = format!("https://localhost:{port}/picture");
-        assert_eq!(home.fetch(&trusting(), &address, &client).unwrap(), None);
+        assert_eq!(
+            fetch_from(home, &trusting(), &address, &client).unwrap(),
+            None
+        );
         let system = crate::tls::trust().unwrap();
-        assert_eq!(reach.fetch(&system, &address, &client).unwrap(), None);
+        assert_eq!(fetch_from(reach, &system, &address, &client).unwrap(), None);
         assert!(told.try_recv().is_err());
     }
 
@@ -689,7 +534,7 @@ mod tests {
             other.shutdown(Shutdown::Both).unwrap();
             Instant::now()
         });
-        assert!(reach.fetch(&trusting(), &address, &client).is_err());
+        assert!(fetch_from(reach, &trusting(), &address, &client).is_err());
         assert!(lock.join().unwrap().elapsed() < Duration::from_millis(500));
     }
 }

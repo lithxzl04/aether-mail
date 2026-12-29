@@ -1,7 +1,10 @@
-//! The page with the accounts, and the form that adds or removes one (ADR-0025).
-use super::{Window, ask, command, row_of, select, step};
+//! The page with the accounts and calendars, and the form that adds or removes one (ADR-0025,
+//! ADR-0034).
+use super::{Window, ask, calendar, command, row_of, select, step};
 use crate::command::Place;
-use aether_ipc::{ADD, Account, Mail, REMOVE, STATUS, lines};
+use aether_ipc::{
+    ADD, ADD_CALENDAR, Account, Calendar, Mail, REMOVE, REMOVE_CALENDAR, STATUS, lines,
+};
 use gtk4::{self as gtk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -15,12 +18,45 @@ use zeroize::Zeroizing;
 /// nothing else would tell.
 const AGAIN: Duration = Duration::from_secs(2);
 
-/// An account on the page.
+/// An account or a calendar on the page.
 struct Line {
-    account: Account,
-    /// What it says about the account.
+    who: Who,
+    /// What it says about it.
     state: gtk::Label,
     row: gtk::ListBoxRow,
+}
+
+#[derive(Clone)]
+enum Who {
+    Account(Account),
+    Calendar(Calendar),
+}
+
+impl Who {
+    fn name(&self) -> String {
+        match self {
+            Self::Account(account) => account.address.clone(),
+            Self::Calendar(calendar) => format!("Calendar {}", calendar.name),
+        }
+    }
+
+    /// What the status of the daemon says about it.
+    fn state(&self, status: &str) -> String {
+        match self {
+            Self::Account(account) => about(status, account.id),
+            Self::Calendar(calendar) => calendar::about(status, calendar.id),
+        }
+    }
+}
+
+/// What the form is for.
+#[derive(Default)]
+enum Purpose {
+    #[default]
+    Add,
+    Remove(String),
+    AddCalendar,
+    RemoveCalendar(String),
 }
 
 /// The servers of the form and one value that they need.
@@ -78,13 +114,18 @@ pub struct Accounts {
     starttls: gtk::CheckButton,
     /// What only IMAP needs.
     sending: Vec<gtk::Widget>,
+    /// The same for a calendar.
+    link_fields: gtk::Grid,
+    title_of_link: gtk::Entry,
+    link: gtk::PasswordEntry,
     pass: gtk::PasswordEntry,
     problem: gtk::Label,
     go: gtk::Button,
-    /// The account that the form removes, or `None` if it adds one.
-    leaving: RefCell<Option<String>>,
-    /// Whether the daemon is changing the accounts. It locks Aether for that, which must not empty
-    /// the form.
+    purpose: RefCell<Purpose>,
+    /// Whether the form was opened on the page with the coming days.
+    from_days: Cell<bool>,
+    /// Whether the daemon is changing something. It locks Aether for that, which must not empty the
+    /// form.
     changing: Cell<bool>,
 }
 
@@ -199,6 +240,12 @@ impl Accounts {
             smtp: Server::new(),
             starttls: gtk::CheckButton::with_label("Use STARTTLS"),
             sending: Vec::new(),
+            link_fields: gtk::Grid::builder()
+                .row_spacing(6)
+                .column_spacing(12)
+                .build(),
+            title_of_link: gtk::Entry::new(),
+            link: gtk::PasswordEntry::builder().show_peek_icon(true).build(),
             pass: gtk::PasswordEntry::builder().show_peek_icon(true).build(),
             problem: gtk::Label::builder()
                 .css_classes(["error"])
@@ -206,7 +253,8 @@ impl Accounts {
                 .xalign(0.0)
                 .build(),
             go: gtk::Button::builder().halign(gtk::Align::Start).build(),
-            leaving: RefCell::default(),
+            purpose: RefCell::default(),
+            from_days: Cell::new(false),
             changing: Cell::new(false),
         };
         new.arrange();
@@ -307,6 +355,18 @@ impl Accounts {
             }
         });
 
+        for (at, (name, widget)) in (0..).zip([
+            ("Name", self.title_of_link.upcast_ref::<gtk::Widget>()),
+            ("Secret link", self.link.upcast_ref()),
+        ]) {
+            let left = gtk::Label::builder().label(name).xalign(0.0).build();
+            let named = gtk::accessible::Relation::LabelledBy(&[left.upcast_ref()]);
+            widget.update_relation(&[named]);
+            widget.set_hexpand(true);
+            self.link_fields.attach(&left, 0, at, 1, 1);
+            self.link_fields.attach(widget, 1, at, 1, 1);
+        }
+
         let pass = gtk::Label::builder()
             .label("Your Aether passphrase (the one you unlock with)")
             .xalign(0.0)
@@ -316,10 +376,11 @@ impl Accounts {
         let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
         form.add_css_class("form");
         form.set_halign(gtk::Align::Center);
-        let parts: [&gtk::Widget; 7] = [
+        let parts: [&gtk::Widget; 8] = [
             self.title.upcast_ref(),
             self.about.upcast_ref(),
             self.fields.upcast_ref(),
+            self.link_fields.upcast_ref(),
             pass.upcast_ref(),
             self.pass.upcast_ref(),
             self.problem.upcast_ref(),
@@ -392,17 +453,19 @@ impl Accounts {
             &server.user,
             &smtp.host,
             &smtp.user,
+            &self.title_of_link,
         ] {
             entry.set_text("");
         }
         self.secret.set_text("");
+        self.link.set_text("");
         self.pass.set_text("");
         self.problem.set_text("");
         self.kinds[0].set_active(true);
         self.starttls.set_active(false);
         server.port.set_text("993");
         smtp.port.set_text("465");
-        self.leaving.take();
+        self.purpose.take();
         self.wait(false);
     }
 
@@ -410,10 +473,61 @@ impl Accounts {
     fn wait(&self, waiting: bool) {
         for widget in [
             self.fields.upcast_ref::<gtk::Widget>(),
+            self.link_fields.upcast_ref(),
             self.pass.upcast_ref(),
             self.go.upcast_ref(),
         ] {
             widget.set_sensitive(!waiting);
+        }
+    }
+
+    /// Empties the form and shows what it needs for this.
+    fn begin(&self, purpose: Purpose) {
+        self.clear();
+        let (title, about, go) = match &purpose {
+            Purpose::Add => ("Add an account", String::new(), "Add"),
+            Purpose::Remove(address) => (
+                "Remove an account",
+                format!(
+                    "{address} and its mail are deleted from this computer, also its drafts, which \
+                    are nowhere else. Changes that the server does not have yet are lost. The mail \
+                    on the server stays."
+                ),
+                "Remove",
+            ),
+            Purpose::AddCalendar => (
+                "Add a calendar",
+                "Many providers have a secret link for a calendar. Google calls it \u{201c}Secret \
+                address in iCal format\u{201d}. Whoever has the link can read the whole calendar, \
+                so Aether keeps it like a password. The calendar can only be read here, and what \
+                changes there can take hours to arrive."
+                    .into(),
+                "Add",
+            ),
+            Purpose::RemoveCalendar(name) => (
+                "Remove a calendar",
+                format!(
+                    "The calendar {name} and its link are deleted from this computer. At the \
+                    provider it stays, and the link goes on working."
+                ),
+                "Remove",
+            ),
+        };
+        self.title.set_text(title);
+        self.about.set_text(&about);
+        self.about.set_visible(!about.is_empty());
+        self.fields.set_visible(matches!(purpose, Purpose::Add));
+        self.link_fields
+            .set_visible(matches!(purpose, Purpose::AddCalendar));
+        self.go.set_label(go);
+        self.purpose.replace(purpose);
+    }
+
+    /// What changes, for the sentences about it.
+    fn what(&self) -> &'static str {
+        match *self.purpose.borrow() {
+            Purpose::Add | Purpose::Remove(_) => "Changing the accounts",
+            Purpose::AddCalendar | Purpose::RemoveCalendar(_) => "Changing the calendars",
         }
     }
 
@@ -424,8 +538,22 @@ impl Accounts {
         if pass.is_empty() {
             return missing("Your Aether passphrase");
         }
-        if let Some(address) = &*self.leaving.borrow() {
-            return Ok((REMOVE, lines(&[&pass, address])?));
+        match &*self.purpose.borrow() {
+            Purpose::Add => {}
+            Purpose::Remove(address) => return Ok((REMOVE, lines(&[&pass, address])?)),
+            Purpose::RemoveCalendar(name) => {
+                return Ok((REMOVE_CALENDAR, lines(&[&pass, name])?));
+            }
+            Purpose::AddCalendar => {
+                let link = Zeroizing::new(self.link.text().trim().to_owned());
+                let name = self.title_of_link.text();
+                for (value, what) in [(name.trim(), "The name"), (&*link, "The secret link")] {
+                    if value.is_empty() {
+                        return missing(what);
+                    }
+                }
+                return Ok((ADD_CALENDAR, lines(&[&pass, &link, name.trim()])?));
+            }
         }
         let address = self.address.text();
         let address = address.trim();
@@ -490,28 +618,30 @@ impl Window {
         };
         let (this, before) = (self.clone(), self.place());
         glib::spawn_future_local(async move {
-            let answer = ask(&mail, Mail::mailboxes).await;
+            let question = |mail: &mut Mail| {
+                let accounts = mail.mailboxes()?.accounts.into_iter().map(Who::Account);
+                // Without any time there are only the calendars in it.
+                let calendars = mail.days(0, 0)?.calendars.into_iter().map(Who::Calendar);
+                Ok(accounts.chain(calendars).collect::<Vec<_>>())
+            };
+            let answer = ask(&mail, question).await;
             if !this.is_current(&mail) || this.place() != before {
                 return;
             }
-            let accounts = match answer {
-                Ok(all) => all.accounts,
+            let all = match answer {
+                Ok(all) => all,
                 Err(error) => {
                     return this.say(&format!("The accounts cannot be shown: {error}"));
                 }
             };
             let page = &this.accounts;
             page.list.remove_all();
-            page.none.set_visible(accounts.is_empty());
-            let lines = accounts.into_iter().filter_map(|account| {
-                let row = row_of(&account.address, "", &account.address);
+            page.none.set_visible(all.is_empty());
+            let lines = all.into_iter().filter_map(|who| {
+                let row = row_of(&who.name(), "", &who.name());
                 page.list.append(&row);
                 let state = row.child()?.last_child().and_downcast()?;
-                Some(Line {
-                    account,
-                    state,
-                    row,
-                })
+                Some(Line { who, state, row })
             });
             let lines = lines.collect();
             page.lines.replace(lines);
@@ -538,10 +668,10 @@ impl Window {
 
     fn show_states(&self, status: &str) {
         for line in &*self.accounts.lines.borrow() {
-            let (old, new) = (line.state.text(), about(status, line.account.id));
+            let (old, new) = (line.state.text(), line.who.state(status));
             if old != new {
                 line.state.set_text(&new);
-                let spoken = format!("{}, {new}", line.account.address);
+                let spoken = format!("{}, {new}", line.who.name());
                 let name = gtk::accessible::Property::Label(&spoken);
                 line.row.update_property(&[name]);
                 // Not when the page opens.
@@ -557,22 +687,29 @@ impl Window {
     }
 
     pub fn add_account(&self) {
-        let page = &self.accounts;
-        page.clear();
-        page.title.set_text("Add an account");
-        page.about.set_visible(false);
-        page.fields.set_visible(true);
-        page.go.set_label("Add");
+        self.accounts.begin(Purpose::Add);
         self.turn_to("form");
-        page.address.grab_focus();
+        self.accounts.address.grab_focus();
+    }
+
+    pub fn add_calendar(&self) {
+        let from_days = self.place() == Some(Place::Days);
+        self.accounts.from_days.set(from_days);
+        self.accounts.begin(Purpose::AddCalendar);
+        self.turn_to("form");
+        self.accounts.title_of_link.grab_focus();
+    }
+
+    /// The selected line of the page.
+    fn chosen(&self) -> Option<Who> {
+        let at = self.accounts.list.selected_row()?.index() as usize;
+        Some(self.accounts.lines.borrow().get(at)?.who.clone())
     }
 
     /// Shows how the selected account sends.
     pub fn edit_sender(self: &Rc<Self>) {
         let page = &self.accounts;
-        let at = page.list.selected_row().map(|row| row.index() as usize);
-        let account = at.and_then(|at| Some(page.lines.borrow().get(at)?.account.clone()));
-        let Some(account) = account else {
+        let Some(Who::Account(account)) = self.chosen() else {
             return self.say("There is no account to change");
         };
         page.sender_title.set_text(&account.address);
@@ -611,31 +748,26 @@ impl Window {
     /// Asks for the passphrase, which confirms it too.
     pub fn remove_account(self: &Rc<Self>) {
         let page = &self.accounts;
-        let at = page.list.selected_row().map(|row| row.index() as usize);
-        let lines = page.lines.borrow();
-        let Some(line) = at.and_then(|at| lines.get(at)) else {
-            return self.say("There is no account to remove");
-        };
-        page.clear();
-        page.title.set_text("Remove an account");
-        page.about.set_text(&format!(
-            "{} and its mail are deleted from this computer, also its drafts, which are nowhere \
-            else. Changes that the server does not have yet are lost. The mail on the server stays.",
-            line.account.address
-        ));
-        page.about.set_visible(true);
-        page.fields.set_visible(false);
-        page.go.set_label("Remove");
-        page.leaving.replace(Some(line.account.address.clone()));
+        page.begin(match self.chosen() {
+            Some(Who::Account(account)) => Purpose::Remove(account.address),
+            Some(Who::Calendar(calendar)) => Purpose::RemoveCalendar(calendar.name),
+            None => return self.say("There is nothing to remove"),
+        });
         self.turn_to("form");
         page.pass.grab_focus();
     }
 
-    /// Back to the accounts, unless one is being changed.
+    /// Back to where the form was opened, unless something is being changed.
     pub fn leave_form(self: &Rc<Self>) {
-        if !self.accounts.changing.get() {
-            self.accounts.clear();
-            self.show_accounts();
+        let page = &self.accounts;
+        if page.changing.get() {
+            return;
+        }
+        let adding = matches!(*page.purpose.borrow(), Purpose::AddCalendar);
+        page.clear();
+        match adding && page.from_days.get() {
+            true => self.show_calendar(),
+            false => self.show_accounts(),
         }
     }
 
@@ -653,7 +785,7 @@ impl Window {
         // GTK complains if a field that has the focus is switched off.
         gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
         self.accounts.wait(true);
-        self.announce("Changing the accounts");
+        self.announce(self.accounts.what());
         let this = self.clone();
         glib::spawn_future_local(async move {
             while this.busy.replace(true) {
@@ -673,7 +805,9 @@ impl Window {
             Ok(reply) => {
                 let done = match code {
                     ADD => "The account is added",
-                    _ => "The account is removed",
+                    REMOVE => "The account is removed",
+                    ADD_CALENDAR => "The calendar is added",
+                    _ => "The calendar is removed",
                 };
                 // Its connections ended, which may not have been noticed yet.
                 self.forget();
@@ -681,7 +815,11 @@ impl Window {
                     return self.start("Aether is locked", done, true);
                 }
                 self.read().await;
-                self.open_accounts(Some(done));
+                if code != ADD_CALENDAR {
+                    return self.open_accounts(Some(done));
+                }
+                self.show_calendar();
+                self.say(done);
             }
             // It was refused before anything was closed.
             Err(error) if self.mail.borrow().is_some() => page.show_problem(&error.to_string()),
@@ -699,10 +837,10 @@ impl Window {
         }
     }
 
-    /// While the daemon changes an account, the start page says so instead of "locked".
+    /// While the daemon changes something, the start page says so instead of "locked".
     pub(super) fn show_changing(&self) {
         if self.accounts.changing.get() {
-            self.title.set_text("Changing the accounts");
+            self.title.set_text(self.accounts.what());
             self.pass.set_sensitive(false);
         }
     }

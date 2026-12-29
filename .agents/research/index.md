@@ -92,3 +92,5 @@ Review [architecture and approval questions](../architecture.md) alongside the [
 [G5 The locked-down window and the desktop](gui-frameworks.md#g5--opening-links-and-saving-files-from-the-locked-down-window--2026-12-24) finds that the portal refuses Aether's window, and what that means for links, saving and light or dark.
 
 [V5 First account and OAuth](providers.md#v5--first-account-and-oauth--2026-12-24) compares providers for the first test account and who should own the registrations.
+
+[K6 The dates of a series](calendar.md#k6--the-dates-of-a-series--2026-12-30) compares own code with two libraries on 35,000 random rules, and finds no library that is right everywhere.

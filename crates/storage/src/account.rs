@@ -49,7 +49,7 @@ impl Servers {
 }
 
 /// AUTH PLAIN separates its fields with NUL, and no server needs other control characters.
-fn valid_login(text: &str) -> bool {
+pub(crate) fn valid_login(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
 }
 

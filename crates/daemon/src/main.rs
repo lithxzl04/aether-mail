@@ -1,11 +1,13 @@
 //! Daemon and control client for Aether's profile. It connects to an SMTP server when an account
-//! has queued mail, and to IMAP and JMAP servers only with `--sync`.
+//! has queued mail, and to IMAP and JMAP servers and those of calendars only with `--sync`.
 #![forbid(unsafe_code)]
 mod accounts;
+mod calendar;
 mod desktop;
 mod mailbox;
 mod outbox;
 mod pictures;
+mod reach;
 mod reading;
 mod session;
 mod smtp;
@@ -14,8 +16,9 @@ mod writing;
 
 use accounts::Change;
 use aether_ipc::{
-    ADD, LOCK, LOCK_SOCKET, MAIL_SOCKET, MAX_CHANGE, MAX_PASS, REMOVE, STATUS, STOP, UNLOCK,
-    VERSION, check_peer, control, endpoint, invalid, read_until,
+    ADD, ADD_CALENDAR, LOCK, LOCK_SOCKET, MAIL_SOCKET, MAX_CHANGE, MAX_PASS, REMOVE,
+    REMOVE_CALENDAR, STATUS, STOP, UNLOCK, VERSION, check_peer, control, endpoint, invalid,
+    read_until,
 };
 use aether_storage::{Account, Error, Store};
 use reading::Desk;
@@ -68,7 +71,7 @@ fn request(socket: &mut UnixStream) -> io::Result<(u8, Zeroizing<String>)> {
     let most = match cmd {
         STATUS | LOCK | STOP => 0,
         UNLOCK => MAX_PASS,
-        ADD | REMOVE => MAX_CHANGE,
+        ADD | REMOVE | ADD_CALENDAR | REMOVE_CALENDAR => MAX_CHANGE,
         _ => return Err(invalid()),
     };
     if version != VERSION || len > most || (most > 0) != (len > 0) {
@@ -231,7 +234,7 @@ impl Vault {
         "unlocked"
     }
 
-    /// Locks, changes the accounts and unlocks again (ADR-0025), also if the change is refused.
+    /// Locks, changes accounts or calendars and unlocks again (ADR-0025), also if that is refused.
     /// Any later lock wins: it interrupts the change, or closes what was just unlocked. `epoch` is
     /// that of [`Vault::unlock`].
     fn change(
@@ -254,13 +257,13 @@ impl Vault {
         let mut state = hold(&self.state);
         // Or a request that comes right after a screen lock would unlock again.
         if self.epoch() != epoch || !matches!(*state, State::Unlocked(_)) {
-            return Err(refuse("locked, the accounts are not changed"));
+            return Err(refuse("locked, nothing was changed"));
         }
         if let State::Unlocked(session) = std::mem::replace(&mut *state, State::Closing) {
             drop(state);
             if self.close(session) != "locked" {
                 return Err(refuse(
-                    "old connections are still closing, the accounts are not changed",
+                    "old connections are still closing, nothing was changed",
                 ));
             }
         }
@@ -276,7 +279,7 @@ impl Vault {
             Ok(()) if reply == "unlocked" => Ok(reply),
             Ok(()) => Ok("locked"),
             // The lock interrupted it.
-            Err(_) if self.epoch() != epoch => Err(refuse("locked, the accounts are not changed")),
+            Err(_) if self.epoch() != epoch => Err(refuse("locked, nothing was changed")),
             Err(error) => Err(error),
         }
     }
@@ -294,7 +297,7 @@ impl Vault {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            let failed = |_| Err(io::Error::other("account not changed, storage failed"));
+            let failed = |_| Err(io::Error::other("nothing was changed, storage failed"));
             work.join().unwrap_or_else(failed).map(drop)
         })
     }
@@ -437,7 +440,7 @@ fn serve(path: &Path, sync: bool, synthetic: u32) -> io::Result<()> {
                 Some(epoch) => vault.unlock(epoch, profile.clone(), body, connect).into(),
                 None => "error cannot reach logind, so a screen lock would be missed".into(),
             },
-            ADD | REMOVE => {
+            ADD | REMOVE | ADD_CALENDAR | REMOVE_CALENDAR => {
                 let epoch = vault.epoch();
                 let changed = Change::read(cmd, &body).and_then(|(pass, change)| {
                     drop(body);
@@ -498,6 +501,7 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match args[..] {
         ["account", ref rest @ ..] => return accounts::run(&profile()?, rest),
+        ["calendar", ref rest @ ..] => return calendar::run(&profile()?, rest),
         ["serve"] => return serve(&endpoint()?, false, 0),
         ["serve", "--sync"] => return serve(&endpoint()?, true, 0),
         ["serve", "--synthetic"] => return serve(&endpoint()?, false, 1),
@@ -553,7 +557,7 @@ fn main() -> io::Result<()> {
         "stop" => STOP,
         _ => {
             return Err(io::Error::other(
-                "usage: aetherd init|confirm|recover|serve [--sync|--synthetic [COUNT]]|status|unlock|lock|stop|account",
+                "usage: aetherd init|confirm|recover|serve [--sync|--synthetic [COUNT]]|status|unlock|lock|stop|account|calendar",
             ));
         }
     };
@@ -665,7 +669,7 @@ mod tests {
             changed.map_err(|error| error.to_string())
         };
         let error = change(&pass, &add("a@example.test")).unwrap_err();
-        assert_eq!(error, "locked, the accounts are not changed");
+        assert_eq!(error, "locked, nothing was changed");
         assert_eq!(vault.status(), "locked");
 
         let unlocked = vault.unlock(vault.epoch(), dir.clone(), pass.clone(), offline);

@@ -1,12 +1,14 @@
 //! One unlocked profile: a storage thread plus a network runtime thread.
 //! See ADR-0005 for lock ordering and cancellation.
 use crate::{
+    calendar::Feed,
     mailbox::{self, Job, Mailbox, imap::Imap, jmap::Jmap},
     outbox::{self, Outbox, Queue, Transport},
+    reach::{INTERNET, Reach},
     reading::Desk,
     smtp::Smtp,
 };
-use aether_storage::{Account, Error, Interrupter, Servers, Store};
+use aether_storage::{Account, Calendar, Error, Interrupter, Servers, Store};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -114,6 +116,9 @@ fn write_events(
                 for (account, state) in &states {
                     status += &format!(" {account}={state}");
                 }
+                for (calendar, state) in desk.told() {
+                    status += &format!(" calendar-{calendar}={state}");
+                }
                 for (i, (account, problem)) in outbox.problems.iter().enumerate() {
                     let start = if i == 0 { " outbox=" } else { "," };
                     status += &format!("{start}{account}:{problem}");
@@ -157,6 +162,8 @@ impl StatusHandle {
 pub struct Tasks {
     outbox: Outbox,
     desk: Arc<Desk>,
+    /// The stored calendars, until [`Tasks::follow`] takes them.
+    calendars: Vec<(u64, Calendar)>,
     tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
@@ -186,6 +193,22 @@ impl Tasks {
         self.start(account, mailbox, Some((transport, outbox)));
     }
 
+    /// Keeps every calendar up to date, each in a task of its own.
+    pub fn follow(&mut self, tls: &Arc<ClientConfig>, reach: Reach) {
+        for (id, calendar) in std::mem::take(&mut self.calendars) {
+            let feed = Feed {
+                id,
+                calendar,
+                tls: tls.clone(),
+                reach,
+                events: self.outbox.events.clone(),
+                desk: self.desk.clone(),
+                stored: Default::default(),
+            };
+            self.tasks.push(Box::pin(feed.follow()));
+        }
+    }
+
     fn start<T: Transport>(
         &mut self,
         account: u64,
@@ -201,8 +224,8 @@ impl Tasks {
     }
 }
 
-/// Makes the tasks of the stored accounts. Opens no connection. Without `tls` no server is ever
-/// contacted, and what the user sends waits in the outbox.
+/// Makes the tasks of the stored accounts and calendars. Opens no connection. Without `tls` no
+/// server is ever contacted, and what the user sends waits in the outbox.
 pub fn connect(
     accounts: Vec<(u64, Account)>,
     tasks: &mut Tasks,
@@ -211,6 +234,7 @@ pub fn connect(
     let Some(tls) = tls else {
         return Ok(());
     };
+    tasks.follow(&tls, INTERNET);
     for (id, account) in accounts {
         let Account { secret, token, .. } = account;
         match account.servers {
@@ -266,10 +290,13 @@ impl Session {
             .spawn(move || {
                 let result = Store::unlock_for_reading(&path, &pass);
                 drop(pass);
-                match result.and_then(|(store, reader)| Ok((store.accounts()?, store, reader))) {
-                    Ok((accounts, store, reader)) => {
+                let read = |(store, reader): (Store, _)| {
+                    Ok((store.accounts()?, store.calendars()?, store, reader))
+                };
+                match result.and_then(read) {
+                    Ok((accounts, calendars, store, reader)) => {
                         let desk = Arc::new(Desk::new(reader, changes));
-                        let opened = (store.interrupter(), accounts, desk.clone());
+                        let opened = (store.interrupter(), accounts, calendars, desk.clone());
                         if ready.send(Ok(opened)).is_ok() {
                             write_events(store, rx, queue, &flag, &desk);
                         }
@@ -289,7 +316,7 @@ impl Session {
             cancel: None,
             network: None,
         };
-        let (interrupter, accounts, desk) = opened
+        let (interrupter, accounts, calendars, desk) = opened
             .recv()
             .unwrap_or(Err(Error::Io(io::ErrorKind::Other)))?;
         session.interrupter = Some(interrupter);
@@ -298,6 +325,7 @@ impl Session {
         let mut tasks = Tasks {
             outbox: Outbox { requests, events },
             desk,
+            calendars,
             tasks: Vec::new(),
         };
         connect(accounts, &mut tasks)?;

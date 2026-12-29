@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod calendar;
 mod content;
 mod draft;
 mod flag;
@@ -17,6 +18,7 @@ use std::fs::File;
 use std::path::PathBuf;
 
 pub use account::{Account, Sender, Server, Servers};
+pub use calendar::{Calendar, Event, ListedCalendar, StoredEvent};
 pub use content::{Attachment, Origin, Text};
 pub use draft::{Departing, Draft, DraftFile, Heading, MAX_BODY, MAX_FILES, Saved};
 pub use flag::Mutation;

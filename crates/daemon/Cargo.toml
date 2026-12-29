@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+aether-calendar = { path = "../calendar" }
 aether-core = { path = "../core" }
 aether-ipc = { path = "../ipc" }
 aether-storage = { path = "../storage" }

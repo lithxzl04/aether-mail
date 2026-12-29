@@ -1,6 +1,6 @@
-# Calendar • proposal • 2026-12-29
+# Calendar • 2026-12-29
 
-**Not approved yet.** The user asked for a plan and [answered its questions](#answers) on 2026-12-30. Nothing is built before the user says yes, and each step can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
+**Steps 1 and 2 are approved** ([ADR-0034](../decisions/ADR-0034-calendar.md)) and [built](#built). The user asked for a plan and [answered its questions](#answers) on 2026-12-30. The other steps are a proposal, and each can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
 
 ## In short
 
@@ -130,3 +130,49 @@ Radicale and Stalwart for step 3 have to be downloaded too. That is asked with n
 - What Google's secret link contains and how fresh it is. Step 2 finds out.
 - How iCloud and Google really behave. The local servers cannot show that.
 - How fast the week view draws on this laptop.
+
+## Built
+
+### Step 1 • Events and their dates • 2026-12-30
+
+In [crates/calendar](../../crates/calendar/src/lib.rs), without files and without a network.
+
+- **The trial came first** ([K6](../research/calendar.md#k6--the-dates-of-a-series--2026-12-30)): 35,000 random rules and series, 44 hard cases, 16 hostile ones and 20,000 damaged files. No library was right everywhere, so Aether uses its own code.
+- **A file is taken apart** into events, each with its changed dates, and time zones. Their bytes stay as they are. A file without its end is refused as a whole, because nobody knows what is missing.
+- **Limits:** 1 MiB for an event, where each changed date of a series counts as one, 100,000 steps for all dates of an event, and 1,000 dates in one answer.
+- **What Aether cannot read is said.** An event with an unknown rule, zone or date is shown as far as possible, and marked as unsure.
+- **Time zones** come from the system. Those in the calendar count only if the system does not know the name, as with Outlook's. They are calculated up to the year 2100.
+- **The end of an event** for step 2: a moment after which it has no date any more, so that old events need not be read again and again.
+
+**Different from the plan:** nothing.
+
+### Step 2 • Calendars from a link • 2026-12-30
+
+|Part|Where|
+|---|---|
+|Download, commands and answers|[calendar.rs](../../crates/daemon/src/calendar.rs) of the daemon|
+|Requests to the public internet only, now shared with the pictures|[reach.rs](../../crates/daemon/src/reach.rs)|
+|Profile v11|[calendar.sql](../../crates/storage/src/calendar.sql) and [calendar.rs](../../crates/storage/src/calendar.rs) of the storage|
+|The pages in the window|[calendar.rs](../../crates/window/src/window/calendar.rs) of the window|
+
+**What it does:**
+
+- **A calendar has a name and a link.** `a` on the page **Calendar** adds one, and so does `aetherd calendar add NAME` ([commands](ipc.md)). Both ask for the passphrase, as with an account. The link is typed like a password. It is stored encrypted and shown nowhere again, not even in an error.
+- **`https://` and `webcal://` are taken.** A link with a port, a password or a number in the place of a server is refused. Only public addresses are asked, and each redirect is checked again, as with [pictures](remote-pictures.md).
+- **Every 30 minutes** all of it is downloaded, with at most 4 MiB and 2 minutes. After a failure Aether tries again after 1, 2, 4 minutes and so on. An unlock does not start a download if the last one is younger than 30 minutes. If the server names its versions (`ETag`), an unchanged calendar is not sent again.
+- **A download counts only if it is complete.** Then its events take the place of the old ones in one step. Whatever else comes, such as an error, a page for signing in or half a file, changes nothing, and the window says from when its events are.
+- **Each calendar has a task of its own.** One that hangs holds up neither mail nor a lock.
+- **The page Calendar** is the last line at the side. It lists the next 30 days with the keys of the mail list: `j`, `k`, `g`, `G`, `Ctrl+D`, `Ctrl+U`, and `Enter`, `l` or `o` to open an event with all that is written there. Links in it are only text. What is wrong with a calendar stands above the list.
+- **The page Accounts** lists the calendars too, with their state in words, and `d` removes one.
+- **A screen reader** gets each line as one sentence with its day, such as "Tomorrow, 09:00 – 09:15, Morning round, Room 5", and is told when something goes wrong.
+
+**Different from the plan, or decided while building:**
+
+- **The passphrase is asked for** when a calendar is added or removed. The plan did not say so. Otherwise every program of the user could do it.
+- **A calendar with more than 4 MiB is not shown at all.** That is the limit of the plan, "as much as with JMAP". It holds about 7,000 events with a short text. A link brings the whole calendar in one answer, with all its past, so a long history can be too large. Then the window says so, and the number can be raised.
+- **An event that Aether cannot read completely** is listed with "may be wrong".
+- **Only the time of the download changed?** Some servers write it into every event (`DTSTAMP`). Aether then keeps the bytes that it has, or everything would be written again every 30 minutes.
+
+**What it costs,** in the cloud with a release build and an invented calendar of 4 MiB with 7,335 events: 120 ms to read it, apart from all mail, 65 ms to store it the first time and 35 ms if nothing changed. The list for 30 days takes 36 ms. The worst calendar that could be made up, 30,000 events with endless rules, takes 1.3 s to read and 0.8 s for the list, and holds up nobody.
+
+**Not checked:** a real link, and Orca itself. The laptop was [checked later](../logs/index.md#t87--the-calendar-on-the-laptop). What a screen reader gets was read over AT-SPI. See [T86](../logs/index.md#t86--calendars-from-a-link).
