@@ -417,7 +417,7 @@ async fn call<T>(answer: impl Future<Output = Result<T, Failure>>) -> Result<T, 
 
 /// The result of `work`, or `None` if `stop` ended first. Then `work` is dropped, so it must be
 /// something that loses nothing by that.
-async fn unless<T>(
+pub async fn unless<T>(
     mut stop: Pin<&mut impl Future<Output = ()>>,
     work: impl Future<Output = T>,
 ) -> Option<T> {
@@ -1465,7 +1465,7 @@ const SYNTHETIC_FILES: [(&str, &str, u64); 3] = [
 const SYNTHETIC_HTML: &str = r##"<body style="background:#fdf6e3;color:#333;font-family:sans-serif">
 <h1 style="color:#b57614">The Weekly Letter</h1>
 <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='30'%3E%3Crect width='90' height='30' fill='%23427b58'/%3E%3C/svg%3E" alt="A green box">
-<img src="https://example.test/tracker.png" alt="A picture that is not loaded">
+<img src="https://example.test/tracker.png" width="1" height="1" alt="A picture that is not loaded">
 <p>An invented letter with <b>bold text</b> and <a href="https://example.test/more">a link</a>.</p>
 <table border="1" cellpadding="6"><tr><th>Day</th><th>Topic</th></tr><tr><td>Monday</td><td>Walruses</td></tr></table>"##;
 

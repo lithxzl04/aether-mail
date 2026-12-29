@@ -1,8 +1,8 @@
 //! Answers questions about mail on mail.sock, from a second connection to the profile (ADR-0018),
 //! and queues changes of two flags (ADR-0019) and moves to the archive or the trash (ADR-0020), and
 //! from there back to the inbox or away for good (ADR-0021). Files inside a message are handed over
-//! from the server in pieces and kept nowhere (ADR-0023). Drafts are kept here until they are sent
-//! (ADR-0026).
+//! from the server in pieces and kept nowhere (ADR-0023). Pictures from the internet are loaded for
+//! whoever shows the message (ADR-0033). Drafts are kept here until they are sent (ADR-0026).
 //! Any program of the user may ask while Aether is unlocked. A lock closes all of it.
 //!
 //! Both directions carry JSON with its length in front, as four big-endian bytes. A connection
@@ -12,7 +12,9 @@ use crate::{
     hold,
     mailbox::{Bell, Failure, File, Found, HOLD, Job, Piece, Want, Wishes},
     outbox::since_1970,
+    pictures,
     session::Event,
+    tls,
     writing::{self, Answer as To, Unfit},
 };
 use aether_core::Scope;
@@ -36,7 +38,7 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
@@ -44,9 +46,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::rustls::ClientConfig;
 
-/// A window has two, and one more while it saves a file.
-const CLIENTS: usize = 8;
+/// A window has two, one more while it saves a file, and six while it loads pictures.
+const CLIENTS: usize = 16;
 /// The text of a draft can be 1 MiB, and JSON writes some signs with six.
 const QUESTION: usize = 8 << 20;
 /// Most of a file for a draft at once.
@@ -73,6 +76,8 @@ pub struct Desk {
     events: mpsc::Sender<Event>,
     /// Wakes the task of an account.
     wishes: Mutex<BTreeMap<u64, Arc<Wishes>>>,
+    /// For the servers of pictures, from the first one on.
+    trusted: OnceLock<Option<Arc<ClientConfig>>>,
 }
 
 struct Client {
@@ -316,6 +321,7 @@ impl Desk {
             revision: AtomicU64::new(0),
             events,
             wishes: Mutex::default(),
+            trusted: OnceLock::new(),
         }
     }
 
@@ -421,6 +427,13 @@ impl Desk {
                         } = piece;
                         content = Some(bytes);
                         Ok(json!({"next":next,"damaged":damaged}))
+                    }
+                    Err(fault) => Err(fault),
+                },
+                Some("picture") => match self.picture(&question, socket)? {
+                    Ok(picture) => {
+                        content = Some(picture);
+                        Ok(json!({}))
                     }
                     Err(fault) => Err(fault),
                 },
@@ -532,6 +545,33 @@ impl Desk {
                 Err(Fault::Server(INTERRUPTED))
             }
         })
+    }
+
+    /// Loads a picture that stands in a message. An error means that the client is gone.
+    fn picture(&self, question: &Value, socket: &UnixStream) -> io::Result<Result<Vec<u8>, Fault>> {
+        let address = match self.address(question) {
+            Ok(address) => address,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let trusted = self.trusted.get_or_init(|| tls::trust().ok());
+        let picture = match trusted {
+            Some(trusted) => pictures::fetch(trusted, &address, socket)?,
+            None => None,
+        };
+        Ok(picture.ok_or(Fault::Server(UNREACHABLE)))
+    }
+
+    fn address(&self, question: &Value) -> Result<String, Fault> {
+        let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
+        let number = question["number"].as_u64().ok_or(Fault::Invalid)?;
+        let reader = hold(&self.reader);
+        let reader = reader.as_ref().ok_or(Fault::Storage)?;
+        let html = numbered(reader, message)?;
+        let mut addresses = html.map(|(_, addresses)| addresses).unwrap_or_default();
+        match usize::try_from(number) {
+            Ok(number) if number < addresses.len() => Ok(addresses.swap_remove(number)),
+            _ => Err(Fault::Server(GONE)),
+        }
     }
 
     /// Runs a step on the storage thread. Once this returns, the step is durable.
@@ -827,7 +867,11 @@ impl Desk {
             }
             Some("html") => {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
-                json!({"html":reader.html(message)?})
+                let html = match question["pictures"] == true {
+                    true => numbered(reader, message)?.map(|(html, _)| html),
+                    false => reader.html(message)?,
+                };
+                json!({"html":html})
             }
             Some("reply") => {
                 let message = question["message"].as_i64().ok_or(Fault::Invalid)?;
@@ -861,6 +905,20 @@ impl Desk {
             _ => return Err(Fault::Invalid),
         })
     }
+}
+
+/// The HTML of a message with numbers for its pictures, and their addresses. A message in the
+/// folder for spam has none, or its sender would learn that somebody reads it.
+fn numbered(
+    reader: &Reader,
+    message: i64,
+) -> aether_storage::Result<Option<(String, Vec<String>)>> {
+    let junk = reader.junk(message)?;
+    let html = reader.html(message)?;
+    Ok(html.map(|html| match junk {
+        true => (html, Vec::new()),
+        false => pictures::number(&html),
+    }))
 }
 
 enum Unsent {
@@ -1064,6 +1122,33 @@ mod tests {
         };
         assert!(matches!(desk.store(keep), Ok(true)));
         assert_eq!(html(new), json!({"html":"<p>\"b\""}));
+        let text = aether_storage::Text {
+            body: "b".into(),
+            html: Some("<img src=https://a.test/1><p>\"b\"".into()),
+            ..Default::default()
+        };
+        let keep = move |store: &mut Store| {
+            store.keep_text(scope, "2", Some(&text), Duration::from_secs(300), true)
+        };
+        assert!(matches!(desk.store(keep), Ok(true)));
+        // A window from before asks without this.
+        assert_eq!(
+            html(new),
+            json!({"html":"<img src=https://a.test/1><p>\"b\""})
+        );
+        let numbered = peer.get(json!({"ask":"html","message":new,"pictures":true}));
+        assert_eq!(
+            numbered,
+            json!({"html":"<img src=aether-picture:0><p>\"b\""})
+        );
+        let address = |number: u64| {
+            let question = json!({"ask":"picture","message":new,"number":number});
+            desk.address(&question).ok()
+        };
+        assert_eq!(address(0).as_deref(), Some("https://a.test/1"));
+        assert_eq!(address(1), None);
+        let none = json!({"ask":"picture","message":new,"number":1});
+        assert_eq!(peer.get(none), json!({"error":GONE}));
         let text = peer.get(json!({"ask":"text","message":new}));
         assert_eq!((&text["text"], &text["html"]), (&json!("b"), &json!(true)));
 
@@ -1081,6 +1166,8 @@ mod tests {
             json!({"ask":"rows","messages":[1.5]}),
             json!({"ask":"text"}),
             json!({"ask":"html"}),
+            json!({"ask":"picture","message":1}),
+            json!({"ask":"picture","number":1}),
             json!({"ask":"fetch","account":7}),
             json!({"ask":"files","account":7}),
             json!({"ask":"piece","account":7,"folder":1,"remote":"2","part":"x"}),

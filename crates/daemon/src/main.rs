@@ -5,6 +5,7 @@ mod accounts;
 mod desktop;
 mod mailbox;
 mod outbox;
+mod pictures;
 mod reading;
 mod session;
 mod smtp;
