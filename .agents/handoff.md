@@ -2,7 +2,9 @@
 
 ## Start here
 
-**T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. The mails of the trial are deleted. The user then approved the [external editor](design/external-editor.md), which is being built on the branch `external-editor`. **Open:** the [calendar](design/calendar.md) is proposed and not approved, with questions at its end. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
+**T80 • An external editor • 2026-12-29** — Built and tested on the branch `external-editor`, not pushed and not rolled out. `Ctrl+E` opens the text of a draft in Neovim or another editor. The package is `aether-t80`. **Open, each only with the user's yes:** the rollout, the push and a pull request. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
+
+**T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. The mails of the trial are deleted. The user then approved the [external editor](design/external-editor.md), which is built (T80). **Open:** the [calendar](design/calendar.md) is proposed and not approved, with questions at its end. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
 
 **T78 • Rollout of T77 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. Everything up to here is in `master` with pull request 4, merged as the user asked, after all 263 enabled tests had passed once more on its last commit. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
 
@@ -47,7 +49,7 @@
 **Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. A suspend passed too (T76). Wi-Fi that goes off while Aether is idle passed (T79). Still to be checked: incoming mail after several hours of `IDLE`, and a full scan. The T68 report above covers the observed Spam placement.
 
 **Other decisions that wait for the user.** Do not start them unasked:
-- writing in an external editor ([proposed](design/external-editor.md)) and the calendar ([proposed](design/calendar.md))
+- the calendar ([proposed](design/calendar.md))
 - `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
 - WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
 - who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review

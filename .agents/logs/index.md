@@ -793,3 +793,15 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 - The first two rehearsals of the step `idle` said that a mail was missing which was there. The script stopped too early, and it took a mail for unsent that only had no folder for its copy.
 - Wi-Fi was off for 113 s altogether, as the user had agreed to.
 - `try.py clean` deleted the four mails of this trial for good, as the user asked.
+
+### T80 • An external editor
+
+2026-12-29 • The user approved the [proposal](../design/external-editor.md) as recommended ([ADR-0031](../decisions/ADR-0031-external-editor.md)). All three steps are built. Only the window changed. [What it does and what differs](../design/external-editor.md#built).
+
+- **Tests:** `cargo test --workspace --locked` passed with 267 tests, one more ignored as before, 4 of them new. Clippy, the format and `cargo audit` are clean but for the known `chrono` warning. `nix build` passed with the same tests in 36 minutes beside other work, and `nix flake check` passed. The package is `/nix/store/axyizlycfylkkmm3n0cflsiyraianrxl-aetherd`.
+- **The real window on an invisible dwl:** `.cargo/webkit-update/trials/editor/run.sh NAME EDITOR TERMINAL [parts]`, about a minute each. Neovim, Vim, Helix and nano in `foot`, Neovim in `kitty`, and Neovim with a copy of the user's settings (`OWN=1`). Vim and Helix were fetched for that, 29 MB, and nothing was installed.
+- **Found by reading the change again:** if a lock failed, the last look at the file could be forgotten, and an older text would have come back. The page itself is asked now.
+- **Found by a picture:** Aether's window was cut off on half a screen, before this change too. Corrected here.
+- **The first runs of the trial failed for reasons of its own:** it typed before the page was there, and with a key of the window manager that the user does not have.
+
+Not rolled out. `aether-t80` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77. `gmail.sh` sets `VISUAL=nvim`, which only the new one uses.

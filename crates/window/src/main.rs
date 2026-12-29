@@ -1,8 +1,10 @@
 //! Aether's window. It shows what the daemon sends and has no network (ADR-0017, ADR-0018). It writes
-//! nothing to the disk but the attachments that the user saves (ADR-0023).
+//! nothing to the disk but the attachments that the user saves (ADR-0023). The file of an external
+//! editor is in memory (ADR-0031).
 #![deny(unsafe_code)]
 mod attaching;
 mod command;
+mod editing;
 mod html;
 mod list;
 mod places;

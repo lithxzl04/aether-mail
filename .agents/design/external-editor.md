@@ -1,6 +1,6 @@
-# Writing in an external editor • proposal • 2026-12-29
+# Writing in an external editor • approved • 2026-12-29
 
-**Not approved.** [ADR-0026](../decisions/ADR-0026-writing-mail.md) left this to a proposal of its own. It covers the external editor in [PROJECT](../../PROJECT.md) and R5. It needs **no new package, no new profile version and no change to `mail.sock`**. Only the window changes. Evidence: [G6](../research/gui-frameworks.md#g6--what-an-editor-leaves-of-a-draft--2026-12-24) and [G7](../research/gui-frameworks.md#g7--an-editor-that-leaves-nothing-on-the-disk--2026-12-29).
+Approved as recommended in [ADR-0031](../decisions/ADR-0031-external-editor.md), and [built](#built). [ADR-0026](../decisions/ADR-0026-writing-mail.md) had left this to a proposal of its own. It covers the external editor in [PROJECT](../../PROJECT.md) and R5. It needs **no new package, no new profile version and no change to `mail.sock`**. Only the window changes. Evidence: [G6](../research/gui-frameworks.md#g6--what-an-editor-leaves-of-a-draft--2026-12-24) and [G7](../research/gui-frameworks.md#g7--an-editor-that-leaves-nothing-on-the-disk--2026-12-29).
 
 ## In short
 
@@ -68,8 +68,29 @@ Editors with a window of their own, such as VS Code, do not work. They hand the 
 2. **The page:** `Ctrl+E` and a button **Editor**, Send waits, the messages.
 3. **A check on the invisible screen** with Neovim, Vim, Helix and nano, in foot and kitty: lock, kill and crash at every point. Afterwards the whole home folder is searched for the text. Vim and Helix have to be downloaded for that.
 
-## Questions
+## Built
 
-1. **A separate terminal** (recommended), or the one inside the window with the new library?
-2. **May Neovim save after every change** by itself? Recommended. Without it, a lock loses what was not saved by hand.
-3. **Which editor do you want?** Your `$EDITOR` is `nano`, so `Ctrl+E` would open that. For Neovim, `EDITOR` or `VISUAL` has to say `nvim` where Aether is started. That is a line in your NixOS settings, or in the launcher of the trial.
+All three steps are done ([T80](../logs/index.md#t80--an-external-editor)), as proposed and with the recommended answers: a separate terminal, and Neovim saves after every change. The code is [editing.rs](../../crates/window/src/editing.rs) and the page in [writing.rs](../../crates/window/src/window/writing.rs).
+
+**Tried with the real window** on an invisible dwl: Neovim, Vim, Helix and nano in `foot`, and Neovim in `kitty`. Each was opened, used, closed, locked, killed, and crashed together with the window. The text was complete every time, as far as the editor had saved it, and "opened and closed" changed nothing. Afterwards the text was in no file of the invented home and temporary folder. Neovim passed the same with a copy of the user's own settings and plugins.
+
+**Different from the proposal, or found while building:**
+
+- **Temporary files go into the private folder too** (`TMPDIR`). Vim writes the text there when it is sent through a filter.
+- **Vim gets `-i NONE`,** because its history has no folder that can be moved.
+- **A file that changed less than 50 ms ago is left alone** until the next look, or half of it could be taken. Aether looks four times a second.
+- **Changes in the editor save without the plugins,** because one `autocmd` does not start others. So a plugin that removes spaces at the end of a line does not do so while one types.
+- **An end of line** that the editor adds at the end is taken away again, unless it was there before.
+- **More than 4 MB, or a text that is not UTF-8,** is not taken, and the page says so.
+- **Closing Aether's window** with an open editor needs a second time.
+- **Throw away** moved into the menu **…**, because the row of buttons became too long.
+- **Half a screen:** Aether's window was cut off beside another one. GTK did not make it narrower than its wide layout, so the narrow one came too late. That was so before, and is corrected, because the editor opens right beside it.
+
+**What to know:**
+
+- **The clipboard is outside of all this.** Neovim with `clipboard=unnamedplus` copies everything that is deleted or yanked, and a clipboard history such as `cliphist` stores that on the disk. The same is true for text copied in Aether's own field.
+- **nano and Helix** lose at a lock what was not saved in them. The page says that only saved text is kept.
+- **An editor that ignores the end of its terminal** would go on until it is ended by hand. None of the four does.
+- **The empty folder `aether-editor`** in `$XDG_RUNTIME_DIR` is only the place for the private one.
+
+Not tried: `alacritty` and other terminals, a screen reader, and a text longer than a page.

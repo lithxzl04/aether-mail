@@ -85,6 +85,7 @@ The window requires Linux user namespaces for network isolation. Buttons show th
 - **Organize mail.** Marking as read, starring, archiving and deleting all work on the invented mail. In the trash and archive, `i` returns a message to the inbox. In the trash, `d` deletes it for good. **Synthetic beta** refuses changes so you can see how failures are reported.
 - **Read and save attachments.** **The Weekly Letter** has HTML and invented attachments. Use `v` to switch between HTML and plain text, or `a` to list attachments. `Enter` saves the selected attachment to your Downloads folder. For HTML messages with supported attached PNG or JPEG images, **More actions → Show attached images** or `Shift+V` previews them. Use a matching window and daemon for image previews.
 - **Compose with files.** **Attach** or `Ctrl+O` opens the local file picker. Select one or more files and choose **Attach selected**. You can also choose **Type a path** or drag files into the composer.
+- **Write in your own editor.** **Editor** or `Ctrl+E` opens the text in `$VISUAL` or `$EDITOR`, in a terminal of its own. `$TERMINAL` chooses the terminal, or else it is `foot`, `kitty` or `alacritty`. Neovim and Vim save every change by themselves. With other editors Aether keeps what you save. The file stays in memory that is never swapped out, and the editor has no network. What you copy or delete can still reach your clipboard history.
 
 ## Storage tests
 

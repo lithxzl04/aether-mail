@@ -760,7 +760,14 @@ impl Window {
         let all = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         all.append(&self.side);
         all.append(&self.main);
-        self.window.set_child(Some(&all));
+        // Or the wide layout would set how narrow the window can be, and on half a screen `fit`
+        // would never see the width that there is.
+        let any_width = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&all)
+            .build();
+        self.window.set_child(Some(&any_width));
 
         let name = |widget: &gtk::Widget, name| {
             widget.update_property(&[gtk::accessible::Property::Label(name)]);
@@ -991,6 +998,7 @@ impl Window {
                     command.button,
                     "Reply to all" | "Forward" | "Read/unread" | "To the inbox" | INLINE
                 ),
+                Place::Write => command.button == "Throw away",
                 _ => false,
             };
             if overflow {
@@ -1220,8 +1228,8 @@ impl Window {
             Some(Place::Keys) => "All keys".into(),
             _ => String::new(),
         });
-        self.more
-            .set_visible(matches!(place, Some(Place::List | Place::Message)));
+        let more = matches!(place, Some(Place::List | Place::Message | Place::Write));
+        self.more.set_visible(more);
         self.count
             .set_visible(place == Some(Place::List) && !self.narrow.get());
         self.sorter.set_visible(place == Some(Place::List));
@@ -1369,6 +1377,7 @@ impl Window {
     pub fn lock(self: &Rc<Self>) {
         let this = self.clone();
         glib::spawn_future_local(async move {
+            this.writing.catch_up();
             // A lock must not wait for long, also if the draft cannot be stored.
             let writer = this.clone();
             let stored = glib::spawn_future_local(async move { writer.store_draft().await });

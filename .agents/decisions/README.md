@@ -59,3 +59,5 @@
 [ADR-0029](ADR-0029-attached-images.md) approves bounded attached image previews after an explicit reader action.
 
 [ADR-0030](ADR-0030-folder-turns.md) puts what the user waits for before the rest of a round, looks at the inbox first and `All Mail` last, and lets a scan be left between two pages.
+
+[ADR-0031](ADR-0031-external-editor.md) opens the text of a draft in the user's editor, in a terminal of its own, with the file in memory that is never swapped out.
