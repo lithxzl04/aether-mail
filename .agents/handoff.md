@@ -2,7 +2,7 @@
 
 ## Start here
 
-**The calendar waits for its check on the laptop.** Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is not in `master` and not rolled out. [What to check](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
+**The calendar is checked and waits for the user.** Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is not in `master` and not rolled out. [What was checked and what is left](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
 
 |What|State|
 |---|---|
@@ -10,7 +10,7 @@
 |New in it|the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
 |`master`|everything up to T84, with pull request 5. Ask before the next push|
 |Branch `calendar`|on top of `master`: T85 and T86 with these notes|
-|Tests|on `calendar`: 299 passed, one ignored, [two of them not in every run](logs/index.md#t86--calendars-from-a-link). On the commit of the user's package: 276 passed, one ignored. `nix build` takes about half an hour with them|
+|Tests|on `calendar`: 299 passed, one ignored, on the laptop [in one run](logs/index.md#t87--the-calendar-on-the-laptop). On the commit of the user's package: 276 passed, one ignored. `nix build` takes about half an hour with them|
 
 **What an agent should know first:**
 
@@ -21,13 +21,7 @@
 
 ### The calendar on the laptop
 
-The cloud session could not do these:
-
-1. **`nix build` and `nix flake check`.** Check first with `--dry-run` that no `webkitgtk` is in the list. `flake.nix` was not changed. The window was only compiled and tried with the unpatched WebKitGTK 2.54.3.
-2. **The real window** with the package, on the invisible screen: the page **Calendar** (last line at the side), an open event, the form behind `a`, the calendars on the page **Accounts**, and the older trials, because the side has one line more and the accounts one button more.
-3. **A copy of a v10 profile** opened with the new version. The tests cover the migration with invented rows only.
-4. **The user's calendar,** if they want it. The user enters the link in Aether and never in a chat. An agent looks at the state and the number of events only, never at a title, and never prints the link. Then [what was not known](design/calendar.md#not-known) can be answered: how large and how fresh Google's link is. If the window says that it has more than 4 MB, `LARGEST` in [calendar.rs](../crates/daemon/src/calendar.rs) of the daemon is the number to raise, with the user's yes.
-5. **The text of RFC 5545,** which the cloud session could not open. §3.3.5, §3.3.10 and §3.8.5.3 decide whether the [four readings of K6](research/calendar.md#k6--the-dates-of-a-series--2026-12-30) are right.
+Checked and passed, with invented calendars ([T87](logs/index.md#t87--the-calendar-on-the-laptop)). The package is `aether-t86`. Left are the merge and the rollout, each only with the user's yes, and then the user's own calendar. The user enters the link in Aether and never in a chat. An agent looks at the state and the number of events only, never at a title, and never prints the link. Then [what was not known](design/calendar.md#not-known) can be answered: how large and how fresh Google's link is. If the window says that it has more than 4 MB, `LARGEST` in [calendar.rs](../crates/daemon/src/calendar.rs) of the daemon is the number to raise, with the user's yes.
 
 **Before a rollout:** the profile becomes v11 at the first unlock, and `aether-t83` refuses it then. Going back needs `profile.v10.db` in the place of `profile.db` and loses what came after. **Next** in the recommended order is step 5, the week view and reminders. It is not approved.
 
@@ -45,7 +39,7 @@ Do not start these unasked:
 ### What was never checked
 
 - **At Gmail:** new mail after several hours of `IDLE`, a full scan, and why one short mail landed in Spam ([T68](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)). A later one did not. The comparison with Gmail's website was blocked by a second account in the profile, which is gone since 2026-12-29.
-- **Calendars:** a real link, and everything [above](#the-calendar-on-the-laptop).
+- **Calendars:** a real link.
 - **Everywhere:** a screen reader (Orca), JMAP at a real server, very large or animated pictures, and terminals other than `foot` and `kitty` for the editor.
 
 ### The Gmail account
@@ -81,7 +75,7 @@ Three tests that depend on timing [can fail](logs/index.md) on a busy computer. 
 
 ### Trials of the window
 
-**The newest,** each about a minute, with invented mails and local servers, and usable with a finished package: `trials/pictures/window.sh NAME APP DAEMON look|hard|stop`, `trials/dark/window.sh NAME APP look|time|hard` (with `DAEMON=` for another daemon) and `trials/editor/run.sh NAME EDITOR TERMINAL`. `PART=pics` of the dark trial still presses the old key `Shift+V`, and the pictures trial covers that now. In `stop` the last check fails, because it types before **Try again** was pressed.
+**The newest,** each about a minute, with invented mails and local servers, and usable with a finished package: `trials/calendar/window.sh NAME APP DAEMON OLD-DAEMON look|hard`, `trials/pictures/window.sh NAME APP DAEMON look|hard|stop`, `trials/dark/window.sh NAME APP look|time|hard` (with `DAEMON=` for another daemon) and `trials/editor/run.sh NAME EDITOR TERMINAL`. `PART=pics` of the dark trial still presses the old key `Shift+V`, and the pictures trial covers that now. In `stop` the last check fails, because it types before **Try again** was pressed.
 
 **The older ones:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. `trials/look.sh` takes pictures of every page in 90 seconds, and `trials/order.py` measures sorting. Of the older ones only `window.sh mouse`, `drafts.sh` and `first.sh` were changed for the new window. `window.sh save|twice`, the accounts and the rest of `writing` still look for old buttons or sentences. `trials/accounts/run.sh gmail.sh` tries the form with a Gmail address, without a network. `odd-pass.sh` there needs `PASSPHRASE` and tries that passphrase. Run no build beside a trial, because the trials type at a fixed speed. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
 

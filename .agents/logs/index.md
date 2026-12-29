@@ -874,3 +874,18 @@ Not checked: the new version with real mail. The user unlocks it and looks.
 
 **To do on the laptop:** `nix build` and `nix flake check` were never run for this, because they would have compiled WebKitGTK. The window was compiled with GTK 4.24.1 and the unpatched WebKitGTK 2.54.3 of the pinned nixpkgs. The profile of the user becomes v11 with the first unlock of the new version, so a rollout keeps `aether-t83` for going back together with `profile.v10.db`.
 
+### T87 • The calendar on the laptop
+
+2026-12-30 • The branch `calendar` from the cloud session was checked on the user's laptop, as the user asked. Its first push had been refused, until the user gave the GitHub app access. No code was changed.
+
+- **Read:** the storage with its migration, the requests, the questions on the socket, the date code and the page. Nothing had to be corrected. The [standard](../research/calendar.md#k7--the-four-readings-in-the-standard--2026-12-30) agrees with two of the four open readings and leaves two open.
+- **Tests:** 299 passed and one ignored as before, in a single run, twice. Clippy and the format are clean. `cargo audit` names `chrono` as before, and `field-offset`, which came with GTK and was withdrawn. `nix build` and `nix flake check` passed without a build of WebKit. The package is `/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd`, linked as `aether-t86`.
+- **The real window and daemon** from the package, on the invisible screen, with a profile that `aether-t83` had made and an invented calendar server: `.cargo/webkit-update/trials/calendar/window.sh NAME APP DAEMON OLD-DAEMON look|hard`.
+  - The v10 profile was taken over, with a copy. `aether-t83` refuses it then, and opens the copy.
+  - A calendar was added through the form. Left out, moved and cancelled dates, whole days and a night were right, and what is not understood was marked.
+  - Half a file, a page for signing in, more than 4 MiB, a server that hangs, a redirect that leads home and a link that is gone each had their own state. Mail came meanwhile after 1.5 s, and a lock took 0.01 s.
+  - With 8,100 events of 3.6 MB the list took 2 ms.
+  - The link was in no output and in no file.
+- **The trials of pictures and dark mail** passed too, because they share the requests and the window.
+
+Not checked: a real calendar, how fresh Google's link is, and Orca. Nothing is merged or rolled out.

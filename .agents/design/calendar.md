@@ -175,4 +175,4 @@ In [crates/calendar](../../crates/calendar/src/lib.rs), without files and withou
 
 **What it costs,** in the cloud with a release build and an invented calendar of 4 MiB with 7,335 events: 120 ms to read it, apart from all mail, 65 ms to store it the first time and 35 ms if nothing changed. The list for 30 days takes 36 ms. The worst calendar that could be made up, 30,000 events with endless rules, takes 1.3 s to read and 0.8 s for the list, and holds up nobody.
 
-**Not checked:** a real link, the laptop, and Orca itself. What a screen reader gets was read over AT-SPI. See [T86](../logs/index.md#t86--calendars-from-a-link).
+**Not checked:** a real link, and Orca itself. The laptop was [checked later](../logs/index.md#t87--the-calendar-on-the-laptop). What a screen reader gets was read over AT-SPI. See [T86](../logs/index.md#t86--calendars-from-a-link).

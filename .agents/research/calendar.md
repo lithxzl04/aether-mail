@@ -90,7 +90,7 @@ The hard cases follow Aether's reading where the standard is open (below), and t
 
 **So no library replaces the own code.** The plan asked for one that is right everywhere and stays within its limits, and neither is.
 
-**Where the standard can be read in two ways,** and what Aether does. The text of RFC 5545 could not be opened from the computer of the trial, so this is from the libraries' own notes and from memory:
+**Where the standard can be read in two ways,** and what Aether does. The text of RFC 5545 could not be opened from the computer of the trial, so this is from the libraries' own notes and from memory. [Compared with it later](#k7--the-four-readings-in-the-standard--2026-12-30):
 
 |Question|Aether|Others|
 |---|---|---|
@@ -100,3 +100,14 @@ The hard cases follow Aether's reading where the standard is open (below), and t
 |Days of week 1 that lie in December|belong to the year on the calendar|`dateutil` the same, `ical-rs` counts them to the next one|
 
 **Not checked:** the calendars of real servers, calendars other than the Gregorian one (Aether says that it cannot read them), and the time on the user's laptop. In the cloud a rule took 42 µs at the median and 18 ms at most.
+
+## K7 • The four readings in the standard • 2026-12-30
+
+Read on the laptop, in a copy of the sections of RFC 5545 and in its [errata](https://errata.rfc-editor.org/rfc5545), by a research agent.
+
+- **A time that the clocks leave out:** Aether is right. [§3.3.10](https://icalendar.org/iCalendar-RFC-5545/3-3-10-recurrence-rule.html) once said to ignore such a date. Erratum 4271, verified, moves it as [§3.3.5](https://icalendar.org/iCalendar-RFC-5545/3-3-5-date-time.html) says, so an hour later. Whether it counts for a number of dates is not said.
+- **A start that does not fit its rule:** the start "always counts as the first occurrence", as in Aether. What the rest of such a series is, [§3.8.5.3](https://icalendar.org/iCalendar-RFC-5545/3-8-5-3-recurrence-rule.html) calls undefined.
+- **A week number without a weekday:** still open. What a rule leaves out comes from the start, which speaks for Aether, but the list there does not name week numbers.
+- **Days of week 1 in December:** still open.
+
+High confidence for the first two. The last two are rare.
