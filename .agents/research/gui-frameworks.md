@@ -214,3 +214,13 @@ Invented mails in a small program with the reader's settings (no JavaScript, the
 **Others.** [Thunderbird 140](https://heise.de/-10478570) darkens messages by itself and has a button that brings the light colours back. Senders can offer a dark version with a [media query](https://www.caniemail.com/features/css-at-media-prefers-color-scheme/), which Apple Mail follows and Gmail does not.
 
 High confidence for these mails and this version. Not tried: real newsletters, `PunchOutWhiteBackgroundsInDarkMode`, printing, and a screen reader.
+
+# G9 • A white logo on a dark bar • 2026-12-29
+
+The user showed a mail in another mail app, with a white logo on a dark bar that stays dark. The prototype of G8 drew an invented mail like it, WebKitGTK as in G8.
+
+- **The filter hides such a logo.** It turns the bar from `#333333` to `#d6d6d6` and leaves the picture white, a contrast of about 1.5.
+- **One more rule keeps the bar:** `[style*="background-color:#333333"] { -apple-color-filter: none }`. Bar, logo and white text then stay as sent, and the rest is dark as before. The colour was written into the mail by hand here. Aether would have to find dark backgrounds in the HTML first.
+- **A coloured picture** without a background looks right either way.
+
+The pictures were part of the mail. Whether the ones in the user's mail come from the internet was not looked at, because the mail is not the agent's. Not tried: other ways to write the colour, light boxes inside a dark bar, and dark backgrounds from a style sheet.
