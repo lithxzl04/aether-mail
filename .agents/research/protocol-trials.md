@@ -1076,3 +1076,22 @@ What it shows:
 - A star waits behind a move in the same folder for up to 10 s, as [designed](../design/moving-mail.md).
 
 High confidence for Dovecot in this setup. Not covered: Gmail, JMAP with a real server, the window, and several thousand mails with gaps between their UIDs at a real server (scripted in the daemon's tests).
+
+## D58 • A star in the middle of an ordinary look at Gmail
+
+2026-12-29 • [Folders that take turns](../design/folder-turns.md), step 5. The user asked for the rollout and this test. The approved trial account, first with the package of T74 and then with that of T77. The new step `look` of the local `try.py` waits for the start of a look, stars or unstars a mail of its own in the inbox after the inbox had its turn, and waits until `All Mail` shows it. That folder is read anew from Gmail, so the star was there by then. Requests are counted from the moments at which the kernel had something on its way to port 993, without any content.
+
+|What|T74|T77|
+|---|---|---|
+|Star or unstar 1.3 to 1.4 s into a look, until it is read back|34.9 s (one try)|7.6, 8.0, 6.9 and 8.3 s|
+|Second request after it, which is the star itself|not recorded|sent after 0.8 and 0.9 s (two tries)|
+|An ordinary look without a change|12 requests, 5.1 and 5.5 s ([before](../design/folder-turns.md#problem))|13 and 12 requests, 5.4 and 4.8 s|
+|The look with the star in it|17 requests, 7.9 s|21 to 27 requests, 9.6 to 13.1 s|
+|Changes that Aether gave up|none|none|
+
+- **That the second request is the star** follows from the order in the code and was not seen on the wire, which is encrypted.
+- `All Mail` comes last in a look now, so reading the star back takes until the end of the look. The star itself is there earlier.
+- **Why a look with a star is longer:** at Gmail a change of one mail seems to count as a change of every folder, so each folder after it is asked what changed. T74 probably did that in the next look. A short look at the inbox follows as well, because the star was sent after the inbox had been read.
+- The rehearsal at a local Dovecot, with every answer 0.45 s late, took 35.4 s with T74 and 4.1 s with T77. Dovecot counts changes per folder, so nothing more was asked there.
+
+High confidence for this account. Not covered: a full scan at Gmail, an opened mail and a move during a look there, and a slow or broken network.

@@ -772,3 +772,13 @@ Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server
 - **Passed at a local Dovecot** with 20,000 mails ([D57](../research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)). The user approved the download of Dovecot 2.4.5 and three libraries (17 MB) from cache.nixos.org. The scripts are in the untracked `.cargo/webkit-update/trials/turns`.
 
 Not checked: Gmail, the window with this daemon, and JMAP at a real server.
+
+### T78 • Rollout of T77 and the star at Gmail
+
+2026-12-29 • The user asked for the rollout and the test, without a push. The outbox was empty, the T74 daemon stopped through its control socket, and `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` started with the same profile, locked and registered with logind. `aether` and `aether-t77` link to it, and `aether-t74` stays for going back. The user unlocked it. The window stayed open.
+
+**Passed** ([D58](../research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)): a star in the middle of a look was read back from Gmail after 7 to 8 s instead of 35 s, and it was sent within a second. An ordinary look costs as much as before.
+
+- The step `look` was tried first at a local Dovecot, with both builds. The first try found that `aetherd status` says `fetching` only before the first sync, so the step goes by the times of the requests.
+- The first try to switch stopped at a check of the script, before it had changed anything: the daemon had been started through the link and not by its full path.
+- One mail of this trial is still at Gmail, unstarred. `try.py clean` removes it for good and needs the user's yes.

@@ -1,6 +1,6 @@
 # Folders that take turns • approved • 2026-12-29
 
-Approved in [ADR-0030](../decisions/ADR-0030-folder-turns.md). Steps 1 to 4 are done, [with one change](#what-was-built-differently). Step 5, the look at Gmail, waits for the user's yes. It needs no new package, no new profile version, and no change to [mail.sock](ipc.md#mailsock) or the window. The signatures of the [adapter contract](provider-interface.md#reads) stay. It gets one more rule.
+Approved in [ADR-0030](../decisions/ADR-0030-folder-turns.md). All five steps are done, [with one change](#what-was-built-differently). At Gmail only the ordinary look was tried ([D58](../research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)), not a full scan. It needs no new package, no new profile version, and no change to [mail.sock](ipc.md#mailsock) or the window. The signatures of the [adapter contract](provider-interface.md#reads) stay. It gets one more rule.
 
 ## Problem
 
