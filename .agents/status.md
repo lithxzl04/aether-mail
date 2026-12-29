@@ -159,3 +159,7 @@ Aether locked before the suspend and was up to date 10 s after the unlock. A sta
 ## Dark mail • 2026-12-29
 
 [ADR-0032](decisions/ADR-0032-dark-mail.md) is built ([T81](logs/index.md#t81--dark-mail), [design](design/dark-mail.md#built)). Mail with a white background and no colour for its text could not be read since T71. Now WebKit's own filter darkens designed mail, mail that is dark already stays as it is, and `b` shows the original colours. The user's launcher has it since [T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail).
+
+## Pictures from the internet • 2026-12-29
+
+[ADR-0033](decisions/ADR-0033-remote-pictures.md) is built ([T83](logs/index.md#t83--pictures-from-the-internet), [design](design/remote-pictures.md#built)). The daemon loads the pictures of a mail that is opened, so its sender learns that. The text does not wait for them. Invisible pictures and those in the spam folder are not loaded, and no address at home can be reached. A white logo on a dark bar can be seen in darkened mail. The user's Aether does not have it yet.
