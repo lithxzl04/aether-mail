@@ -154,8 +154,8 @@ Aether locked before the suspend and was up to date 10 s after the unlock. A sta
 
 ## An external editor • 2026-12-29
 
-[ADR-0031](decisions/ADR-0031-external-editor.md) is built ([T80](logs/index.md#t80--an-external-editor), [design](design/external-editor.md#built)). `Ctrl+E` opens the text of a draft in Neovim, Vim, Helix, nano or another terminal editor, in a terminal of its own. The file stays in memory that is never swapped out, and a lock ends the editor. The window also fits on half a screen now. The user's Aether does not have it yet.
+[ADR-0031](decisions/ADR-0031-external-editor.md) is built ([T80](logs/index.md#t80--an-external-editor), [design](design/external-editor.md#built)). `Ctrl+E` opens the text of a draft in Neovim, Vim, Helix, nano or another terminal editor, in a terminal of its own. The file stays in memory that is never swapped out, and a lock ends the editor. The window also fits on half a screen now. The user's launcher has it since [T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail).
 
 ## Dark mail • 2026-12-29
 
-[ADR-0032](decisions/ADR-0032-dark-mail.md) is built ([T81](logs/index.md#t81--dark-mail), [design](design/dark-mail.md#built)). Mail with a white background and no colour for its text could not be read since T71. Now WebKit's own filter darkens designed mail, mail that is dark already stays as it is, and `b` shows the original colours. The user's Aether does not have it yet.
+[ADR-0032](decisions/ADR-0032-dark-mail.md) is built ([T81](logs/index.md#t81--dark-mail), [design](design/dark-mail.md#built)). Mail with a white background and no colour for its text could not be read since T71. Now WebKit's own filter darkens designed mail, mail that is dark already stays as it is, and `b` shows the original colours. The user's launcher has it since [T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail).

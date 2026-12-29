@@ -2,9 +2,11 @@
 
 ## Start here
 
-**T81 • Dark mail • 2026-12-29** — Built and tested on the branch `dark-mail`, which contains `external-editor` (T80). Designed mail is darkened, `b` shows its original colours, and nothing is white on white any more. The package `aether-t81` has both. **Open, each only with the user's yes:** the rollout (only the window changed, so the daemon can stay unlocked), the push and a pull request. [Log](logs/index.md#t81--dark-mail) · [Design](design/dark-mail.md#built)
+**T82 • Rollout of T80 and T81 • 2026-12-29** — The launcher starts `/nix/store/6386jvhkv66qnqs3v5igmp51m07ax0db-aetherd` with the editor and dark mail from the next window on. The Gmail daemon is still the one of T77, unlocked, and needs no restart because only the window changed. `aether-t77` stays for going back. **Open:** the user looks at real mails and writes with the editor. The push and a pull request of `dark-mail` only with the user's yes. [Log](logs/index.md#t82--rollout-of-the-editor-and-dark-mail)
 
-**T80 • An external editor • 2026-12-29** — `Ctrl+E` opens the text of a draft in Neovim or another editor. On the branch `external-editor`, not pushed and not rolled out. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
+**T81 • Dark mail • 2026-12-29** — Built and tested on the branch `dark-mail`, which contains `external-editor` (T80). Designed mail is darkened, `b` shows its original colours, and nothing is white on white any more. The package `aether-t81` has both, rolled out with T82. [Log](logs/index.md#t81--dark-mail) · [Design](design/dark-mail.md#built)
+
+**T80 • An external editor • 2026-12-29** — `Ctrl+E` opens the text of a draft in Neovim or another editor. On the branch `external-editor`, not pushed, rolled out with T82. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
 
 **T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. The mails of the trial are deleted. The user then approved the [external editor](design/external-editor.md), which is built (T80). **Open:** the [calendar](design/calendar.md) is proposed and not approved, with questions at its end. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
 

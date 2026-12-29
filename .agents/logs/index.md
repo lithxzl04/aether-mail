@@ -816,3 +816,13 @@ Not rolled out. `aether-t80` in `.cargo/gmail-trial` is the new package, and `ae
 - **Found by reading the change again:** text that a sender made light for dark windows would have become dark. The first correction looked for the word "background" and failed, because the invented mail has that word in its text. Now the picture decides.
 
 Not rolled out and not pushed. `aether-t81` in `.cargo/gmail-trial` is the new package, and `aether` still points at T77.
+
+### T82 • Rollout of the editor and dark mail
+
+2026-12-29 • The user asked for the rollout of both, without a push. `aether` in `.cargo/gmail-trial` now links to the package of `aether-t81`, which is what commit 4c48493 builds. `aether-t77` stays for going back.
+
+- No window of Aether was open. The next one is the new one.
+- Only `crates/window` differs from T77, so the daemon was left running and unlocked. The new `aetherd status` works with it.
+- Neovim and `foot` are on the search path of the user's session, so `Ctrl+E` finds both.
+
+Not checked: the new window on the user's screen and with real mail. That is the user's part.
