@@ -186,3 +186,31 @@ Neovim's plugins stay usable, because `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are 
 **A terminal inside the window** would be [VTE](https://gnome.pages.gitlab.gnome.org/vte/gtk4/class.Terminal.html): 0.84.1 in the pinned nixpkgs, LGPL-3.0-or-later, 0.6 MB to download, with the crate [vte4](https://crates.io/crates/vte4) 0.10 (MIT) for our GTK version. The NVD lists four security notices since 2003, the last from 2024. Not tried.
 
 High confidence for what was run. Not tried: Helix, Vim, other terminals, and the user's own Neovim settings. From their sources: Helix can [save by itself](https://docs.helix-editor.com/editor.html) if its settings say so, and does not handle a hangup.
+
+# G8 • Designed mail on a dark page • 2026-12-29
+
+Invented mails in a small program with the reader's settings (no JavaScript, the same policy), WebKitGTK 2.54.5, on an invisible dwl. The scripts and `before-after.png` are in `.cargo/webkit-update/trials/dark`. Another build ran beside it, so times are only comparable with each other.
+
+**The fault.** A user of T77 saw a mail with missing text. Since [T71](../logs/index.md#t71--composer-file-picker-and-html-canvas) the reader sets `color-scheme: dark`, so text without a colour is white. Many mails set a white background and rely on black text. Reproduced with the installed build. The other way round, `color:#000000` without a background is almost unreadable.
+
+**WebKit has what Apple's mail program uses.** Two features are off and marked [`embedder`](https://github.com/WebKit/WebKit/blob/main/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml): `ColorFilter` and `PunchOutWhiteBackgroundsInDarkMode`. WebKitGTK's public call for features turns them on. The first allows [`-apple-color-filter: apple-invert-lightness()`](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/css/CSSProperties.json), which changes the colours of text, backgrounds and borders one by one and leaves pictures alone.
+
+|Mail|As now|Light page|Filter of WebKit|`filter: invert(1) hue-rotate(180deg)`|
+|---|---|---|---|---|
+|White card, some text without a colour|**text invisible**|right|right, dark grey card|right, black card|
+|Yellow button, gradient|as sent|as sent|kept, a little calmer|yellow becomes brown, gradient garish|
+|Black or dark blue text, no background|**hardly readable**|right|light text, light blue|the same|
+|Black logo on nothing|as sent|as sent|hardly visible|not visible|
+|Dark bar at the top|as sent|as sent|becomes light|becomes light|
+|Already dark|right|right|**becomes light**|**becomes light**|
+|With a dark version of its own|right|light version|**becomes light**|**becomes light**|
+
+- **Text without a colour is not filtered,** unless a style sheet of ours names one. With `color: #000` on `:root` it works.
+- **Links** in the usual `#0000ee` get a contrast of only 2.5 on the dark card, `#003a9e` gets 6.4.
+- **White becomes `#333333`,** not the `#101113` of the window.
+- **Cost** for a mail with 4,000 coloured rows: 1.7 s of processor time instead of 1.3 to 1.6 s, and up to 15 MB more memory.
+- **How to recognise a dark mail:** WebKit can draw the page and hand over the picture. Its mean brightness was 0.08 and 0.07 for the two dark mails and 0.89 for the light one. Mails without a background cover nothing of the picture. It took 0.3 to 0.8 s under load, and only works once the view is shown.
+
+**Others.** [Thunderbird 140](https://heise.de/-10478570) darkens messages by itself and has a button that brings the light colours back. Senders can offer a dark version with a [media query](https://www.caniemail.com/features/css-at-media-prefers-color-scheme/), which Apple Mail follows and Gmail does not.
+
+High confidence for these mails and this version. Not tried: real newsletters, `PunchOutWhiteBackgroundsInDarkMode`, printing, and a screen reader.
