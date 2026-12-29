@@ -1,72 +1,74 @@
-# Handoff • 2026-12-29
+# Handoff • 2026-12-30
 
 ## Start here
 
-**T84 • Rollout of T83 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd` with the editor, dark mail and pictures. It started locked. `aether-t81` stays for going back. The user looked at real mails and found them good. Everything up to here is in `master` with pull request 5, which the user merged. No task is in progress. [Log](logs/index.md#t84--rollout-of-the-pictures)
+**No task is in progress.** The user was asked about the calendar and said "Not now". What waits is [below](#what-waits-for-the-user).
 
-**T83 • Pictures from the internet • 2026-12-29** — Built and tested on the branch `dark-mail`, package `aether-t83`. Opening a mail loads its pictures through the daemon, except invisible ones and those in spam. Dark bars stay dark, and attached pictures need no key any more. Rolled out with T84. [Log](logs/index.md#t83--pictures-from-the-internet) · [Design](design/remote-pictures.md#built)
+|What|State|
+|---|---|
+|The user's Aether|launcher and Gmail daemon run `aether-t83` (`/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`) since [T84](logs/index.md#t84--rollout-of-the-pictures). `aether-t81` is for going back. The profile is still v10|
+|New in it|the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
+|`master`|everything up to T84, with pull request 5, and the notes up to this handoff. Ask before the next push|
+|Tests|276 passed, one ignored, on the commit of the package. `nix build` takes about half an hour with them|
 
-**T82 • Rollout of T80 and T81 • 2026-12-29** — The launcher starts `/nix/store/6386jvhkv66qnqs3v5igmp51m07ax0db-aetherd` with the editor and dark mail from the next window on. The Gmail daemon is still the one of T77, unlocked, and needs no restart because only the window changed. `aether-t77` stays for going back. The user tried it with a real mail and missed its logo and icon, which led to T83. The user has not said yet how the editor feels. [Log](logs/index.md#t82--rollout-of-the-editor-and-dark-mail)
+**What an agent should know first:**
 
-**T81 • Dark mail • 2026-12-29** — Built and tested on the branch `dark-mail`, which contains `external-editor` (T80). Designed mail is darkened, `b` shows its original colours, and nothing is white on white any more. The package `aether-t81` has both, rolled out with T82. [Log](logs/index.md#t81--dark-mail) · [Design](design/dark-mail.md#built)
+- **Opening a mail tells its sender** since T83, by the user's decision ([ADR-0033](decisions/ADR-0033-remote-pictures.md)). So an agent never opens a mail of the user in the window, and tries pictures only with invented mails.
+- **The Gmail account has real mail.** The rules are [below](#the-gmail-account).
+- **A weak spot to expect:** dark logos without a background are hard to see on darkened mail. The user was told and may send a picture of one.
+- **Not heard yet from the user:** how the editor and the [mouse](design/user-interface.md#the-mouse) feel. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
 
-**T80 • An external editor • 2026-12-29** — `Ctrl+E` opens the text of a draft in Neovim or another editor. Rolled out with T82. [Log](logs/index.md#t80--an-external-editor) · [Design](design/external-editor.md#built)
+### What waits for the user
 
-**T79 • Two proposals and the last checks at Gmail • 2026-12-29** — No task is in progress. The checks passed: opening a file and moving a mail during a look, and Wi-Fi that goes off while Aether only waits. The mails of the trial are deleted. The user then approved the [external editor](design/external-editor.md), which is built (T80). **Open:** the [calendar](design/calendar.md) is proposed and not approved, with questions at its end. [Log](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail) · [Numbers](research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)
+Do not start these unasked:
 
-**T78 • Rollout of T77 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd` with [ADR-0030](decisions/ADR-0030-folder-turns.md): what the user waits for goes before the rest of a look or a scan. The test at Gmail passed. `aether-t74` stays for going back. The mail of the trial is deleted. Everything up to here is in `master` with pull request 4, merged as the user asked, after all 263 enabled tests had passed once more on its last commit. [Log](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail) · [Numbers](research/protocol-trials.md#d58--a-star-in-the-middle-of-an-ordinary-look-at-gmail)
+- **The calendar.** The [plan](design/calendar.md) has [the user's answers](design/calendar.md#answers) and a changed order: it is at Google, `jiff` and `roxmltree` may be added, every program may read it, and reminders while locked say only the time. **The yes to build is missing.** The offer was steps 1 and 2, up to a list of the coming days from Google's secret link. The user enters that link in Aether and never in a chat.
+- **`All Mail` at Gmail,** which brings every mail twice. Leaving it out hides mail that was archived on the website. The advice was to leave it for now.
+- **WebKitGTK 2.54.6** ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs.
+- **Who owns the OAuth registration.** The user took an app password, because Aether is still in alpha. The calendar needs an answer before it can write at Google. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review.
+- **A switch for pictures,** or a choice for each sender. Both need a place for settings, which Aether does not have.
+- **The local branch `new-mail`** has six commits that are in `master` with shorter messages. It can go when the user says so.
 
-**T77 • Folders that take turns • 2026-12-29** — Built, tested and passed at a local Dovecot: a star during the scan of 20,000 mails was at the server after 0.1 s instead of 10.6 s. The scripts are in `.cargo/webkit-update/trials/turns`. [Log](logs/index.md#t77--folders-that-take-turns) · [Numbers](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)
+### What was never checked
 
-**T76 • Suspend check at Gmail • 2026-12-29** — The check passed: Aether was locked after waking, and a star set right before the suspend was at Gmail about 10 s after the unlock. The mail of the trial is deleted. [Times](research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail) · [Log](logs/index.md#t76--suspend-check-at-gmail)
+- **At Gmail:** new mail after several hours of `IDLE`, a full scan, and why one short mail landed in Spam ([T68](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)). A later one did not. The comparison with Gmail's website was blocked by a second account in the profile, which is gone since 2026-12-29.
+- **Everywhere:** a screen reader (Orca), JMAP at a real server, very large or animated pictures, and terminals other than `foot` and `kitty` for the editor.
 
-**T75 • Rollout of T74 • 2026-12-29** — The launcher and the Gmail daemon got `/nix/store/42sil4wwkbn63zgn9ll7bg3d07bmps7n-aetherd` with the limit of 60 seconds on silence ([T74](logs/index.md#t74--a-limit-on-silence-in-a-call)). The trial at Gmail passed: the star came 27 s after the reconnect. `aether-t72` stays for going back. The mails of the trial are deleted. Everything up to here is in `master` with pull request 3. [Rollout](logs/index.md#t75--rollout-of-t74-and-the-check-at-gmail) · [Times](research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)
+### The Gmail account
 
-**The build disk • 2026-12-29** — It is back at the path of `.cargo/config.toml`, and the tests in `tests/daemon.rs` pass there. `udisksctl unmount -b` before a suspend and `udisksctl mount -b` after it keep it whole ([T76](logs/index.md#t76--suspend-check-at-gmail)). Otherwise a suspend can break it again: the disk returns as a new device, the dead mount keeps the old name, and the new one gets a `1` at the end. The user then runs `sudo umount` on the old path, and `udisksctl unmount -b` and `udisksctl mount -b` with the new device. [How it showed](logs/index.md#t74--a-limit-on-silence-in-a-call)
+- An agent looks only at counts, errors and mails that the trial sent itself, and changes only those, with `.cargo/gmail-trial/try.py` and never through the window ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)). With the second account of the user it tries nothing, and it adds no real account without approval.
+- Deleting its mails for good needs the user's yes each time. `try.py offline` turns Wi-Fi off for 2 minutes, so ask first.
+- Never ask for the passwords, and never write the address down.
 
-**T73 • Reconnect check at Gmail • 2026-12-29** — Partly failed. A star set without a network reached Gmail and nothing was lost, but only minutes after the reconnect, and Aether showed "up to date" while Wi-Fi was off. The likely cause is a server call that may stay silent for 5 minutes, which T74 limits. [Times and cause](research/protocol-trials.md#d54--a-star-without-a-network-at-gmail) · [Log](logs/index.md#t73--reconnect-check-at-gmail)
+### The user's computer
 
-**T72 • Full-scan queue delay • 2026-12-28** — The user requested the update. The launcher and Gmail daemon now use `/nix/store/bbqfdzirdwn0w39gfl3c8pj3d3yy44xf-aetherd`. The old daemon shut down gracefully. T72 restarted locked and registered with logind. The next unlock uses the existing Gmail trial profile. The `aether-t71` link remains available for rollback. The other two timing-sensitive tests from T61 remain separate. [Checks and rollout](logs/index.md#t72--resume-queued-changes-after-a-full-scan)
+- **The daemon and its window are the user's.** Stop them only for a rollout that the user asked for. Open no window on the user's screen, the trials have an invisible one. Do not lock the screen or suspend the laptop without asking.
+- **The launcher** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts what `.cargo/gmail-trial/aether` links to. Remove both if Aether is ever installed as a package.
+- **A rollout,** as in T84: `nix build -o .cargo/gmail-trial/aether-tNN .#default`, check that the outbox is empty and no draft is in an editor, `aetherd stop`, point `aether` at the new package with `ln -sfn`, and start the daemon as `daemon()` in `gmail.sh` does. The user unlocks. If only the window changed, the link is enough. Going back is the same with the older link, as long as the profile keeps its version.
+- **The build disk** has to be at the path of `.cargo/config.toml`. If it is missing, stop and ask. `udisksctl unmount -b` before a suspend and `udisksctl mount -b` after it keep it whole ([T76](logs/index.md#t76--suspend-check-at-gmail)). Otherwise a suspend can break it again: the disk returns as a new device, the dead mount keeps the old name, and the new one gets a `1` at the end. The user then runs `sudo umount` on the old path, and `udisksctl unmount -b` and `udisksctl mount -b` with the new device. [How it showed](logs/index.md#t74--a-limit-on-silence-in-a-call)
 
-**T71 • Composer file picker and HTML canvas • 2026-12-27** — **Attach** and `Ctrl+O` open a local picker, typed-path validation holds Send, and the default HTML canvas follows the window theme. The launcher previously used `aether-t71` at `/nix/store/5bk5cvp1mhrjarlxycni25nyw3jf2mdn-aetherd`. The packaged window was tested through the launcher script with a T67 daemon and synthetic mail. The picker works in that pairing. The `nicer-window` branch carries T66, T67, T70 and T71. [Checks and image investigation](logs/index.md#t71--composer-file-picker-and-html-canvas)
+### The last tasks
 
-**T70 • Attached images • 2026-12-27** — The user approved [ADR-0029](decisions/ADR-0029-attached-images.md). The reader has **Show attached images** under More actions and `Shift+V`. The [Nix checks and packaged dwl tests with Dovecot and Stalwart](logs/index.md#t70--show-attached-images) passed. The implementation uses the ordinary offline renderer and a temporary image stylesheet. The verified package is `/nix/store/mx4fax0xp82xk8cqxaaj6izb5mgv4dd4-aetherd`. Use its window and daemon together. No launcher change, live Gmail test, or commit.
+|Task|What|
+|---|---|
+|[T84](logs/index.md#t84--rollout-of-the-pictures)|Rollout of T83|
+|[T83](logs/index.md#t83--pictures-from-the-internet)|Pictures from the internet and attached ones, and dark bars that stay dark|
+|[T82](logs/index.md#t82--rollout-of-the-editor-and-dark-mail)|Rollout of T80 and T81|
+|[T81](logs/index.md#t81--dark-mail)|Dark mail. Nothing is white on white any more|
+|[T80](logs/index.md#t80--an-external-editor)|An external editor|
+|[T79](logs/index.md#t79--two-proposals-and-the-last-checks-at-gmail)|The calendar and editor proposals, and checks at Gmail|
+|[T77](logs/index.md#t77--folders-that-take-turns), [T78](logs/index.md#t78--rollout-of-t77-and-the-star-at-gmail)|What the user waits for goes before the rest of a scan|
+|[T73](logs/index.md#t73--reconnect-check-at-gmail) to [T76](logs/index.md#t76--suspend-check-at-gmail)|A lost network and a suspend at Gmail, and a limit of 60 seconds on silence|
+|[T70](logs/index.md#t70--show-attached-images) to [T72](logs/index.md#t72--resume-queued-changes-after-a-full-scan)|Attached pictures, the file picker, changes that wait during a full scan|
+|[T58 to T67](logs/index.md)|The mouse, accounts in the window, writing mail, new mail without the wait, the first real account, and the present look|
 
-**T68 • Daily-use follow-up • 2026-12-27** — The user spent one day using Aether and found one short plain-text send without attachments in Gmail Spam. Gmail reported automatic detection. The user later reported one follow-up send that avoided Spam. A live comparison with Gmail web remains open. It was blocked because the approved helper requires one account and the trial profile had two. Since 2026-12-29 the profile has only the first one. T70 addresses the reproduced inline-image issue. The running daemon supplied the newer metadata, which ruled out the T65 compatibility gap for that session. [SMTP and image investigation](logs/index.md#t68--daily-use-follow-up-spam-placement-and-message-images)
+Three tests that depend on timing [can fail](logs/index.md) on a busy computer.
 
-**T67 • First tile on dwl** — The window now sets up the start page before GTK measures it. Verified the fix with the packaged window on isolated dwl. The package remains at `aether-t67` and its predecessor at `aether-t66`. This UI fix works with the running daemon. [Verification log](logs/index.md)
+### Trials of the window
 
-**T66 • GTK redesign** — The user approved the mockups, implementation and optional local metadata compatible with T65. Each account now opens its inbox in one click. Ctrl+0/1/2 switch between All inboxes and the first two accounts. [Mockups](design/mail-preview.html) · [Window design](design/user-interface.md#the-look) · [Test log](logs/index.md)
+**The newest,** each about a minute, with invented mails and local servers, and usable with a finished package: `trials/pictures/window.sh NAME APP DAEMON look|hard|stop`, `trials/dark/window.sh NAME APP look|time|hard` (with `DAEMON=` for another daemon) and `trials/editor/run.sh NAME EDITOR TERMINAL`. `PART=pics` of the dark trial still presses the old key `Shift+V`, and the pictures trial covers that now. In `stop` the last check fails, because it types before **Try again** was pressed.
 
-**Previous T66 rollout** — `.cargo/gmail-trial/aether` previously pointed at the same package as `aether-t66`. The running T65 daemon was left alone. Close the window, run `.cargo/gmail-trial/gmail.sh stop` and reopen from the launcher to enable unread totals and attachment marks. To roll back, point `aether` at the package behind `aether-t65` and repeat the restart. No profile migration. Both Gmail accounts were synced before T66. Only synthetic profiles were used for T66 checks.
-
-**The launcher of the user** has an entry of its own in `~/.local/share/applications`, with the icon in `~/.local/share/icons`. It runs `.cargo/gmail-trial/gmail.sh open`, which starts the daemon of the Gmail trial if needed and then the window. Remove both if Aether is ever installed as a package.
-
-**In `master`:** everything up to T84, with pull requests 1 to 3 from `nicer-window`, 4 from `folder-turns` and 5 from `dark-mail`. The notes of T76 were pushed straight to it, as the user asked. Ask before the next push. These branches are deleted, here and on GitHub, as the user asked. The local branch `new-mail` has the same six commits as they were before their messages were shortened. It can go when the user says so.
-
-**Checked on the laptop** after that: `nix flake check` and the real window at local servers ([T62](logs/index.md)). Three tests that depend on timing [can fail](logs/index.md), also without this work. They passed here.
-
-**Done before that:** new mail without the wait, all four steps ([T61](logs/index.md), [ADR-0027](decisions/ADR-0027-new-mail.md)). Before that, writing mail, all five steps ([T60](logs/index.md), [ADR-0026](decisions/ADR-0026-writing-mail.md), [design](design/writing-mail.md#built)). Before that, accounts can be added and removed in the window ([T59](logs/index.md), [ADR-0025](decisions/ADR-0025-accounts-in-the-window.md), [design](design/accounts-in-the-window.md)). The user approved the plan for it. Everything in the window works with the [mouse](design/user-interface.md#the-mouse) ([T58](logs/index.md)). The user has not said yet how that feels. If a click seems slow, the likely reason is `TWICE` in `window.rs`, which ignores clicks for 0.4 s after another page came.
-
-`.cargo/gmail-trial/gmail.sh` starts what `.cargo/gmail-trial/aether` links to. An agent adds no real account without the user's approval ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). With the second account of the user an agent tries nothing: `try.py` is only for the first.
-
-**The first Gmail account may be used for sending, moving and deleting too** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md#changed-on-2026-12-26-the-same-account-for-changes-too)), but only with mails that the trial sent itself. `.cargo/gmail-trial/try.py` does that and refuses every other mail. `aether-t63` there links to the build of 46606c7, and `aether-t59` to the one before. The first unlock with it turns the profile into v10. The old one stays for 7 days as `profile.v9.db`.
-
-**The Gmail trial** went well but for one fault ([D53](research/protocol-trials.md#d53--changes-and-sending-at-gmail), [T63](logs/index.md)): the files of a mail longer than 256 KiB could not be listed. 46606c7 corrects that, and the same file then came back unchanged from Gmail.
-
-**Extended Gmail validation** — The user completed a day of use. The check with a star without a network found a fault (T73) and passed with its fix (T75). `try.py offline` repeats it and turns Wi-Fi off for 2 minutes, so ask first. A suspend passed too (T76). Wi-Fi that goes off while Aether is idle passed (T79). Still to be checked: incoming mail after several hours of `IDLE`, and a full scan. The T68 report above covers the observed Spam placement.
-
-**Other decisions that wait for the user.** Do not start them unasked:
-- the calendar ([proposed](design/calendar.md)). The user answered its questions on 2026-12-30: it is at Google, both packages may be added, every program may read it, and reminders while locked say only the time. The yes to build is missing
-- `All Mail` at Gmail, which brings every mail twice. The advice was to leave it for now
-- WebKitGTK 2.54.6 ([below](#webkit-is-compiled-here)). The advice was to wait for nixpkgs
-- who owns the OAuth registration. The user asked about signing in with Google and took an app password for now, because Aether is still in alpha. A plan was offered and not asked for. New since [V5](research/providers.md#v5--first-account-and-oauth--2026-12-24): one registration "In production" could serve both accounts, and Google [says](https://developers.google.com/identity/protocols/oauth2) that this ends the limit of 7 days. Nothing found confirms it for full Gmail access without a review
-
-**With the user's computer:**
-- The Gmail daemon and its window are the user's. Do not stop them. Do not open windows on the user's screen, the trials have an invisible one.
-- The buttons act on the real Gmail account. An agent changes mail there only with `try.py`, never through the window.
-
-**Trials of the window:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. `trials/look.sh` takes pictures of every page in 90 seconds, and `trials/order.py` measures sorting. Of the older ones only `window.sh mouse`, `drafts.sh` and `first.sh` were changed for the new window. `window.sh save|twice`, the accounts and the rest of `writing` still look for old buttons or sentences. `trials/accounts/run.sh gmail.sh` tries the form with a Gmail address, without a network. `odd-pass.sh` there needs `PASSPHRASE` and tries that passphrase. Run no build beside a trial, because the trials type at a fixed speed. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
+**The older ones:** `.cargo/webkit-update/trials/window.sh save|mouse|twice` takes under a minute each, `trials/accounts/run.sh first.sh|second.sh|third.sh` tries the accounts with local servers in one to two minutes each, two at once, `trials/writing/both.sh drafts.sh hard.sh` (also `more`, `attach`, `drag`, `broken`, `gone`, `jmap`) tries writing in the same way, `trials/writing/sure-run.sh smtp-before smtp-after` and then `smtp-copy jmap` break the sending at every point in 40 seconds each, `trials/writing/upgrade-run.sh` opens a v9 profile with the new build, `trials/writing/both.sh newmail.sh`, and then `newmail-jmap-changes.sh newmail-jmap-idle.sh`, watch mail arrive, and `trials/tests.sh` runs all tests in parts in 3 minutes. `trials/look.sh` takes pictures of every page in 90 seconds, and `trials/order.py` measures sorting. Of the older ones only `window.sh mouse`, `drafts.sh` and `first.sh` were changed for the new window. `window.sh save|twice`, the accounts and the rest of `writing` still look for old buttons or sentences. `trials/accounts/run.sh gmail.sh` tries the form with a Gmail address, without a network. `odd-pass.sh` there needs `PASSPHRASE` and tries that passphrase. Run no build beside a trial, because the trials type at a fixed speed. The README in that local folder explains them. With `BIN` set to the `bin` folder of the package that `nix flake check` built, the trials of the window need neither Cargo nor the external disk. `nix flake check` takes about 20 minutes on this laptop.
 
 ## WebKit is compiled here
 
@@ -76,22 +78,19 @@ The pinned nixpkgs has WebKitGTK 2.54.3 with known holes ([why it matters](desig
 
 **For the user to decide:** 2.54.6 appeared on 2026-12-23. Its notes name several crashes, and no advisory. Taking it means another 4 hours, or waiting for nixpkgs.
 
-**With every new WebKit,** also one from nixpkgs, repeat the [trial of dark mail](design/dark-mail.md#built). The filter it uses is not documented.
+**With every new WebKit,** also one from nixpkgs, repeat the trials of [dark mail](design/dark-mail.md#built) and [pictures](design/remote-pictures.md#built). The filter for the colours is not documented.
 
 ## State
+
+The sections from here on are older. Each says what was true on its date.
 
 **What the daemon does now:** `aetherd serve` contacts no IMAP or JMAP server. `aetherd serve --sync` syncs the stored accounts, for test accounts only ([why](design/connections.md#accounts-in-a-session)). To try it by hand with a test certificate, set `SSL_CERT_FILE` for the daemon ([D34](research/protocol-trials.md#d34--the-daemon-against-dovecot-and-stalwart)).
 
 **Locking with the desktop session** is done ([ADR-0016](decisions/ADR-0016-session-lock.md), [T42](logs/index.md)). `aetherd unlock` now needs logind on the system bus. The tests use a private bus and an invented logind, set through `DBUS_SYSTEM_BUS_ADDRESS`.
 
-**Next:**
-1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). The text of a message is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). Attachments can be saved ([T57](logs/index.md)), the mouse can do what the keys can ([T58](logs/index.md)), and accounts can be added and removed ([T59](logs/index.md)). What comes next is the user's choice ([above](#start-here)).
-2. **The trial with Gmail** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). The first sync worked ([D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)). **The account has real mail:** an agent changes only mails that the trial sent itself, and looks only at those, counts and errors. Open:
-   - The user compares the list and some mails with Gmail's website.
-   - The user decides about `All Mail`, which brings every mail twice. Leaving it out hides mail that was archived on the website.
-   - `.cargo/gmail-trial/gmail.sh` (local) starts and stops it. Never ask for its passwords. It uses the build that `.cargo/gmail-trial/aether` links to. After a change: `nix-store --realise PACKAGE --add-root .cargo/gmail-trial/aether`, with the old link removed first.
-
-Do not lock the user's screen or suspend the laptop without asking.
+**How it came to this:**
+1. The window. GTK4 is approved ([ADR-0017](decisions/ADR-0017-user-interface.md)). [How it reads mail from the daemon](design/reading-mail.md) is approved too ([ADR-0018](decisions/ADR-0018-reading-mail.md)). Both are built as far as the list and plain text ([T43 and T44](logs/index.md)). The program is `aether` ([what it does](design/user-interface.md#what-is-built), [how to try it](../README.md#try-the-window)). Marking as read and starring are done too ([ADR-0019](decisions/ADR-0019-changing-flags.md), [T45](logs/index.md)). So are archiving and deleting ([ADR-0020](decisions/ADR-0020-moving-mail.md), [T46](logs/index.md), [design](design/moving-mail.md#built)). Choosing a mailbox, the way back from the trash and the archive, and deleting for good are done as well ([ADR-0021](decisions/ADR-0021-deleting-for-good.md), [T47 to T49](logs/index.md), [design](design/deleting-for-good.md#built)). The text of a message is approved ([ADR-0022](decisions/ADR-0022-message-text.md), [design with the order of work](design/message-text.md#order-of-work)) and its first step is built ([T50](logs/index.md)): IMAP mail has sender, readable subject and time. The second is built too ([T51](logs/index.md)): schema v9 has a table for fetched texts and lists what is missing. The third fetches and reads them ([T52](logs/index.md)). The fourth shows what is missing and lists attachments, and an opened message comes first ([T53](logs/index.md)). The fifth, a check with damaged mail and broken connections, is done too ([T54](logs/index.md)). HTML mail is shown with WebKitGTK ([T55](logs/index.md), [design](design/user-interface.md#html-mail)). Attachments can be saved ([T57](logs/index.md)), the mouse can do what the keys can ([T58](logs/index.md)), and accounts can be added and removed ([T59](logs/index.md)). What came later stands [above](#the-last-tasks).
+2. **The trial with Gmail** ([ADR-0024](decisions/ADR-0024-first-hosted-account.md)). The first sync worked ([D49](research/protocol-trials.md#d49--the-first-sync-with-gmail)), and so did changes, sending, a lost network and a suspend ([D53 to D59](research/protocol-trials.md)). What is open stands [above](#what-was-never-checked).
 
 The next migration has to treat its copy like [this one](design/migration-copy.md).
 
@@ -105,7 +104,7 @@ When checking with Nix, confirm that the log is new and that the built source eq
 
 ## W9 implemented • 2026-12-22
 
-Schema v2 publishes a rescan by moving the scope's visible generation, and the daemon writer removes replaced rows in 25-row turns between events ([T17](logs/index.md), [design](design/inventory-replacement.md#t17-implementation)). v1 profiles are refused, by the user's exception to ADR-0003. Known limits: rows of an abandoned scan wait for the next publication, there is no staging growth cap, a cleanup turn can still take over a second when it pays for an FTS5 merge or WAL checkpoint (T16), and status latency under contention is unmeasured. Adapters must put the protocol epoch in remote IDs.
+Schema v2 publishes a rescan by moving the scope's visible generation, and the daemon writer removes replaced rows in 25-row turns between events ([T17](logs/index.md), [design](design/inventory-replacement.md#t17-implementation--2026-12-22)). v1 profiles are refused, by the user's exception to ADR-0003. Known limits: rows of an abandoned scan wait for the next publication, there is no staging growth cap, a cleanup turn can still take over a second when it pays for an FTS5 merge or WAL checkpoint (T16), and status latency under contention is unmeasured. Adapters must put the protocol epoch in remote IDs.
 
 ## Other storage and daemon work
 
@@ -126,7 +125,7 @@ Page caps (125 changes or 1 MiB) are a written contract only. Never use real mai
 
 ## Accounts • 2026-12-22
 
-Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-passwords.md), [T24](logs/index.md)). Passwords are in the encrypted profile, schema v4, and `aetherd account` edits them while Aether is locked ([commands](design/ipc.md)). At unlock the daemon builds one SMTP transport per account, and connects only when that account has queued mail. No command queues mail yet, so it still sends nothing.
+Backlog H is done for password accounts ([ADR-0008](decisions/ADR-0008-account-passwords.md), [T24](logs/index.md)). Passwords are in the encrypted profile, schema v4, and `aetherd account` edits them while Aether is locked ([commands](design/ipc.md)). At unlock the daemon builds one SMTP transport per account, and connects only when that account has queued mail. Since T60 the window writes and sends mail.
 
 Open:
 - OAuth accounts need the user to decide who owns the OAuth registration ([question 3](architecture.md)).
