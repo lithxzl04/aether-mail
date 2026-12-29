@@ -889,3 +889,11 @@ Not checked: the new version with real mail. The user unlocks it and looks.
 - **The trials of pictures and dark mail** passed too, because they share the requests and the window.
 
 Not checked: a real calendar, how fresh Google's link is, and Orca. Nothing is merged or rolled out.
+
+### T88 • Rollout of the calendar
+
+2026-12-30 • The user asked for the rollout, before any merge. The outbox was empty and no window was open. The daemon of T83 stopped through its control socket, and `/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd` started with the same profile, locked and registered with logind. `aether` links to it.
+
+**The first unlock turns the profile into v11** and leaves `profile.v10.db` beside it for 7 days. `aether-t83` cannot open the profile after that. To go back: stop the daemon, move `profile.db` with its `-wal` and `-shm` away, copy `profile.v10.db` to `profile.db`, and point `aether` at the package of `aether-t83`. Local changes since then are lost, such as drafts. This was tried with an invented profile ([T87](#t87--the-calendar-on-the-laptop)).
+
+Not checked: the unlock of the real profile and a real calendar. Both are the user's part.

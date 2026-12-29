@@ -2,11 +2,11 @@
 
 ## Start here
 
-**The calendar is checked and waits for the user.** Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is not in `master` and not rolled out. [What was checked and what is left](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
+**The calendar is rolled out and waits for the user's own calendar** ([T88](logs/index.md#t88--rollout-of-the-calendar)). Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is not in `master`. [What was checked and what is left](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
 
 |What|State|
 |---|---|
-|The user's Aether|launcher and Gmail daemon run `aether-t83` (`/nix/store/l00bgp3gx498jf5504kj91j62jxfhy0m-aetherd`) since [T84](logs/index.md#t84--rollout-of-the-pictures). `aether-t81` is for going back. The profile is still v10|
+|The user's Aether|launcher and Gmail daemon run `aether-t86` (`/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd`) since [T88](logs/index.md#t88--rollout-of-the-calendar). `aether-t83` is for going back, but only with the copy of the profile. The first unlock makes the profile v11|
 |New in it|the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
 |`master`|everything up to T84, with pull request 5. Ask before the next push|
 |Branch `calendar`|on top of `master`: T85 and T86 with these notes|
@@ -21,7 +21,7 @@
 
 ### The calendar on the laptop
 
-Checked and passed, with invented calendars ([T87](logs/index.md#t87--the-calendar-on-the-laptop)). The package is `aether-t86`. Left are the merge and the rollout, each only with the user's yes, and then the user's own calendar. The user enters the link in Aether and never in a chat. An agent looks at the state and the number of events only, never at a title, and never prints the link. Then [what was not known](design/calendar.md#not-known) can be answered: how large and how fresh Google's link is. If the window says that it has more than 4 MB, `LARGEST` in [calendar.rs](../crates/daemon/src/calendar.rs) of the daemon is the number to raise, with the user's yes.
+Checked and passed, with invented calendars ([T87](logs/index.md#t87--the-calendar-on-the-laptop)). The package is `aether-t86`, and the user's Aether runs it since T88. Left are the user's own calendar and the merge, only with the user's yes. [How to go back](logs/index.md#t88--rollout-of-the-calendar). The user enters the link in Aether and never in a chat. An agent looks at the state and the number of events only, never at a title, and never prints the link. Then [what was not known](design/calendar.md#not-known) can be answered: how large and how fresh Google's link is. If the window says that it has more than 4 MB, `LARGEST` in [calendar.rs](../crates/daemon/src/calendar.rs) of the daemon is the number to raise, with the user's yes.
 
 **Before a rollout:** the profile becomes v11 at the first unlock, and `aether-t83` refuses it then. Going back needs `profile.v10.db` in the place of `profile.db` and loses what came after. **Next** in the recommended order is step 5, the week view and reminders. It is not approved.
 
