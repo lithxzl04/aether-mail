@@ -63,3 +63,5 @@
 [ADR-0031](ADR-0031-external-editor.md) opens the text of a draft in the user's editor, in a terminal of its own, with the file in memory that is never swapped out.
 
 [ADR-0032](ADR-0032-dark-mail.md) darkens designed mail with a filter of WebKit, leaves mail alone that is dark already, and shows the original colours with `b`.
+
+[ADR-0033](ADR-0033-remote-pictures.md) loads the pictures of an open mail through the daemon, except invisible ones and those in spam, keeps dark bars dark, and shows attached pictures without a key.

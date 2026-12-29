@@ -577,9 +577,9 @@ Requirements:
 - No sensitive information in logs.
 - Safe attachment handling.
 - Protection against malicious HTML.
-- Remote email content blocked by default.
+- Remote email content blocked, except pictures of an open mail.
 - No execution of email scripts.
-- Protection against tracking pixels.
+- Invisible tracking pixels are not loaded. Other pictures can tell a sender that a mail was opened.
 - Safe external editor temporary files.
 - Account isolation.
 - Explicit data retention and deletion behavior.

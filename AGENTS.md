@@ -17,7 +17,7 @@ Read .agents/architecture.md and relevant design notes. Keep protocol quirks in 
 
 Persist actions and draft revisions before acknowledging. Commit remote changes and corresponding checkpoints together. Scope identifiers by account and protocol epoch. Preserve pending intent through rebuilds. Replaying pages must converge. Never automatically resend uncertain submissions. Bound retries, downloads, paging and memory. Expose actionable account failures.
 
-Follow .agents/design/security.md. Validate TLS and input, minimize scopes, use PKCE and secure credential storage. Never put secrets or private content in config, traces, fixtures, commits or memory notes. Block scripts and remote mail content. Respect account boundaries, deletion policy and user control. No mandatory telemetry or incidental network access.
+Follow .agents/design/security.md. Validate TLS and input, minimize scopes, use PKCE and secure credential storage. Never put secrets or private content in config, traces, fixtures, commits or memory notes. Block scripts and remote mail content except pictures (ADR-0033). Respect account boundaries, deletion policy and user control. No mandatory telemetry or incidental network access.
 
 Study primary sources before adoption. Compare maintenance, licensing including native dependencies, security history, stability, compatibility, cost and alternatives. Record dated evidence and gaps per .agents/README.md, including failures and rejected approaches. Cite borrowed work and respect licenses. Popularity is insufficient.
 

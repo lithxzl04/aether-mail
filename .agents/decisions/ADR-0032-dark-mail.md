@@ -14,7 +14,7 @@ No new package, no new profile version, and no change to `mail.sock` or the daem
 
 ## Consequences
 
-- Colours of brands change, and a dark bar at the top of a light mail becomes light.
+- Colours of brands change. A dark bar at the top of a light mail became light too, until [ADR-0033](ADR-0033-remote-pictures.md).
 - A mail can use the filter in its own styles too. That can make it ugly, and nothing else.
 - With every update of WebKit the [trial](../design/dark-mail.md#built) has to be repeated.
 

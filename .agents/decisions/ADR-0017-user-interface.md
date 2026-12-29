@@ -5,7 +5,7 @@
 ## Decision
 
 1. **The window uses GTK4, without libadwaita.** Aether's own colour themes go into one style sheet.
-2. **HTML mail is shown with WebKitGTK, behind two protections.** Everything remote is blocked, with scripts off and links not followed. The whole window also has no network. If the blocking rule cannot be loaded, no HTML is shown.
+2. **HTML mail is shown with WebKitGTK, behind two protections.** Everything remote is blocked (except pictures since [ADR-0033](ADR-0033-remote-pictures.md)), with scripts off and links not followed. The whole window also has no network. If the blocking rule cannot be loaded, no HTML is shown.
 
 Work goes in the order of the proposal: how the window reads mail, then the list with plain text for the invented accounts, then HTML mail, then writing. WebKitGTK is added only for HTML mail.
 
