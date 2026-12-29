@@ -499,7 +499,9 @@ impl Series {
     /// never ends, or if that is not sure.
     pub fn end(&self, steps: &mut u32) -> Option<Timestamp> {
         let mut rules = self.parts.iter().flat_map(|part| &part.rules);
-        if self.unsure || rules.any(|rule| rule.count.is_none() && rule.until.is_none()) {
+        // What is lost now, a later Aether may be able to read.
+        let sure = !self.unsure && self.lost == 0;
+        if !sure || rules.any(|rule| rule.count.is_none() && rule.until.is_none()) {
             return None;
         }
         let utc = TimeZone::UTC;

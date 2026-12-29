@@ -275,6 +275,7 @@ fn what_cannot_be_read_is_said_and_shown_as_far_as_possible() {
     ] {
         let series = read(&event(start));
         assert_eq!((series.parts.len(), series.lost), (0, 1), "{start}");
+        assert_eq!(series.end(&mut STEPS.clone()), None);
     }
 }
 

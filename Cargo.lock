@@ -58,6 +58,7 @@ dependencies = [
 name = "aetherd"
 version = "0.1.0"
 dependencies = [
+ "aether-calendar",
  "aether-core",
  "aether-ipc",
  "aether-storage",

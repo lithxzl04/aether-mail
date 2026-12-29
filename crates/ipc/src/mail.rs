@@ -330,6 +330,46 @@ pub enum Decision {
     Again,
 }
 
+/// A calendar, and how its last download went.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calendar {
+    pub id: u64,
+    pub name: String,
+    /// Such as `current` or `refused`. More can follow after a comma. Empty if the daemon downloads
+    /// nothing.
+    pub state: String,
+    /// When all of it was last here, in seconds since 1970.
+    pub checked: Option<i64>,
+}
+
+/// One date of an event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Date {
+    /// Only for showing, like the number of a message.
+    pub event: i64,
+    pub calendar: u64,
+    /// In seconds since 1970. The end does not belong to it.
+    pub start: i64,
+    pub end: i64,
+    /// It has whole days and no times.
+    pub whole: bool,
+    pub title: String,
+    pub place: String,
+    /// Aether cannot read all of the event, so its time may be wrong, or dates may be missing.
+    pub unsure: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Days {
+    pub calendars: Vec<Calendar>,
+    /// By their start.
+    pub dates: Vec<Date>,
+    /// There are more than one answer holds.
+    pub more: bool,
+    /// How many events have no date that Aether can read.
+    pub lost: u64,
+}
+
 impl Row {
     pub fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|other| other == flag)
@@ -415,6 +455,19 @@ fn typed(value: &Value) -> io::Result<Typed> {
         body: text(&value["body"])?,
         answers: text(&value["answers"])?,
         references: text(&value["references"])?,
+    })
+}
+
+fn date(value: &Value) -> io::Result<Date> {
+    Ok(Date {
+        event: number(value["event"].as_i64())?,
+        calendar: number(value["calendar"].as_u64())?,
+        start: number(value["start"].as_i64())?,
+        end: number(value["end"].as_i64())?,
+        whole: number(value["whole"].as_bool())?,
+        title: text(&value["title"])?,
+        place: text(&value["place"])?,
+        unsure: number(value["unsure"].as_bool())?,
     })
 }
 
@@ -540,6 +593,36 @@ impl Mail {
                 },
             })
         })
+    }
+
+    /// The calendars and all dates that overlap this time, in seconds since 1970, which can be a
+    /// year at most. Without any time only the calendars.
+    pub fn days(&mut self, from: i64, until: i64) -> io::Result<Days> {
+        let answer = self.get(&json!({"ask":"days","from":from,"until":until}))?;
+        Ok(Days {
+            calendars: list(&answer["calendars"], |one| {
+                Ok(Calendar {
+                    id: number(one["id"].as_u64())?,
+                    name: text(&one["name"])?,
+                    state: text(&one["state"])?,
+                    checked: one["checked"].as_i64(),
+                })
+            })?,
+            dates: list(&answer["dates"], date)?,
+            more: number(answer["more"].as_bool())?,
+            lost: number(answer["lost"].as_u64())?,
+        })
+    }
+
+    /// A date as [`Mail::days`] gave it, with its whole title and place, and what else is written
+    /// there. `None` if it is gone.
+    pub fn event(&mut self, one: &Date) -> io::Result<Option<(Date, String)>> {
+        let question = json!({"ask":"event","event":one.event,"start":one.start});
+        let answer = self.get(&question)?;
+        if answer["date"].is_null() {
+            return Ok(None);
+        }
+        Ok(Some((date(&answer["date"])?, text(&answer["text"])?)))
     }
 
     /// `None` if the message is gone.
