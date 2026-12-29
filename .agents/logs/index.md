@@ -896,4 +896,6 @@ Not checked: a real calendar, how fresh Google's link is, and Orca. Nothing is m
 
 **The first unlock turns the profile into v11** and leaves `profile.v10.db` beside it for 7 days. `aether-t83` cannot open the profile after that. To go back: stop the daemon, move `profile.db` with its `-wal` and `-shm` away, copy `profile.v10.db` to `profile.db`, and point `aether` at the package of `aether-t83`. Local changes since then are lost, such as drafts. This was tried with an invented profile ([T87](#t87--the-calendar-on-the-laptop)).
 
-Not checked: the unlock of the real profile and a real calendar. Both are the user's part.
+**The real profile** is unlocked and v11, with its copy beside it and all of its mail. The log has three lines of SQLCipher about page 1. A wrong passphrase leaves the same ones in an invented profile, and the right one leaves none.
+
+Not checked: a real calendar. When the user asked for the pull request, there was no calendar in the profile yet.
