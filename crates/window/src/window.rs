@@ -1,6 +1,7 @@
 //! What is on the screen, and when it asks the daemon for what. Every question runs on another
 //! thread, so a slow answer never holds up the window.
 mod accounts;
+mod calendar;
 mod letters;
 mod picker;
 mod pictures;
@@ -21,6 +22,7 @@ use aether_ipc::{
     ARCHIVE, Attachment, File, INBOX, LOCK, MAIL_SOCKET, Mail, Moved, Refused, Row, SEEN, STARRED,
     STATUS, Sort, State, Stopper, Text, UNLOCK, control, endpoint, name,
 };
+use calendar::Calendar;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use letters::{Letters, stuck};
 use pictures::Pictures;
@@ -63,6 +65,8 @@ const SIDE: i32 = 232;
 const LINE: i32 = 840;
 /// The name above the drafts and the outbox. GTK names a row after its class if nobody else does.
 const OWN: &str = "On this device";
+/// The one above the coming days.
+const CALENDAR: &str = "Calendar";
 /// The orders of the list, as the menu above it names them.
 const SORTS: [(Sort, &str); 4] = [
     (Sort::Newest, "Newest first"),
@@ -71,7 +75,7 @@ const SORTS: [(Sort, &str); 4] = [
     (Sort::Subject, "By subject"),
 ];
 /// The pages whose keys are listed.
-const EXPLAINED: [(Place, &str); 8] = [
+const EXPLAINED: [(Place, &str); 10] = [
     (Place::List, "Mail"),
     (Place::Message, "An open mail"),
     (Place::Mailboxes, "Mailboxes"),
@@ -80,6 +84,8 @@ const EXPLAINED: [(Place, &str); 8] = [
     (Place::Drafts, "Drafts"),
     (Place::Outbox, "Outbox"),
     (Place::Accounts, "Accounts"),
+    (Place::Days, CALENDAR),
+    (Place::Event, "An open event"),
 ];
 
 type Shared = Arc<Mutex<Mail>>;
@@ -241,6 +247,7 @@ pub struct Window {
     accounts: Accounts,
     writing: Writing,
     letters: Letters,
+    calendar: Calendar,
 }
 
 async fn elsewhere<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -384,6 +391,12 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
         }
         Line::Drafts => own("document-edit-symbolic", "Local drafts", kept[0]),
         Line::Outbox => own("mail-send-symbolic", "Outbox", kept[1]),
+        Line::Calendar => (
+            "x-office-calendar-symbolic",
+            "Coming days".into(),
+            String::new(),
+            "Calendar, coming days".into(),
+        ),
     };
     let row = row_of(&name, &count, &spoken);
     if let (Some(line), Some(image)) = (row.child().and_downcast::<gtk::Box>(), icon(image)) {
@@ -415,6 +428,7 @@ fn side_row(line: &Line, kept: [usize; 2]) -> gtk::ListBoxRow {
         }
         // They stand together below this name.
         Line::Drafts | Line::Outbox => row.set_widget_name(OWN),
+        Line::Calendar => row.set_widget_name(CALENDAR),
     }
     row
 }
@@ -637,6 +651,7 @@ impl Window {
             accounts: Accounts::new(),
             writing: Writing::new(),
             letters: Letters::new(),
+            calendar: Calendar::new(),
         });
         this.arrange();
         this.connect();
@@ -671,10 +686,10 @@ impl Window {
                 Some("Accounts")
             } else if starts("inside") {
                 Some("Folders")
-            } else if row.widget_name() == OWN && !before.is_some_and(|r| r.widget_name() == OWN) {
-                Some(OWN)
             } else {
-                None
+                let mut own = [OWN, CALENDAR].into_iter();
+                own.find(|name| row.widget_name() == *name)
+                    .filter(|name| !before.is_some_and(|r| r.widget_name() == *name))
             };
             let name = title.map(|title| {
                 let name = label("group");
@@ -742,6 +757,8 @@ impl Window {
         self.pages.add_named(&self.accounts.sender, Some("sender"));
         self.pages.add_named(&self.writing.page, Some("write"));
         self.pages.add_named(&self.letters.page, Some("letters"));
+        self.pages.add_named(&self.calendar.page, Some("days"));
+        self.pages.add_named(&self.calendar.event, Some("event"));
         self.pages.add_named(&mail, Some("list"));
         self.pages.add_named(&self.message, Some("message"));
         let files = scrolled().child(&self.file_list).build();
@@ -986,6 +1003,7 @@ impl Window {
         self.accounts.connect(self);
         self.writing.connect(self);
         self.letters.connect(self);
+        self.calendar.connect(self);
 
         let keys = gtk::ShortcutController::new();
         // Before the mail, because a field in it can take the focus by itself and with it every key.
@@ -1116,6 +1134,7 @@ impl Window {
         let at = match place {
             Some(Place::Drafts) => find(Line::Drafts),
             Some(Place::Outbox) => find(Line::Outbox),
+            Some(Place::Days | Place::Event) => find(Line::Calendar),
             Some(Place::Accounts | Place::Form | Place::Sender) => None,
             _ => find(Line::Mailbox(view.clone())),
         };
@@ -1148,7 +1167,7 @@ impl Window {
             }
         }
         let margin = (room - LINE).max(0) / 2;
-        for page in [&self.message, &self.writing.page] {
+        for page in [&self.message, &self.writing.page, &self.calendar.event] {
             page.set_margin_start(margin);
             page.set_margin_end(margin);
         }
@@ -1166,6 +1185,8 @@ impl Window {
             Some("list") => Some(Place::List),
             Some("message") => Some(Place::Message),
             Some("files") => Some(Place::Files),
+            Some("days") => Some(Place::Days),
+            Some("event") => Some(Place::Event),
             Some("keys") => Some(Place::Keys),
             _ => None,
         }
@@ -1245,6 +1266,7 @@ impl Window {
                 "Attachments (asking the server)".into()
             }
             Some(Place::Files) => "Attachments".into(),
+            Some(Place::Days) => CALENDAR.into(),
             Some(Place::Keys) => "All keys".into(),
             _ => String::new(),
         });
@@ -1515,6 +1537,7 @@ impl Window {
             self.show_mailboxes(news.views, news.kept);
             self.show_trouble(news.trouble);
             self.look_at_letters(mail).await?;
+            self.look_at_days(mail).await?;
             // Flags may have changed without a new order.
             let bound: Vec<_> = self.bound.borrow().keys().copied().collect();
             let shown = bound.into_iter().chain(self.open.get());
@@ -1630,6 +1653,10 @@ impl Window {
                 self.close();
                 return self.show_outbox();
             }
+            Some(Line::Calendar) => {
+                self.close();
+                return self.show_calendar();
+            }
             Some(Line::Mailbox(view)) => view,
         };
         self.open_view(view);
@@ -1728,6 +1755,7 @@ impl Window {
         self.accounts.forget();
         self.writing.clear();
         self.letters.forget();
+        self.calendar.forget();
         self.start("Aether is locked", "", true);
         self.show_changing();
     }

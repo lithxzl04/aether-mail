@@ -102,6 +102,7 @@ pub enum Line {
     More(bool),
     Drafts,
     Outbox,
+    Calendar,
 }
 
 impl Line {
@@ -152,7 +153,7 @@ pub fn lines(views: &[View], chosen: Option<u64>, expanded: bool) -> Vec<Line> {
             lines.extend(extra.into_iter().cloned().map(Line::Mailbox));
         }
     }
-    lines.extend([Line::Drafts, Line::Outbox]);
+    lines.extend([Line::Drafts, Line::Outbox, Line::Calendar]);
     lines
 }
 
@@ -239,12 +240,17 @@ mod tests {
         assert_eq!(first[4], Line::Mailbox(views[1].clone()));
         assert_eq!(
             second[4..],
-            [Line::Mailbox(views[3].clone()), Line::Drafts, Line::Outbox]
+            [
+                Line::Mailbox(views[3].clone()),
+                Line::Drafts,
+                Line::Outbox,
+                Line::Calendar
+            ]
         );
         assert_eq!(inbox(&views, 2), Some(views[3].clone()));
         assert_eq!(inbox(&views, 3), None);
         assert_eq!(lines(&views, Some(404), false), first);
-        assert_eq!(lines(&[], None, false).len(), 3);
+        assert_eq!(lines(&[], None, false).len(), 4);
         let other = [view(6, 1, "drafts"), view(8, 1, INBOX)];
         assert_eq!(lines(&other, None, false)[3], Line::More(false));
         assert_eq!(
