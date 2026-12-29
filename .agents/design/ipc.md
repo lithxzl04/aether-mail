@@ -45,7 +45,7 @@ A killed process can leave a socket, handled at next startup.
 
 Answers questions about mail while Aether is unlocked, for [every program of the user](../decisions/ADR-0018-reading-mail.md), and takes [changes of two flags](changing-mail.md), [moves to the archive or the trash](moving-mail.md), and what is done [with the trash](deleting-for-good.md). Drafts are [written and sent](writing-mail.md) here too. It sits beside the control socket with the same mode and peer checks. The code is [reading.rs](../../crates/daemon/src/reading.rs).
 
-Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 8 MiB, because the text of a draft can have 1 MiB and JSON writes some signs with six. It begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time.
+Both directions carry JSON with its length in front, as four big-endian bytes. A question has at most 8 MiB, because the text of a draft can have 1 MiB and JSON writes some signs with six. It begins whenever the client likes and must then arrive within 2 seconds. A connection has one question and one answer at a time. A client that gives up waiting has to open a new connection, or the late answer would pass for the one to its next question. `Mail` in the [ipc crate](../../crates/ipc/src/mail.rs) does that by itself, unless the daemon ended the connection.
 
 |Question|Answer|
 |---|---|

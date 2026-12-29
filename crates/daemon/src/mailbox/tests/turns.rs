@@ -8,6 +8,8 @@ type Meanwhile = Box<dyn FnMut(usize, &mut Store) + Send>;
 /// messages in the last one.
 struct Long {
     pages: usize,
+    /// There is one more, before the long one.
+    trash: bool,
     db: Db,
     wishes: Arc<Wishes>,
     meanwhile: Arc<Mutex<Meanwhile>>,
@@ -26,6 +28,7 @@ impl Long {
     ) -> Self {
         Self {
             pages,
+            trash: false,
             db: bench.db(account),
             wishes: Arc::default(),
             meanwhile: Arc::new(Mutex::new(Box::new(meanwhile))),
@@ -50,7 +53,24 @@ impl Long {
 
 impl Mailbox for Long {
     async fn folders(&mut self) -> Result<Vec<String>, Failure> {
-        Ok(["INBOX", "Long", "Other"].map(str::to_owned).into())
+        let mut folders = vec!["INBOX", "Long", "Other"];
+        if self.trash {
+            folders.insert(1, "Trash");
+        }
+        Ok(folders.into_iter().map(str::to_owned).collect())
+    }
+
+    async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>, Failure> {
+        let role = match folder {
+            "INBOX" => Some("inbox"),
+            "Trash" => Some("trash"),
+            _ => None,
+        };
+        Ok(vec![Place {
+            remote: String::new(),
+            name: folder.into(),
+            role: role.map(str::to_owned),
+        }])
     }
 
     async fn page(&mut self, folder: &str, from: Position<'_>, _: usize) -> Result<Batch, Failure> {
@@ -218,23 +238,15 @@ fn what_the_user_waits_for_goes_between_two_pages_of_a_scan() {
         };
         *long.meanwhile.lock().unwrap() = Box::new(happens);
         // The folder that a move needs.
-        let trash = Place {
-            remote: String::new(),
-            name: "Trash".into(),
-            role: Some("trash".into()),
-        };
-        let trash = move |store: &mut Store| {
-            let scope = store.bind(1, "Trash")?;
-            store.describe(scope, &[trash])
-        };
-        db.ask(trash).await.unwrap();
-
+        long.trash = true;
         let mut urgent = long.urgent();
         let round = super::super::round(&db, &mut long, &mut urgent, true, None).await;
-        assert_eq!(round.unwrap().folders.len(), 3);
+        assert_eq!(round.unwrap().folders.len(), 4);
         // The question about the file was dropped, so nobody waits for that.
         let expected = [
             "look INBOX",
+            "scan Trash",
+            "look Trash",
             "page 0",
             "open b",
             "open a",

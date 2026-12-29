@@ -2,7 +2,7 @@
 //! side of each step. See ADR-0007 and .agents/design/submission.md.
 use crate::{
     hold,
-    mailbox::{Failure, Wishes},
+    mailbox::{Failure, HOLD, Wishes},
     session::Event,
 };
 use aether_storage::{Attempt, Ended, Error, Interrupter, Reply, Store};
@@ -33,6 +33,10 @@ const OPEN_LIMIT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(300)
 };
+
+/// The first wait before another attempt, in seconds, and how often it doubles.
+const RETRY: u64 = 15 * 60;
+const DOUBLINGS: u32 = 6;
 
 /// What the status calls a server whose certificate is not trusted.
 pub const UNTRUSTED: &str = "untrusted-certificate";
@@ -182,7 +186,7 @@ pub async fn submit<T: Transport>(
 /// Doubles from 15 minutes, with jitter in the upper half. The 7 waits between 8 attempts
 /// take 16 to 32 hours, 24 on average. Full jitter could spend every attempt within minutes.
 fn retry_delay(tries: u32, random: u64) -> u64 {
-    let ceiling = 900_u64 << tries.saturating_sub(1).min(6);
+    let ceiling = RETRY << tries.saturating_sub(1).min(DOUBLINGS);
     ceiling / 2 + random % (ceiling / 2 + 1)
 }
 
@@ -238,9 +242,13 @@ impl Queue {
         };
         let result = match request {
             Request::Claim(account, answer) => {
-                let mut claim = || match store.claim_submission(account, now())? {
-                    Some(attempt) => Ok(Ok(Arc::new(attempt))),
-                    None => store.next_submission(account).map(Err),
+                let mut claim = || {
+                    let time = now();
+                    store.limit_waits(account, time, HOLD.as_secs(), RETRY << DOUBLINGS)?;
+                    match store.claim_submission(account, time)? {
+                        Some(attempt) => Ok(Ok(Arc::new(attempt))),
+                        None => store.next_submission(account).map(Err),
+                    }
                 };
                 let (attempt, result) = match claim() {
                     Ok(attempt) => (attempt, Ok(())),
@@ -541,6 +549,27 @@ mod tests {
     fn states(store: &Store, account: u64) -> Vec<RecipientState> {
         let all = recipients(store, account);
         all.into_iter().map(|r| r.state).collect()
+    }
+
+    #[test]
+    fn mail_leaves_soon_although_the_clock_was_set_back() {
+        let (_tmp, dir, _) = profile();
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let out = Outgoing {
+            id: ID,
+            sender: "me@example.test",
+            recipients: &["a"],
+            message: MESSAGE.as_bytes(),
+        };
+        store.queue(1, &out, now() + 7 * 3600).unwrap();
+        let (requests, waiting) = std_mpsc::channel();
+        let (claim, claimed) = oneshot::channel();
+        requests.send(Request::Claim(1, claim)).unwrap();
+        assert!(Queue::new(waiting, Arc::default()).step(&mut store));
+        let Err(Some(due)) = claimed.blocking_recv().unwrap() else {
+            panic!("it is still held back for the user");
+        };
+        assert!(due <= now() + HOLD.as_secs(), "{due}");
     }
 
     #[test]

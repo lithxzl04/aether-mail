@@ -139,7 +139,7 @@ Not built yet: changing the password of an account in the window ([in the termin
 
 ## Known limits
 
-- **A mailbox that was renamed or removed on the server** stays in the list with its old messages. Aether only adds mailboxes and never removes one.
+- **A mailbox that was renamed or removed on the server** stays in the list with its old messages. Aether only adds mailboxes and never removes one. Since [T90](../logs/index.md#t90--an-audit-and-its-first-fixes) it loses its role, so that a renamed trash or archive does not stop deleting or archiving. Only a spam folder keeps it, because the pictures in it must not be loaded.
 - **The sender's name in the list can be anything,** also somebody else's address. The open message shows the real address beside it.
 - **What was shown stays in the memory of the process** after a lock until something else overwrites it. Core dumps are off, and other programs of the user cannot read its memory. They can read that of WebKit's processes, which hold the HTML until the lock. Any program of the user may also ask the daemon for mail until then ([ADR-0018](../decisions/ADR-0018-reading-mail.md)).
 

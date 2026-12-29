@@ -1386,6 +1386,168 @@ fn a_mailbox_without_a_role_is_known_by_its_name() {
     assert!(NAMES[0].1.contains(&&*ARCHIVE.to_ascii_lowercase()));
 }
 
+/// The user's request arrives on the storage thread after the look at the queue and before the
+/// change is claimed.
+#[test]
+fn what_is_taken_back_at_the_last_moment_is_not_sent() {
+    type Step = fn(&mut Store, Scope) -> aether_storage::Result<bool>;
+    fn star(store: &mut Store, scope: Scope, on: bool) -> aether_storage::Result<bool> {
+        let (id, flag) = ("a".into(), "$flagged".into());
+        store.set_flag(scope, &Mutation { id, flag, on })
+    }
+    let delete: Step = |store, scope| {
+        let (id, to) = ("a".into(), Goal::Nowhere);
+        // Its ten seconds are over.
+        let asked = store.set_move(scope, &Move { id, to }, Duration::from_millis(1))?;
+        Ok(asked == aether_storage::Asked::Stored)
+    };
+    let cases: [(Step, Step, &[&str]); 3] = [
+        (delete, |store, scope| store.take_back(scope, "a"), &[]),
+        (
+            |store, scope| star(store, scope, true),
+            |store, scope| star(store, scope, false),
+            &[],
+        ),
+        // Without a change in between it is sent.
+        (delete, |_, _| Ok(true), &["move a nowhere"]),
+    ];
+    for (ask, then, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        Store::create(&dir, PASS).unwrap();
+        let mut store = Store::unlock(&dir, PASS).unwrap();
+        let scope = store.bind(1, "Trash").unwrap();
+        let trash = Place {
+            remote: String::new(),
+            name: "Trash".into(),
+            role: Some("trash".into()),
+        };
+        store.describe(scope, &[trash]).unwrap();
+        let base = store.checkpoint(scope).unwrap();
+        let mail = Change::Put {
+            id: "a",
+            body: "text",
+            envelope: &Envelope::default(),
+            marks: &Marks::default(),
+        };
+        store
+            .apply(&base, Page::Complete("s1".into()), &[mail])
+            .unwrap();
+        assert_eq!(ask(&mut store, scope), Ok(true));
+        let (events, mut rx) = mpsc::channel(8);
+        let writer = thread::spawn(move || {
+            let mut step = 0;
+            while let Some(Event::Store(job) | Event::Quiet(job)) = rx.blocking_recv() {
+                if step == 1 {
+                    assert_eq!(then(&mut store, scope), Ok(true));
+                }
+                step += 1;
+                job(&mut store);
+            }
+            store.outstanding(scope).unwrap().is_none()
+        });
+        let mut script = Script {
+            writes: [Some(Written::Done)].into(),
+            ..Script::default()
+        };
+        let calls = script.calls.clone();
+        let db = Db { account: 1, events };
+        let moved = run(push(&db, &mut script, "Trash", scope, false));
+        assert_eq!(moved, Ok(!expected.is_empty()));
+        assert_eq!(*calls.lock().unwrap(), expected);
+        drop(db);
+        assert!(writer.join().unwrap());
+    }
+}
+
+/// As when the user of an account at Gmail chooses another language.
+#[test]
+fn a_mailbox_that_is_not_listed_any_more_loses_its_role() {
+    /// The folders, each with its mailboxes by their names there and what they are for.
+    struct Renamed(Vec<(&'static str, Vec<(&'static str, &'static str)>)>);
+    impl Mailbox for Renamed {
+        async fn folders(&mut self) -> Result<Vec<String>, Failure> {
+            Ok(self.0.iter().map(|(folder, _)| (*folder).into()).collect())
+        }
+        async fn mailboxes(&mut self, folder: &str) -> Result<Vec<Place>, Failure> {
+            let found = self.0.iter().find(|(name, _)| *name == folder).unwrap();
+            let place = |(remote, role): &(&str, &str)| Place {
+                remote: (*remote).into(),
+                name: format!("{folder}{remote}"),
+                role: Some((*role).into()),
+            };
+            Ok(found.1.iter().map(place).collect())
+        }
+        async fn page(
+            &mut self,
+            folder: &str,
+            from: Position<'_>,
+            limit: usize,
+        ) -> Result<Batch, Failure> {
+            match (folder, from) {
+                ("INBOX", Position::Start) => page(Coverage::Full("s1".into()), vec![put("a")]),
+                _ => Script::default().page(folder, from, limit).await,
+            }
+        }
+        async fn write(&mut self, _: &str, _: &Mutation) -> Written {
+            unreachable!()
+        }
+        async fn observe(&mut self, _: &str, _: &str) -> Result<Option<Marks>, Failure> {
+            unreachable!()
+        }
+        fn disconnect(&mut self) {}
+    }
+    /// Whether a mail in the inbox can be moved to the trash.
+    async fn deletes(db: &Db) -> Result<bool, Stop> {
+        let account = db.account;
+        db.ask(move |store| {
+            let scope = store.bind(account, "INBOX")?;
+            let (id, to) = ("a".into(), Goal::Trash);
+            let asked = store.set_move(scope, &Move { id, to }, since_1970() + HOLD)?;
+            store.take_back(scope, "a")?;
+            Ok(asked == aether_storage::Asked::Stored)
+        })
+        .await
+    }
+    let bench = Bench::new();
+    // As with IMAP, where each folder is a mailbox, and as with JMAP, where one folder has several.
+    let imap = |trash, spam| {
+        let own = |role| vec![("", role)];
+        vec![
+            ("INBOX", own("inbox")),
+            (trash, own("trash")),
+            (spam, own("junk")),
+        ]
+    };
+    let jmap = |trash, spam| {
+        vec![(
+            "INBOX",
+            vec![("i", "inbox"), (trash, "trash"), (spam, "junk")],
+        )]
+    };
+    for (account, before, after) in [
+        (1, imap("Trash", "Spam"), imap("Papierkorb", "Werbung")),
+        (2, jmap("t1", "s1"), jmap("t2", "s2")),
+    ] {
+        let db = bench.db(account);
+        run(async {
+            round(&db, &mut Renamed(before)).await.unwrap();
+            assert_eq!(deletes(&db).await, Ok(true), "{account}");
+            let mut server = Renamed(after);
+            round(&db, &mut server).await.unwrap();
+            assert_eq!(deletes(&db).await, Ok(true), "{account}");
+            // The adapter does not always say again what there is.
+            server.0.iter_mut().for_each(|(_, inside)| inside.clear());
+            let writes = db.ask(|store| Ok(store.writes())).await.unwrap();
+            round(&db, &mut server).await.unwrap();
+            assert_eq!(deletes(&db).await, Ok(true), "{account}");
+            // One for the wish and one for taking it back.
+            let now = db.ask(|store| Ok(store.writes())).await.unwrap();
+            assert_eq!(now - writes, 2, "{account}");
+        });
+    }
+}
+
 #[test]
 fn a_round_for_a_change_leaves_the_other_folders_alone() {
     /// Two folders, and which of them were read.

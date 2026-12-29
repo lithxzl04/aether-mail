@@ -92,6 +92,7 @@ The queue and what lists leave out are in [moving.rs](../../crates/storage/src/m
 - **Before it makes an archive on JMAP,** Aether reads the mailboxes again. Their names can be ten minutes old, and somebody may have made one.
 - **A flag cannot be changed while a move waits.** The change would be sent after the move, when an IMAP message has another ID.
 - **If somebody else moved or deleted the message meanwhile,** that is no error. It is out of the inbox, which was the wish.
+- **Taking back and sending cannot cross.** The storage thread looks at the queue again in the same step that claims the move. Before [T90](../logs/index.md#t90--an-audit-and-its-first-fixes) these were two steps. A `z` between them was confirmed, and the move was sent all the same.
 - **The 10 seconds are stored as a time of day.** If the clock is set back meanwhile, the move is sent at once.
 
 Known limits:

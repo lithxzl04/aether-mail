@@ -211,32 +211,27 @@ impl Reader {
     pub fn unread(&mut self, messages: &[i64]) -> Result<usize> {
         let tx = self.db.transaction()?;
         let waiting = waiting(&tx)?;
+        // One list for one statement. Hundreds of numbers in each of many took a third longer.
+        let list: Vec<_> = messages.iter().map(i64::to_string).collect();
+        let list = format!("[{}]", list.join(","));
+        let visible = "FROM json_each(?) j JOIN message m ON m.local_id=j.value
+            JOIN scope s ON s.account=m.account AND s.id=m.scope
+            WHERE born<=visible AND seen>=visible";
+        if waiting.is_empty() {
+            // Flags are space-separated tokens (sync::joined).
+            let sql = format!("SELECT count(*) {visible} AND instr(' '||flags||' ', ' $seen ')=0");
+            return Ok(tx.query_row(&sql, [list], |r| r.get::<_, u32>(0))? as usize);
+        }
         let mut count = 0;
-        for part in messages.chunks(500) {
-            let slots = vec!["?"; part.len()].join(",");
-            let visible = format!(
-                "FROM message m JOIN scope s ON s.account=m.account AND s.id=m.scope
-                WHERE local_id IN ({slots}) AND born<=visible AND seen>=visible"
-            );
-            if waiting.is_empty() {
-                // Flags are space-separated tokens (sync::joined).
-                let sql =
-                    format!("SELECT count(*) {visible} AND instr(' '||flags||' ', ' $seen ')=0");
-                count +=
-                    tx.query_row(&sql, params_from_iter(part), |r| r.get::<_, u32>(0))? as usize;
-            } else {
-                let sql = format!("SELECT flags,m.account,m.scope,m.remote_id {visible}");
-                let mut stmt = tx.prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(part))?;
-                while let Some(row) = rows.next()? {
-                    let mut flags = split(row.get(0)?);
-                    overlay(
-                        &mut flags,
-                        waiting.get(&(row.get(1)?, row.get(2)?, row.get(3)?)),
-                    );
-                    count += usize::from(!flags.contains("$seen"));
-                }
-            }
+        let mut stmt = tx.prepare(&format!(
+            "SELECT flags,m.account,m.scope,m.remote_id {visible}"
+        ))?;
+        let mut rows = stmt.query([list])?;
+        while let Some(row) = rows.next()? {
+            let mut flags = split(row.get(0)?);
+            let key = (row.get(1)?, row.get(2)?, row.get(3)?);
+            overlay(&mut flags, waiting.get(&key));
+            count += usize::from(!flags.contains("$seen"));
         }
         Ok(count)
     }

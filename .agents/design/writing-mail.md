@@ -61,7 +61,7 @@ If a draft is open in two windows, the second one to save gets its own copy. Nei
 
 ### 6. Sending
 
-- **10 seconds to take it back,** the same as for moves. Apple Mail has 10, Gmail 5 to 30.
+- **10 seconds to take it back,** the same as for moves. Apple Mail has 10, Gmail 5 to 30. If the clock is set back meanwhile, the 10 seconds begin again, and a later attempt waits for 16 hours at most ([T91](../logs/index.md#t91--the-rest-of-the-audit)).
 - **A lock in these 10 seconds** holds the mail until the next unlock. The window then says that it is still waiting.
 - **Only `serve --sync` sends.** Today the daemon starts its task for SMTP without it too. That did no harm, because nothing could queue a mail. It has to change before anything can.
 

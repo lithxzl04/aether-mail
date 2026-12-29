@@ -912,3 +912,43 @@ Not checked: a real calendar. When the user asked for the pull request, there wa
 **Timestamp follow-up • 2026-12-30.** The first T89 review missed a clipped pixel across the tops of digits in the list and reader. On dwl at 1× with Adwaita Sans 11, Cairo drew that row and the default GTK renderer lost it. Both timestamps now use 0.94em. The list reserves ten characters for a full date because 76 pixels cut off the day. Long senders or subjects can shorten a little sooner.
 
 Checked the rebuilt window on invented mail with the default renderer. The digits in `01:54` occupied all 11 pixel rows in the list at 1366, 680 and 540 pixels and in the reader at 1366 and 680. All ten characters of `2025-10-30` appeared at each list width. In `nix develop`, the locked window build, formatting, strict Clippy and 27 window tests passed. No full workspace or package rerun for this display change. Other fonts and scales remain untested.
+
+### T90 • An audit and its first fixes
+
+2026-12-30 • The user asked for an audit of the whole repository. It covered the source at 1e5029f, before T89, and found six problems. The user then let the first three be fixed.
+
+|Problem|How it was shown|Now|
+|---|---|---|
+|Taking a move or a star back between the look at the queue and its claim was confirmed, and it was sent all the same. That included deleting for good|The request was put between the two steps on the storage thread|Both are one step for the storage thread ([design](../design/moving-mail.md#built))|
+|A trash or archive that was renamed on the server kept its role. With two of them Aether refused to delete or archive, until the account was removed|Two rounds with another folder name, for folders as in IMAP and for mailboxes as in JMAP|What the server does not list any more loses its role. Spam keeps it, or its pictures would be loaded|
+|After an answer that took longer than 15 s, the window took it for the answer to its next question, and so on|A daemon that answered after 16 s|The window opens a new connection, so an open draft stays. Not if the daemon ended the old one, as a lock does|
+
+Each has a test that failed on the old code: `what_is_taken_back_at_the_last_moment_is_not_sent`, `a_mailbox_that_is_not_listed_any_more_loses_its_role` and `a_late_answer_is_not_taken_for_the_next_one`. The scripted server in `turns.rs` now lists the trash that its test moves mail to. Before, the test stored one that the server did not have.
+
+The other three, a clock that was ahead when mail was sent, one more test that depends on timing and the cost of the unread count, are fixed in [T91](#t91--the-rest-of-the-audit).
+
+**Checked:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and 303 tests passed in split runs, one ignored. `cargo audit` ran for the audit, with the two known warnings, and no package changed since.
+
+**Not done:** no rollout, no live account, and the window was not started. `nix build` was skipped. The renaming was not tried at Gmail, whose folder names should change with its language.
+
+### T91 • The rest of the audit
+
+2026-12-30 • The user asked for the other three problems of [T90](#t90--an-audit-and-its-first-fixes) too. One had another cause than the audit said, and one could be helped only a little.
+
+**A clock that was ahead.** A mail waits 10 seconds, so that it can be taken back. That is stored as a time of day. If the clock was hours ahead then and is corrected, the mail waited for hours, and the outbox said "Leaves in a moment". Now no wait is longer than the longest that is ever asked for: 10 seconds for what was never tried, and 16 hours after a failed attempt. The daemon hands both limits to storage, so there is no second copy of the 10 seconds. The mail can still be taken back after the correction.
+
+**The picture test was right.** `a_picture_is_loaded_within_limits_and_says_little` failed in 4 of 18 runs with six at once. The audit blamed the 2 seconds that a download has in tests. With 10 seconds it still failed in 4 of 72, once within 0.14 s. After a redirect to the same server the next request could go out on the old connection. A server that has closed that one meanwhile never answers, and nothing is tried again. So a picture or a calendar behind such a redirect was sometimes missing for users too. Each request has a connection of its own now, which costs one more handshake per redirect. The test server keeps the old connection open without an answer, which failed every time before. After that, 72 of 72 runs under load passed.
+
+**The unread count.** For 20,000 invented messages in two inboxes, the installed T86 and a build of this source one after the other. That build still had the larger page cache, which made no difference (below):
+
+|What|T86|Now|
+|---|---|---|
+|List without the count|25 ms|26 ms|
+|List with the count|76 ms|67 ms|
+|Lists asked for after one star|3|2|
+
+The count is one statement and not 40. Reserving a change no longer tells the window, because no list shows it. **A larger page cache does not help.** In a benchmark that only reads it halved the time, but every new list follows a write, and SQLite then drops the reader's whole cache. With a write before each read, 16 MB took 28.7 ms and the usual 2 MB took 27.6 ms. More would need an index of unread mail in the profile, and with it a new profile version.
+
+**Checked:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and 305 tests passed in two halves at the same time, one ignored. No package and no profile version changed.
+
+**Not done:** no rollout, no `nix build`, no live account and no real calendar link. The window was not started.

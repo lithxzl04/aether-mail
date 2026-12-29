@@ -400,6 +400,24 @@ impl Store {
         }))
     }
 
+    /// Shortens every wait that is longer than any that was asked for, because then the clock was
+    /// set back since. The limits are in seconds: `hold` for what was never tried, so that it can
+    /// still be taken back, and `retry` for the rest.
+    pub fn limit_waits(&mut self, account: u64, now: u64, hold: u64, retry: u64) -> Result<()> {
+        self.db.execute(
+            "UPDATE submission_recipient SET due=?2+iif(attempts=0,?3,?4)
+            WHERE sending=0 AND state IN ('queued','deferred') AND due>?2+iif(attempts=0,?3,?4)
+            AND submission IN (SELECT seq FROM submission WHERE account=?1)",
+            params![
+                account.to_be_bytes(),
+                seconds(now)?,
+                seconds(hold)?,
+                seconds(retry)?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// When the next message is due that [`Self::claim_submission`] would not give out yet.
     pub fn next_submission(&self, account: u64) -> Result<Option<u64>> {
         let due: Option<i64> = self.db.query_row(
@@ -748,6 +766,43 @@ mod tests {
         assert_eq!(chunks(&store), 0);
         queue(&mut store, ACCOUNT, 1, &["c", "a", "b"]).unwrap();
         assert_eq!(store.outbox(ACCOUNT).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_holds_nothing_up() {
+        let (_tmp, mut store) = open();
+        let out = |id| Outgoing {
+            id: [id; 16],
+            sender: "me@example.test",
+            recipients: &["a"],
+            message: b"synthetic frozen message",
+        };
+        let ahead = 7 * 3600;
+        for (account, id, due) in [(ACCOUNT, 1, ahead), (ACCOUNT, 2, 105), (8, 1, ahead)] {
+            store.queue(account, &out(id), due).unwrap();
+        }
+        store.limit_waits(ACCOUNT, 100, 10, 1000).unwrap();
+        // What waits for its own time goes on waiting, and so does another account.
+        assert_eq!(store.next_submission(ACCOUNT), Ok(Some(105)));
+        assert_eq!(store.next_submission(8), Ok(Some(ahead)));
+        let second = store.claim_submission(ACCOUNT, 109).unwrap().unwrap();
+        store
+            .end_attempt(&second, Ended::NotSent(&[]), ahead)
+            .unwrap();
+        assert!(store.claim_submission(ACCOUNT, 109).unwrap().is_none());
+        // The first one can be taken back for as long as always.
+        let first = store.claim_submission(ACCOUNT, 110).unwrap().unwrap();
+        store.end_attempt(&first, Ended::NotSent(&[]), 900).unwrap();
+
+        store.limit_waits(ACCOUNT, 110, 10, 1000).unwrap();
+        let due = |store: &Store| -> Vec<_> {
+            let all = store.outbox(ACCOUNT).unwrap().into_iter();
+            all.map(|one| one.recipients[0].due).collect()
+        };
+        assert_eq!(due(&store), [900, 1110]);
+        let writes = store.writes();
+        store.limit_waits(ACCOUNT, 110, 10, 1000).unwrap();
+        assert_eq!(store.writes(), writes);
     }
 
     #[test]

@@ -257,7 +257,8 @@ pub struct Piece {
 pub trait Mailbox: Send + 'static {
     /// The account's folders, each by whatever the adapter needs to find it again.
     fn folders(&mut self) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
-    /// The mailboxes inside a folder that was just listed. By default it is the only one.
+    /// All mailboxes inside a folder that was just listed, or none if they are the same as before.
+    /// By default it is the only one.
     fn mailboxes(
         &mut self,
         folder: &str,
@@ -1054,6 +1055,13 @@ async fn visit<M: Mailbox, T: Transport>(
     let mut folders = VecDeque::from(call(mailbox.folders()).await?);
     // The login worked. The first round of a large mailbox can take long after this.
     db.show(FETCHING).await;
+    let listed: BTreeSet<_> = folders.iter().cloned().collect();
+    let retire = move |store: &mut Store| {
+        let bound = store.bound(account)?.into_iter();
+        let mut gone = bound.filter(|(_, folder)| !listed.contains(folder));
+        gone.try_for_each(|(scope, _)| store.retire(scope, &[]))
+    };
+    db.ask(retire).await?;
     urgent.held = waiting(db).await?.1;
     while let Some(folder) = folders.pop_front() {
         let name = folder.clone();
@@ -1064,7 +1072,15 @@ async fn visit<M: Mailbox, T: Transport>(
         }
         let places = call(mailbox.mailboxes(&folder)).await?;
         let inbox = places.iter().any(|p| p.role.as_deref() == Some("inbox"));
-        db.ask(move |store| store.describe(scope, &places)).await?;
+        let describe = move |store: &mut Store| {
+            store.describe(scope, &places)?;
+            match places.is_empty() {
+                // The adapter did not ask for them again.
+                true => Ok(()),
+                false => store.retire(scope, &places),
+            }
+        };
+        db.ask(describe).await?;
         let done = match push(db, mailbox, &folder, scope, false).await {
             Ok(moved) => {
                 urgent.soon |= moved;
@@ -1350,8 +1366,16 @@ async fn push<M: Mailbox>(
             // The user can still take it back.
             _ if held(&state).is_some() => break,
             OperationState::Pending | OperationState::Held(_) => {
-                // Uncertain before the first byte leaves, so a lock or crash cannot repeat it.
-                db.ask(move |store| store.claim(scope)).await?;
+                // Uncertain before the first byte leaves, so a lock or crash cannot repeat it. Since
+                // the look the user may have taken it back, or put another one in its place.
+                let claim = move |store: &mut Store| match store.outstanding(scope)? {
+                    Some((head, _)) if head.id == id => store.claim(scope),
+                    _ => Ok(None),
+                };
+                // No list shows that.
+                if db.send(Event::Quiet, claim).await?.is_none() {
+                    continue;
+                }
                 let sent = async {
                     match &wish {
                         Some(Wish::Flag(change)) => mailbox.write(folder, change).await,

@@ -151,6 +151,9 @@ impl Reach {
             .https_only(true)
             .dns_resolver(self)
             .redirect(redirect::Policy::none())
+            // Also after a redirect. A server may close the old one without a word, and what is
+            // asked on it then gets lost.
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .retry(retry::never())
             .user_agent(PROGRAM)

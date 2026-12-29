@@ -171,3 +171,7 @@ Steps 1 and 2 of the [calendar](design/calendar.md#built) are built ([ADR-0034](
 ## GTK window • 2026-12-30
 
 The calendar reached the laptop in [T88](logs/index.md#t88--rollout-of-the-calendar). The [window redesign](design/user-interface.md#the-look) in [T89](logs/index.md#t89--a-clearer-window) is in source only. It keeps the dark two-pane layout and existing commands. The inbox now shows local sender initials, the reader wraps long subjects, and the toolbar and message rows adapt to the space beside the sidebar. The daemon, profile and installed package are unchanged.
+
+## Audit • 2026-12-30
+
+An audit of the whole source found six problems, and the first three are fixed ([T90](logs/index.md#t90--an-audit-and-its-first-fixes)): an undo that was confirmed too late, renamed folders that stopped deleting and archiving, and late answers in the window. [T91](logs/index.md#t91--the-rest-of-the-audit) fixes the rest: mail that waited for hours after the clock was corrected, a test that failed on a busy computer, and an unread count that took most of the time of a new list. All of it is in source only.

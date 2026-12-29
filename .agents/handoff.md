@@ -4,6 +4,8 @@
 
 **[T89](logs/index.md#t89--a-clearer-window) updates the GTK window in source only.** The installed launcher and daemon remain at T86. The table below records the earlier rollout. The new inbox fits about three fewer rows at 1366×768. Use current widget positions for pointer trials. The shortcut map is unchanged. Verification covered 300 tests across split runs with one ignored. No push or rollout.
 
+**[T90](logs/index.md#t90--an-audit-and-its-first-fixes) fixes three problems that an audit found,** also in source only. The most important one: an undo at the last moment was confirmed, and the mail was deleted for good all the same. [T91](logs/index.md#t91--the-rest-of-the-audit) fixes the other three. The next rollout needs the daemon and the window. The profile stays v11.
+
 **The calendar is rolled out, and no real calendar was tried yet** ([T88](logs/index.md#t88--rollout-of-the-calendar)). Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is in `master` with pull request 6, merged as the user asked. The user wants to add their calendar later. [What was checked and what is left](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
 
 |What|State|

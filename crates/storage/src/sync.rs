@@ -340,6 +340,24 @@ impl Store {
         Ok(())
     }
 
+    /// Takes the role from the mailboxes of a scope that the server does not list any more. Or it
+    /// would not be clear where a move goes once another one has that role. Their mail stays. Spam
+    /// stays spam, because the pictures in it must not be loaded.
+    pub fn retire(&mut self, scope: Scope, listed: &[Place]) -> Result<()> {
+        let key = [scope.account.to_be_bytes(), scope.id.to_be_bytes()];
+        let tx = self.db.transaction()?;
+        let known = tx
+            .prepare("SELECT id,remote FROM mailbox WHERE account=? AND scope=? AND role!='junk'")?
+            .query_map(key, |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        for (id, remote) in known {
+            if !listed.iter().any(|place| place.remote == remote) {
+                tx.execute("UPDATE mailbox SET role=NULL WHERE id=?", [id])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn checkpoint(&self, scope: Scope) -> Result<Checkpoint> {
         load(&self.db, scope)
     }
@@ -1278,6 +1296,20 @@ mod tests {
                 place("m3", "Sent", Some("sent"))
             ]
         );
+        // The server lists only one of them, and later none.
+        let spam = [first[1].clone(), place("m4", "Spam", Some("junk"))];
+        store.describe(scope, &spam).unwrap();
+        store.retire(scope, &[place("m3", "", None)]).unwrap();
+        let roles = |store: &Store| named(store).into_iter().filter_map(|p| p.role).collect();
+        let found: Vec<_> = roles(&store);
+        assert_eq!(found, ["sent", "junk"]);
+        store.retire(scope, &[]).unwrap();
+        let writes = store.db.total_changes();
+        store.retire(scope, &[]).unwrap();
+        assert_eq!(store.db.total_changes(), writes);
+        // Or its pictures would be loaded.
+        let found: Vec<_> = roles(&store);
+        assert_eq!(found, ["junk"]);
         let refused = store.describe(scope, &[place("m 1", "x", None)]);
         assert_eq!(refused, Err(Error::InvalidInput));
         assert_eq!(placed(&store, scope).len(), 2);

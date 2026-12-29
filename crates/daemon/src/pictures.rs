@@ -461,6 +461,10 @@ mod tests {
                     };
                     let _ = stream.get_mut().write_all(&answer);
                     let _ = stream.get_mut().flush();
+                    if path == "/there" {
+                        // It still looks open, but nothing more is answered here.
+                        thread::sleep(PATIENCE * 2);
+                    }
                     let _ = socket.shutdown(Shutdown::Write);
                 });
             }

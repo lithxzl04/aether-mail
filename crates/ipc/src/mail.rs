@@ -483,10 +483,30 @@ impl Mail {
         self.hear(sent, patience)
     }
 
+    /// An answer that comes too late would be taken for the one to the next question, so that one
+    /// gets a new connection. Not after the daemon has ended this one, as a lock does. A
+    /// [`stopper`](Self::stopper) from before does not end the new one.
+    fn receive(&mut self, patience: Option<Duration>) -> io::Result<Vec<u8>> {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        let answer = receive(&mut self.0, ANSWER, patience);
+        if let Err(error) = &answer
+            && ![BrokenPipe, ConnectionReset, UnexpectedEof].contains(&error.kind())
+        {
+            let daemon = self.0.peer_addr();
+            let _ = self.0.shutdown(Shutdown::Both);
+            if let Some(path) = daemon.ok().as_ref().and_then(|at| at.as_pathname())
+                && let Ok(new) = Self::open(path)
+            {
+                *self = new;
+            }
+        }
+        answer
+    }
+
     /// A daemon that is locked answers at once and closes, so the question may not get out. Its
     /// answer still counts.
     fn hear(&mut self, sent: io::Result<()>, patience: Option<Duration>) -> io::Result<Value> {
-        let answer = receive(&mut self.0, ANSWER, patience);
+        let answer = self.receive(patience);
         let answer = answer.map_err(|error| sent.err().unwrap_or(error))?;
         let answer: Value = serde_json::from_slice(&answer)?;
         match answer["error"].as_str() {
@@ -660,7 +680,7 @@ impl Mail {
     /// from the internet, so its sender learns that somebody reads the message.
     pub fn picture(&mut self, message: i64, number: usize) -> io::Result<Vec<u8>> {
         self.get(&json!({"ask":"picture","message":message,"number":number}))?;
-        receive(&mut self.0, ANSWER, Some(Duration::from_secs(15)))
+        self.receive(Some(Duration::from_secs(15)))
     }
 
     /// Asks for more of a message that the user opened while its text is [`State::Waiting`] or
@@ -714,7 +734,7 @@ impl Mail {
                 .then(|| number(next.as_u64()))
                 .transpose()?,
             damaged: number(answer["damaged"].as_bool())?,
-            bytes: receive(&mut self.0, ANSWER, Some(Duration::from_secs(15)))?,
+            bytes: self.receive(Some(Duration::from_secs(15)))?,
         })
     }
 
@@ -958,7 +978,7 @@ impl Mail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::{os::unix::net::UnixListener, sync::mpsc, thread};
 
     /// Answers each question with the next of `answers`, and returns the questions.
     fn scripted(answers: Vec<Value>) -> (Mail, thread::JoinHandle<Vec<Value>>) {
@@ -990,6 +1010,32 @@ mod tests {
         let (client, _) = UnixStream::pair().unwrap();
         let error = Mail(client).drafts().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_the_next_one() {
+        let name = format!("aether-late-{}.sock", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tell, told) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            receive(&mut first, 1024, None).unwrap();
+            // Once nobody waits for it any more.
+            told.recv().unwrap();
+            let _ = send(&first, &json!({"stored":true}));
+            let (mut second, _) = listener.accept().unwrap();
+            receive(&mut second, 1024, None).unwrap();
+            send(&second, &json!({"stored":false})).unwrap();
+        });
+        let mut mail = Mail::open(&path).unwrap();
+        let question = json!({"ask":"flag"});
+        let late = mail.ask(&question, Some(Duration::from_millis(50)));
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        tell.send(()).unwrap();
+        assert_eq!(mail.get(&question).unwrap(), json!({"stored":false}));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
