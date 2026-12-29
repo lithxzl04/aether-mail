@@ -952,3 +952,11 @@ The count is one statement and not 40. Reserving a change no longer tells the wi
 **Checked:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and 305 tests passed in two halves at the same time, one ignored. No package and no profile version changed.
 
 **Not done:** no rollout, no `nix build`, no live account and no real calendar link. The window was not started.
+
+### T92 • Rollout of T89 to T91
+
+2026-12-30 • The user asked for the new version. `nix build` at 73bbf4d passed with 305 tests, one ignored, and compiled no WebKit. The outbox was empty, there were no drafts and no window was open. The daemon of T86 stopped through its control socket, and `/nix/store/gq3y6r7kx1ksp4j8fg21qy4raqgmhlvs-aetherd` started with the same profile, locked and registered with logind. `aether` links to it, and so does `aether-t91`.
+
+**Going back** needs no copy of the profile, which stays v11: stop the daemon, point `aether` at the package of `aether-t86` and start it again.
+
+Not checked: the first unlock with it, which only the user can do, and the window on the user's screen.

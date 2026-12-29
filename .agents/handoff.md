@@ -2,18 +2,18 @@
 
 ## Start here
 
-**[T89](logs/index.md#t89--a-clearer-window) updates the GTK window in source only.** The installed launcher and daemon remain at T86. The table below records the earlier rollout. The new inbox fits about three fewer rows at 1366×768. Use current widget positions for pointer trials. The shortcut map is unchanged. Verification covered 300 tests across split runs with one ignored. No push or rollout.
+**[T89](logs/index.md#t89--a-clearer-window) updates the GTK window.** The user has it since [T92](logs/index.md#t92--rollout-of-t89-to-t91). The new inbox fits about three fewer rows at 1366×768. Use current widget positions for pointer trials. The shortcut map is unchanged. Verification covered 300 tests across split runs with one ignored. No push.
 
-**[T90](logs/index.md#t90--an-audit-and-its-first-fixes) fixes three problems that an audit found,** also in source only. The most important one: an undo at the last moment was confirmed, and the mail was deleted for good all the same. [T91](logs/index.md#t91--the-rest-of-the-audit) fixes the other three. The next rollout needs the daemon and the window. The profile stays v11.
+**[T90](logs/index.md#t90--an-audit-and-its-first-fixes) fixes three problems that an audit found.** The most important one: an undo at the last moment was confirmed, and the mail was deleted for good all the same. [T91](logs/index.md#t91--the-rest-of-the-audit) fixes the other three. The user has both since [T92](logs/index.md#t92--rollout-of-t89-to-t91).
 
 **The calendar is rolled out, and no real calendar was tried yet** ([T88](logs/index.md#t88--rollout-of-the-calendar)). Steps 1 and 2 were built in a cloud session on the branch `calendar` ([ADR-0034](decisions/ADR-0034-calendar.md), [T85](logs/index.md#t85--events-and-their-dates), [T86](logs/index.md#t86--calendars-from-a-link)). It is in `master` with pull request 6, merged as the user asked. The user wants to add their calendar later. [What was checked and what is left](#the-calendar-on-the-laptop). What else waits is [below](#what-waits-for-the-user).
 
 |What|State|
 |---|---|
-|The user's Aether|launcher and Gmail daemon run `aether-t86` (`/nix/store/0nsnagg8c68d5114vh68y82kgyyr1pzp-aetherd`) since [T88](logs/index.md#t88--rollout-of-the-calendar). `aether-t83` is for going back, but only with the copy of the profile. The profile is v11|
-|New in it|the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
-|`master`|everything up to T88, with pull request 6. The note about that merge is committed here and **not pushed**. Ask before the next push|
-|Tests|299 passed, one ignored, on the laptop [in one run](logs/index.md#t87--the-calendar-on-the-laptop). `nix build` takes about half an hour with them|
+|The user's Aether|launcher and Gmail daemon run `aether-t91` (`/nix/store/gq3y6r7kx1ksp4j8fg21qy4raqgmhlvs-aetherd`) since [T92](logs/index.md#t92--rollout-of-t89-to-t91). `aether-t86` is for going back, with the same profile. The profile is v11|
+|New in it|the clearer window of T89, and the fixes of the audit (T90, T91). Before that came the [external editor](design/external-editor.md#built) (`Ctrl+E`), [dark mail](design/dark-mail.md#built) (`b` for the original colours) and [pictures from the internet](design/remote-pictures.md#built). The user looked at real mails and found them good|
+|`master`|everything up to T92. What came after pull request 6 is **not pushed**. Ask before the next push|
+|Tests|305 passed, one ignored, in the `nix build` of [T92](logs/index.md#t92--rollout-of-t89-to-t91), which took about 20 minutes|
 
 **What an agent should know first:**
 
