@@ -1,6 +1,6 @@
-# Calendar • proposal • 2026-12-29
+# Calendar • 2026-12-29
 
-**Not approved yet.** The user asked for a plan and [answered its questions](#answers) on 2026-12-30. Nothing is built before the user says yes, and each step can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
+**Steps 1 and 2 are approved** ([ADR-0034](../decisions/ADR-0034-calendar.md)), and step 1 is [built](#built). The user asked for a plan and [answered its questions](#answers) on 2026-12-30. The other steps are a proposal, and each can be stopped after. It covers R3 and backlog K. [Booking links](../research/booking.md) (R4) stay separate. Evidence: [K1 to K5](../research/calendar.md).
 
 ## In short
 
@@ -130,3 +130,18 @@ Radicale and Stalwart for step 3 have to be downloaded too. That is asked with n
 - What Google's secret link contains and how fresh it is. Step 2 finds out.
 - How iCloud and Google really behave. The local servers cannot show that.
 - How fast the week view draws on this laptop.
+
+## Built
+
+### Step 1 • Events and their dates • 2026-12-30
+
+In [crates/calendar](../../crates/calendar/src/lib.rs), without files and without a network. No other part of Aether uses it yet.
+
+- **The trial came first** ([K6](../research/calendar.md#k6--the-dates-of-a-series--2026-12-30)): 35,000 random rules and series, 44 hard cases, 16 hostile ones and 20,000 damaged files. No library was right everywhere, so Aether uses its own code.
+- **A file is taken apart** into events, each with its changed dates, and time zones. Their bytes stay as they are. A file without its end is refused as a whole, because nobody knows what is missing.
+- **Limits:** 1 MiB for an event, where each changed date of a series counts as one, 100,000 steps for all dates of an event, and 1,000 dates in one answer.
+- **What Aether cannot read is said.** An event with an unknown rule, zone or date is shown as far as possible, and marked as unsure.
+- **Time zones** come from the system. Those in the calendar count only if the system does not know the name, as with Outlook's. They are calculated up to the year 2100.
+- **The end of an event** for step 2: a moment after which it has no date any more, so that old events need not be read again and again.
+
+**Different from the plan:** nothing.

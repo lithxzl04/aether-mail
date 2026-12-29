@@ -847,3 +847,16 @@ Not rolled out and not pushed. `aether-t83` in `.cargo/gmail-trial` is the new p
 - **The window of the user was gone afterwards.** Nothing in the logs says why, and the user may have closed it. In a trial with invented mails, the windows of T81 and of T83 both stayed open when the daemon stopped, and asked for the passphrase after it was back.
 
 Not checked: the new version with real mail. The user unlocks it and looks.
+
+### T85 • Events and their dates
+
+2026-12-30 • The user approved steps 1 and 2 of the [calendar](../design/calendar.md) and wanted them built in the cloud, because a build on the laptop takes half an hour ([ADR-0034](../decisions/ADR-0034-calendar.md)). This is step 1. [What was built](../design/calendar.md#step-1--events-and-their-dates--2026-12-30).
+
+- **The trial:** [K6](../research/calendar.md#k6--the-dates-of-a-series--2026-12-30), 35,000 random rules and series against `python-dateutil`. It takes about a minute, and the same number gives the same cases.
+- **A crate of its own,** `aether-calendar`, because the trial has to use the same code as Aether.
+- **Found by the trial in the own code:** an event with an absurd length was not shown at all, and nothing said so.
+- **Found by reading the change again:** a series with more than 1 MiB of changed dates would have been left out as one event that is too large. Each changed date is an event of its own now.
+- **Mistakes of the trial itself:** its first expected dates were cut off after 400, `dateutil` knows no summer time after 2037, and one hard case was worked out wrong. The text of RFC 5545 could not be opened there.
+- **Tests in the cloud:** the format, Clippy for the whole workspace with the window, and the tests, 11 of them new. The unpatched WebKitGTK 2.54.3 of the pinned nixpkgs came ready-made, so the window was compiled there too. 286 of 287 passed at once. `what_the_editor_saves_comes_back` in the window failed in some runs and passed in others. The window was not changed.
+- **`cargo audit`** passes with two warnings: the known one about `chrono`, and that `field-offset` 0.3.7 was withdrawn by its author. That package comes with GTK and was here before.
+

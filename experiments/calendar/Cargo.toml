@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "aether-calendar-trial"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Fast enough for thousands of cases, and still stops where a number does not fit.
+[profile.dev]
+opt-level = 2
+
+[dependencies]
+aether-calendar = { path = "../../crates/calendar" }
+calcard-next = { version = "=4.0.0", default-features = false }
+ical-rs = { version = "=0.7.3", default-features = false, features = ["tzdb"] }
+serde_json = "1"
