@@ -2,7 +2,9 @@
 
 ## Start here
 
-**T76 • Suspend check at Gmail • 2026-12-29** — No task is in progress. The check passed: Aether was locked after waking, and a star set right before the suspend was at Gmail about 10 s after the unlock. The mail of the trial is deleted. Proposed next: folders take turns, so a long scan holds back queued changes and new mail in the others. That needs a proposal and the user's yes. [Times](research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail) · [Log](logs/index.md#t76--suspend-check-at-gmail)
+**T77 • Folders that take turns • 2026-12-29** — No task is in progress. [ADR-0030](decisions/ADR-0030-folder-turns.md) is built, tested and passed at a local Dovecot: a star during the scan of 20,000 mails was at the server after 0.1 s instead of 10.6 s. It is on the branch `folder-turns`, not pushed. **The user's Aether still runs T74.** Next, each only with the user's yes: push, the rollout of `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd`, and then step 5, the look at Gmail with a star during it. The scripts of the local trial are in `.cargo/webkit-update/trials/turns`. [Log](logs/index.md#t77--folders-that-take-turns) · [Numbers](research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)
+
+**T76 • Suspend check at Gmail • 2026-12-29** — The check passed: Aether was locked after waking, and a star set right before the suspend was at Gmail about 10 s after the unlock. The mail of the trial is deleted. [Times](research/protocol-trials.md#d56--a-star-right-before-a-suspend-at-gmail) · [Log](logs/index.md#t76--suspend-check-at-gmail)
 
 **T75 • Rollout of T74 • 2026-12-29** — The launcher and the Gmail daemon use `/nix/store/42sil4wwkbn63zgn9ll7bg3d07bmps7n-aetherd` with the limit of 60 seconds on silence ([T74](logs/index.md#t74--a-limit-on-silence-in-a-call)). The trial at Gmail passed: the star came 27 s after the reconnect. `aether-t72` stays for going back. The mails of the trial are deleted. Everything up to here is in `master` with pull request 3. [Rollout](logs/index.md#t75--rollout-of-t74-and-the-check-at-gmail) · [Times](research/protocol-trials.md#d55--the-same-with-a-limit-on-silence)
 
@@ -166,7 +168,7 @@ Review follow-up for the general driver before backlog I. A persistent `NotSent(
 
 [F step 4](design/submission.md#step-4--loopback-jmap-submission) is complete in daemon tests. [D29](research/protocol-trials.md#d29--jmap-submission) describes the wire decisions and [T29](logs/index.md) records the checks. The focused tests run with `cargo test -p aetherd --bin aetherd --locked --offline mailbox::tests::wire::submission` in the Nix shell. No new dependency, schema change or live JMAP account.
 
-Sync and submission take turns behind one saved pause. A long sync can delay a send. After a lost receipt, only a matching final submission confirms acceptance. If a lock or crash cuts off the evidence check, the result stays unknown across restart. It never retries automatically. A failed move to Sent after acceptance still needs a user-visible repair path.
+Sync and submission take turns behind one saved pause. During a scan one message is sent between two pages. After a lost receipt, only a matching final submission confirms acceptance. If a lock or crash cuts off the evidence check, the result stays unknown across restart. It never retries automatically. A failed move to Sent after acceptance still needs a user-visible repair path.
 
 The [IMAP adapter](#loopback-imap--2026-12-22) followed. Both have TLS and a login since T33 and T34. Live tests remain open.
 

@@ -1040,3 +1040,39 @@ High confidence for this account. Not covered: Wi-Fi that goes off while Aether 
 Aether fetches nothing between waking and the unlock, because it is locked. So a connection that died during the sleep cannot matter: the lock has closed it.
 
 High confidence for this laptop. Not covered: closing the lid instead of asking logind, a sleep of many hours, a mail that is being sent or a file that is being fetched at that moment, and waking up without a network.
+
+## D57 • 20,000 mails at Dovecot, with a user who does not wait
+
+2026-12-29 • [Folders that take turns](../design/folder-turns.md), step 4. The packages of T74 and of T77, `serve --sync` with a profile of its own, in a network namespace with only loopback. Dovecot 2.4.5 with maildir, the test certificate and invented mail: 300 in the inbox, 50 in `Work`, 20,000 in a folder behind them. Dovecot had read all headers once before. A small proxy counted the connections, held answers back, limited their speed and cut connections. A second client watched the server. One run each, unless noted.
+
+|What|T74|T77|
+|---|---|---|
+|First sync, nobody does anything (two runs each)|11.1 and 10.9 s|11.0 and 11.0 s|
+|A star during the scan, until it is at the server|10.6 s, only after the scan|0.1 s|
+|24 more stars during the scan|not tried|half within 0.1 s, the slowest 0.2 s|
+|The text of an opened mail during the scan|not measured|0.1 s|
+|Connections|1|1|
+
+With answers 0.2 s late and 100 KB/s, so that a scan takes long:
+
+|What|T74|T77|
+|---|---|---|
+|First sync, nobody does anything|43.1 s|49.7 s|
+|A star during the scan|not measured. It waits for the end|0.6 s, then 30 more: half within 2.0 s, the slowest 2.8 s|
+|The text of an opened mail|as the star|3.2 s|
+|A move, with its 10 s|as the star|11.5 s|
+|A new mail in the inbox|as the star|28.8 s|
+|First sync with all of that|not measured|109.7 s|
+|Connections|1|1|
+
+**Rough:** 17 stars and 2 moves, two cut connections and two locks, all during the scan, while the second client starred, deleted and added mail in the folder that was being scanned. Once with QRESYNC, and once without it, as at Gmail. Each time every folder had the same mail and the same flags on both sides, all stars were there, and each moved mail was in the trash once.
+
+What it shows:
+
+- What the proposal asked for is met: a star within 3 s, at most 10 % more time for the scan here, and no new connection because of an interruption.
+- **With slow answers the scan took 15 % longer.** Each of the 20 parts costs a round trip.
+- **Each interruption costs a slow server up to one part again,** about 2 s here. Somebody who stars a mail every few seconds doubles the time of the scan.
+- **A move is refused while the trash is not known yet,** in the first sync of an account until its folder had its turn. That was so before. At Gmail the trash now comes before `All Mail`.
+- A star waits behind a move in the same folder for up to 10 s, as [designed](../design/moving-mail.md).
+
+High confidence for Dovecot in this setup. Not covered: Gmail, JMAP with a real server, the window, and several thousand mails with gaps between their UIDs at a real server (scripted in the daemon's tests).

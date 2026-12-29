@@ -760,3 +760,15 @@ Not checked: Gmail with this build, `nix flake check`, `nix build`, and a server
 - The steps `sleep` and `woke` were tried first against a stand-in for `mail.sock`, without a real sleep.
 - **The build disk survived this suspend,** because it was unmounted before and mounted after it. It came back as `sdb1` instead of `sdc1`, under its usual path. Without that, the same change of the device leaves a dead mount ([T74](#t74--a-limit-on-silence-in-a-call)).
 - `try.py clean` deleted the mail of this trial for good, as the user asked.
+
+### T77 • Folders that take turns
+
+2026-12-29 • The user approved the [proposal](../design/folder-turns.md) as written, steps 1 to 4 ([ADR-0030](../decisions/ADR-0030-folder-turns.md)). The inbox is looked at first and `All Mail` last. Between two folders, and between two pages of a scan, the daemon does what the user waits for. IMAP asks for a scan in parts of 1,000 messages. No new package, profile version or window code, and **no rollout:** the user's Aether still runs T74.
+
+- **One change to the proposal:** the ends of the parts are asked from the server and not worked out, [because](../design/folder-turns.md#what-was-built-differently) mail that stands close together behind a gap would have come in one long part again.
+- Seven new tests: the exact order of calls with an opened message, a star, a move and a file during a scan, a user who asks for everything at every page, the look at the inbox, changes that fail in between, mail to send over a shared login, the order of the folders, and a scripted IMAP scan with gaps, an emptied part and two interruptions on one connection.
+- The three random tests against a changing IMAP server now also star a message in another folder and open one at every page of a scan. About 890 interruptions ended with the same mail, and each star was sent once, also when its answer got lost. The test server no longer delays small packets, so these tests take 11 s instead of 33 s.
+- In the pinned dev shell: formatting, workspace Clippy with warnings denied and `cargo test --workspace --locked` passed, 263 tests, one existing measurement ignored. `cargo audit --no-fetch` reported only the known `chrono` warning. `nix build --no-link -L .#default` passed with the same tests and without a build of WebKit, and produced `/nix/store/627il8gz9g2ry1z8nw0917zf7fbwgd96-aetherd`. `nix flake check --offline` passed.
+- **Passed at a local Dovecot** with 20,000 mails ([D57](../research/protocol-trials.md#d57--20000-mails-at-dovecot-with-a-user-who-does-not-wait)). The user approved the download of Dovecot 2.4.5 and three libraries (17 MB) from cache.nixos.org. The scripts are in the untracked `.cargo/webkit-update/trials/turns`.
+
+Not checked: Gmail, the window with this daemon, and JMAP at a real server.
