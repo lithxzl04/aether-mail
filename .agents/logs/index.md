@@ -792,4 +792,4 @@ Not checked: Gmail, the window with this daemon, and JMAP at a real server.
 - **Gmail: passed** ([D59](../research/protocol-trials.md#d59--opening-moving-and-a-lost-network-at-gmail)). A look does not hold up an opened file or a move. After Wi-Fi was off for 13 and 101 s, new mail came by itself again.
 - The first two rehearsals of the step `idle` said that a mail was missing which was there. The script stopped too early, and it took a mail for unsent that only had no folder for its copy.
 - Wi-Fi was off for 113 s altogether, as the user had agreed to.
-- Four mails of this trial are still at Gmail. `try.py clean` removes them for good and needs the user's yes.
+- `try.py clean` deleted the four mails of this trial for good, as the user asked.
